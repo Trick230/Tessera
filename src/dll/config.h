@@ -9,7 +9,8 @@ struct Config {
     bool priority = true;       // P5: above-normal priority when the game runs at normal
     bool present_cpu_sets = false;  // P4: select performance cores for the presenting thread
     bool residency = true;      // M2: eviction priority of render targets and buffers
-    int fps_limit = 0;          // P1: frame limiter, 0 = off
+    int fps_limit_mhz = 0;      // P1: frame limiter in millihertz (59.94 fps = 59940), 0 = off
+    bool fps_auto = false;      // P1: fps_limit=auto, a VRR cap below the monitor's refresh rate
     int limiter_mode = 1;       // P1: 0 wait before Present, 1 low latency, 2 wait at frame start
     bool limiter_gpu = true;    // P1 mode 1: hold frame starts on GPU completion when the GPU is the limit
     int max_frame_latency = 0;  // P3: DXGI maximum frame latency, 0 = leave the game's

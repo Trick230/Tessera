@@ -8,7 +8,9 @@
 #include <d3d11_4.h>
 #include <d3d12.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cwchar>
 
 #include "config.h"
 #include "limiter.h"
@@ -145,34 +147,127 @@ void fence_submit(void* self) {
 }
 
 bool gpu_feedback() { return config().limiter_gpu && config().limiter_mode == limiter::kLowLatency; }
+
+// The refresh rate of a monitor in millihertz, exact (59.94, 143.856) from the
+// display configuration, else the whole hertz of its display mode; 0 unknown.
+int monitor_refresh_mhz(HMONITOR mon) {
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return 0;
+    UINT32 np = 0, nm = 0;
+    DISPLAYCONFIG_PATH_INFO paths[16];
+    DISPLAYCONFIG_MODE_INFO modes[32];
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) == ERROR_SUCCESS && np <= 16 && nm <= 32 &&
+        QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths, &nm, modes, nullptr) == ERROR_SUCCESS) {
+        for (UINT32 i = 0; i < np; ++i) {
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
+            src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            src.header.size = sizeof(src);
+            src.header.adapterId = paths[i].sourceInfo.adapterId;
+            src.header.id = paths[i].sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS || wcscmp(src.viewGdiDeviceName, mi.szDevice))
+                continue;
+            const DISPLAYCONFIG_RATIONAL r = paths[i].targetInfo.refreshRate;
+            if (r.Numerator && r.Denominator)
+                return static_cast<int>(static_cast<uint64_t>(r.Numerator) * 1000 / r.Denominator);
+        }
+    }
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
+        return static_cast<int>(dm.dmDisplayFrequency) * 1000;
+    return 0;
+}
+
+// fps_limit=auto: a VRR cap kept inside the monitor's range so frames never
+// reach its refresh rate (where V-Sync or tearing take over): refresh -
+// refresh^2 / 3600, e.g. 144 Hz -> 138.2 fps, 60 Hz -> 59 fps. The monitor is
+// looked up every kAutoCheck presents, its rate only when it changed (or its
+// mode did), so the present path pays almost nothing.
+constexpr int kAutoCheck = 120;
+std::atomic<int> g_auto_rate{0};
+std::atomic<int> g_auto_count{0};
+HMONITOR g_auto_mon = nullptr;  // only the thread that wins g_auto_busy touches these
+int g_auto_refresh = 0;
+std::atomic<bool> g_auto_busy{false};
+
+void auto_update(HWND hwnd) {
+    if (g_auto_busy.exchange(true, std::memory_order_acquire)) return;
+    if (!hwnd) {  // Vulkan: the game's window when it has the focus
+        HWND fg = GetForegroundWindow();
+        DWORD pid = 0;
+        if (fg) GetWindowThreadProcessId(fg, &pid);
+        hwnd = pid == GetCurrentProcessId() ? fg : nullptr;
+    }
+    HMONITOR mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY)
+                        : g_auto_mon ? g_auto_mon : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    int refresh = g_auto_refresh;
+    if (mon != g_auto_mon || !refresh) {
+        refresh = monitor_refresh_mhz(mon);
+    } else {  // a mode change: whole hertz differ
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (GetMonitorInfoW(mon, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+            dm.dmDisplayFrequency > 1 && static_cast<int>(dm.dmDisplayFrequency) != (refresh + 500) / 1000)
+            refresh = monitor_refresh_mhz(mon);
+    }
+    g_auto_mon = mon;
+    if (refresh != g_auto_refresh || !g_auto_rate.load(std::memory_order_relaxed)) {
+        g_auto_refresh = refresh;
+        const int64_t r = refresh > 0 ? refresh : 60000;  // unknown: 60 Hz
+        const int rate = static_cast<int>(std::max<int64_t>(20000, r - r * r / 3600000));
+        g_auto_rate.store(rate, std::memory_order_relaxed);
+        logf("limiter: auto cap %d.%03d fps (refresh %d.%03d Hz)", rate / 1000, rate % 1000,
+             static_cast<int>(r / 1000), static_cast<int>(r % 1000));
+    }
+    g_auto_busy.store(false, std::memory_order_release);
+}
+
+// The cap in millihertz for a present (0 = off). For fps_limit=auto, `sc`'s
+// window locates the monitor (null, Vulkan: the focused window of the game).
+int cap_mhz(IDXGISwapChain* sc) {
+    if (!config().fps_auto) return config().fps_limit_mhz;
+    if (g_auto_count.fetch_add(1, std::memory_order_relaxed) % kAutoCheck == 0 ||
+        !g_auto_rate.load(std::memory_order_relaxed)) {
+        HWND hwnd = nullptr;
+        DXGI_SWAP_CHAIN_DESC d;
+        if (sc && SUCCEEDED(sc->GetDesc(&d))) hwnd = d.OutputWindow;
+        auto_update(hwnd);
+    }
+    return g_auto_rate.load(std::memory_order_relaxed);
+}
+// After the present: the rate the matching before_present used.
+int cap_mhz_now() { return config().fps_auto ? g_auto_rate.load(std::memory_order_relaxed) : config().fps_limit_mhz; }
 }  // namespace
 
 uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu) {
-    const int fps = config().fps_limit;
+    const int rate = cap_mhz(nullptr);
     if (!gpu_feedback()) gpu = nullptr;
-    return fps > 0 ? limiter::before_present(chain, fps, config().limiter_mode, gpu) : 0;
+    return rate > 0 ? limiter::before_present(chain, rate, config().limiter_mode, gpu) : 0;
 }
 
 uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu) {
-    const int fps = config().fps_limit;
+    const int rate = cap_mhz_now();
     if (!gpu_feedback()) gpu = nullptr;
-    return fps > 0 ? limiter::after_present(chain, fps, config().limiter_mode, gpu) : 0;
+    return rate > 0 ? limiter::after_present(chain, rate, config().limiter_mode, gpu) : 0;
 }
 
 
 // D3D11/D3D12: with the swap chain's GPU fence (limiter mode 1).
 uint32_t pace_before_present(IDXGISwapChain* sc) {
-    const int fps = config().fps_limit;
-    if (fps <= 0) return 0;
+    const int rate = cap_mhz(sc);
+    if (rate <= 0) return 0;
     ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
-    return limiter::before_present(sc, fps, config().limiter_mode, f ? &f->api : nullptr);
+    return limiter::before_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr);
 }
 
 uint32_t pace_after_present(IDXGISwapChain* sc) {
-    const int fps = config().fps_limit;
-    if (fps <= 0) return 0;
+    const int rate = cap_mhz_now();
+    if (rate <= 0) return 0;
     ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
-    return limiter::after_present(sc, fps, config().limiter_mode, f ? &f->api : nullptr);
+    return limiter::after_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr);
 }
 
 void pacing_track(IDXGISwapChain* sc, IUnknown* dev) {

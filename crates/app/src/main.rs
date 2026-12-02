@@ -689,7 +689,9 @@ fn shader_state(
         rows: ModelRc::new(VecModel::from(rows)) }
 }
 
-const FPS_CHOICES: [u32; 9] = [0, 30, 40, 60, 90, 120, 144, 165, 240];
+/// Caps in millihertz, sorted; `FPS_AUTO` (last) = just below the monitor's refresh rate (VRR).
+const FPS_CHOICES: [u32; 10] =
+    [0, 30000, 40000, 60000, 90000, 120000, 144000, 165000, 240000, install::FPS_AUTO];
 
 /// Values behind the settings card's choices, for the game it shows.
 struct SettingsLists {
@@ -726,7 +728,7 @@ fn game_settings(
     // Caps from 3 GB up to the real budget (or 12 GB when no session measured it).
     let top = if budget_mb > 0 { budget_mb / 1024 } else { 12 };
     let mut vram: Vec<u32> = std::iter::once(0).chain((3..=top.max(3)).map(|g| g * 1024)).collect();
-    for (list, v) in [(&mut fps, cur.fps_limit), (&mut vram, cur.vram_budget_mb)] {
+    for (list, v) in [(&mut fps, cur.fps_limit_mhz), (&mut vram, cur.vram_budget_mb)] {
         if !list.contains(&v) {
             list.push(v);
             list.sort_unstable();
@@ -760,8 +762,10 @@ fn game_settings(
         rt_recycle: cur.rt_recycle,
         ue_streaming: cur.ue_streaming,
         d3d11,
-        fps_options: labels(&fps, "Off", &|x| format!("{x} fps")),
-        fps_index: idx(&fps, cur.fps_limit),
+        fps_options: labels(&fps, "Off", &|x| {
+            if x == install::FPS_AUTO { "Auto (below refresh)".into() } else { format!("{} fps", install::format_fps(x)) }
+        }),
+        fps_index: idx(&fps, cur.fps_limit_mhz),
         vram_options: labels(&vram, "Off", &|x| {
             if x % 1024 == 0 { format!("{} GB", x / 1024) } else { format!("{x} MB") }
         }),
@@ -1687,7 +1691,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let new = install::Settings {
                 process,
                 residency: residency && !l.advanced.priority_blocked,
-                fps_limit: pick(&l.fps, fps_i),
+                fps_limit_mhz: pick(&l.fps, fps_i),
                 vram_budget_mb: pick(&l.vram, vram_i),
                 flip_model,
                 rt_recycle,

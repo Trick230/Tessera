@@ -159,14 +159,14 @@ Result run(const Scenario& sc, int mode, int frames, uint64_t seed, const void* 
         start[i] = t_start;
         const double w = sc.work(i, kind[i], state);
         g_now += static_cast<int64_t>(w * kFreq / sc.fps);
-        tessera::limiter::before_present(chain, sc.fps, mode, f);
+        tessera::limiter::before_present(chain, sc.fps * 1000, mode, f);
         released[i] = g_now;
         const double g = sc.gpu ? sc.gpu(i) : 0;
         done[i] = std::max(released[i], i ? done[i - 1] : 0) + static_cast<int64_t>(g * interval);
         shown[i] = sc.gpu ? std::max(done[i], i ? shown[i - 1] + refresh_min : 0) : released[i];
         if (i >= 3) g_now = std::max(g_now, done[i - 3]);  // swap chain queue full
         g_now += us(150 + 100 * urand());                   // the present call itself
-        tessera::limiter::after_present(chain, sc.fps, mode, f);
+        tessera::limiter::after_present(chain, sc.fps * 1000, mode, f);
         t_start = g_now;
     }
     std::vector<double> lat, dev;

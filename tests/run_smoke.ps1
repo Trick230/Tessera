@@ -39,6 +39,25 @@ function CheckPacing {
         Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60" -Encoding ascii
         & "$run\d3d11_smoke.exe" --pacing driver | Write-Host
         Check "cap stays in charge through Reflex and NVAPI cap changes" ($LASTEXITCODE -eq 0)
+        # Fractional cap (19.802 ms) and fps_limit=auto (refresh - refresh^2/3600, logged).
+        foreach ($cap in "50.5", "auto") {
+            $env:TESSERA_DATA_DIR = Join-Path $run "data-cap-$cap"
+            Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=$cap" -Encoding ascii
+            $out = & "$run\d3d11_smoke.exe" --pacing
+            $code = $LASTEXITCODE
+            $out | Write-Host
+            $want = 1000 / 50.5
+            if ($cap -eq "auto") {
+                $line = Select-String -Path "$env:TESSERA_DATA_DIR\logs\d3d11_smoke.exe.log" -Pattern "limiter: auto cap ([0-9.]+) fps" |
+                    Select-Object -First 1
+                $want = if ($line) { 1000 / [double]$line.Matches[0].Groups[1].Value } else { 0 }
+                if ($line) { $line.Line | Write-Host }
+            }
+            $ok = $code -eq 0 -and $want -gt 0 -and "$out" -match 'median=([0-9.]+) ms' -and
+                [math]::Abs([double]$Matches[1] - $want) -lt 0.1
+            Check "fps_limit=$cap paces at $([math]::Round($want, 3)) ms" $ok
+        }
+        $env:TESSERA_DATA_DIR = Join-Path $run "data"
         # Low-latency limiter on a noisy load with stutters, through d3d11.dll and (D3D12) dxgi.dll.
         $proxy = Join-Path $root "build\pacing-smoke\$([guid]::NewGuid())"
         New-Item -ItemType Directory -Path $proxy -Force | Out-Null
