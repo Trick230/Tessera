@@ -124,6 +124,8 @@ double cpu_light(int i, Kind& k, double&) {
 
 // A short GPU tail after the present (fixed-refresh scenarios).
 double gpu_tail(int) { return 0.06 + 0.04 * urand(); }
+// A GPU tail longer than half a refresh (GPU-heavy game at the refresh rate).
+double gpu_tail_big(int) { return 0.60 + 0.08 * urand(); }
 
 // Vertical blanks of the simulated display.
 int64_t g_vb_phase = 0, g_vb_true = 0, g_vb_reported = 0;  // true period runs 30 ppm long
@@ -171,7 +173,7 @@ Result run(const Scenario& sc, int mode, int frames, uint64_t seed, const void* 
     const bool use_vblank = mode == 4;
     if (use_fence || use_vblank) mode = tessera::limiter::kLowLatency;
     const tessera::limiter::VblankClock clock{nullptr, vb_sample, vb_pending};
-    tessera::limiter::set_vblank(use_vblank ? &clock : nullptr, 2000);
+    tessera::limiter::set_vblank_lead(2000);
     if (sc.refresh > 0) {
         g_vb_reported = static_cast<int64_t>(kFreq / sc.refresh);
         g_vb_true = static_cast<int64_t>(kFreq / sc.refresh * (1 + 30e-6));
@@ -197,7 +199,7 @@ Result run(const Scenario& sc, int mode, int frames, uint64_t seed, const void* 
         const double w = sc.work(i, kind[i], state);
         g_now += static_cast<int64_t>(w * kFreq / sc.fps);
         g_presented = i;
-        tessera::limiter::before_present(chain, rate, mode, f);
+        tessera::limiter::before_present(chain, rate, mode, f, use_vblank ? &clock : nullptr);
         released[i] = g_now;
         const double g = sc.gpu ? sc.gpu(i) : 0;
         done[i] = std::max(released[i], i ? done[i - 1] : 0) + static_cast<int64_t>(g * interval);
@@ -240,7 +242,6 @@ Result run_pipe(const Scenario& sc, bool sleep, int frames, uint64_t seed, const
     const int mode = tessera::limiter::kLowLatency;
     g_rng = seed * 0x9E3779B97F4A7C15ull + 11;
     tessera::limiter::reset();
-    tessera::limiter::set_vblank(nullptr, 0);
     g_now += 2 * kFreq;
     const double interval_ms = 1000.0 / sc.fps;
     const int rate = static_cast<int>(std::lround(sc.fps * 1000));
@@ -313,7 +314,7 @@ int main(int argc, char** argv) {
         {"tight60", 60, tight_work, nullptr},     {"gpubound60", 60, cpu_light, gpu_slow},
         {"gpubound144", 144, cpu_light, gpu_slow}, {"gpunear60", 60, cpu_light, gpu_near},
         {"fix59.94c60", 60, bench_work, gpu_tail, 59.94},  {"fix59.94", 59.94, bench_work, gpu_tail, 59.94},
-        {"fix144c72", 72, wander_work, gpu_tail, 144},
+        {"fix144c72", 72, wander_work, gpu_tail, 144},     {"fix60tail", 60, cpu_light, gpu_tail_big, 60},
     };
     const char* names[] = {"present-edge", "low-latency", "front-edge", "low-lat+gpu", "low-lat+vblank"};
     static char chains[64];
