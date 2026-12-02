@@ -13,6 +13,15 @@
 // latency builds up. A single long frame does not enter the work prediction;
 // a sustained heavier load does after a few frames. The margin grows on small
 // misses (prediction error) and shrinks back while frames are on time.
+//
+// GPU-bound (with a fence from the hook): when the GPU cannot keep up with the
+// cap, a CPU-side limiter alone lets frames queue in the swap chain (each one
+// waits there a full GPU frame). At the start of frame n+1 the hook waits
+// until the GPU finished frame n-1 (that instant gives the GPU frame time),
+// then holds the start until the frame's submission is predicted to reach the
+// GPU just as it finishes frame n: GPU completion + GPU frame time - predicted
+// CPU work - a margin. The margin grows when a submission finds the GPU
+// already idle (throughput lost) and shrinks back while it does not.
 #include "limiter.h"
 
 #include <windows.h>
@@ -78,6 +87,20 @@ int64_t g_predicted = 0;    // high percentile of g_work
 int64_t g_margin = 0;
 int g_clean = 0;            // on-time frames since the last margin change
 
+constexpr int kGpuWindow = 16;  // GPU frame times kept
+bool g_gpu_off = false;         // fence waits kept timing out: no GPU feedback until reset
+int g_gpu_timeouts = 0;         // consecutive fence wait timeouts
+bool g_gpu_bound = false;       // the last frame start waited for the GPU
+bool g_gpu_held = false;        // and was then held for the GPU prediction
+bool g_idle_last = false;       // the last submission found the GPU idle
+bool g_idle_prev = false;       // the one before it
+uint64_t g_gpu_seen = 0;        // last fence value with a known completion time
+int64_t g_gpu_seen_at = 0;
+uint32_t g_gpu_gap[kGpuWindow];  // GPU frame times (busy GPU), qpc ticks
+int g_gpu_n = 0, g_gpu_at = 0;
+int64_t g_gpu_margin = 0;
+int g_gpu_clean = 0;
+
 int64_t margin_floor() { return std::min(us_to_qpc(250), g_interval / 8); }
 // The margin is latency paid on every frame to keep rare heavier frames on
 // the cadence. Capped at 1/16 of the interval (1.04 ms at 60 FPS): the same
@@ -92,6 +115,66 @@ void clear_timing() {
     g_predicted = 0;
     g_margin = std::min(us_to_qpc(500), margin_cap());
     g_clean = 0;
+    g_gpu_off = g_gpu_bound = g_gpu_held = g_idle_last = g_idle_prev = false;
+    g_gpu_seen = 0;
+    g_gpu_seen_at = 0;
+    g_gpu_timeouts = 0;
+    g_gpu_n = g_gpu_at = 0;
+    g_gpu_margin = us_to_qpc(1000);
+    g_gpu_clean = 0;
+}
+
+int64_t gpu_frame_time() {
+    uint32_t copy[kGpuWindow];
+    std::copy(g_gpu_gap, g_gpu_gap + g_gpu_n, copy);
+    std::nth_element(copy, copy + g_gpu_n / 2, copy + g_gpu_n);
+    return copy[g_gpu_n / 2];
+}
+
+// Start of the next frame, after the present of the frame signalled
+// `gpu->value`: waits for the GPU to finish the frame before it. Returns the
+// earliest start the GPU prediction allows, 0 when the GPU is not the limit.
+int64_t gpu_start(const GpuFence* gpu) {
+    g_gpu_bound = g_gpu_held = false;
+    const bool idle_gap = g_idle_prev;  // the GPU idled before the frame below
+    g_idle_prev = g_idle_last;
+    if (!gpu || g_gpu_off || gpu->value < 2) return 0;
+    const uint64_t v = gpu->value - 1;
+    if (gpu->done(gpu->self, v)) return 0;  // the GPU keeps up
+    if (!gpu->wait(gpu->self, v, 100)) {
+        // A very slow GPU frame (loading) or a hung device: no timing from
+        // this one; give up on the fence if it keeps happening.
+        g_gpu_off = ++g_gpu_timeouts >= 3;
+        return 0;
+    }
+    g_gpu_timeouts = 0;
+    const int64_t t = qpc();
+    if (g_gpu_seen == v - 1 && !idle_gap) {
+        g_gpu_gap[g_gpu_at] = static_cast<uint32_t>(std::min<int64_t>(t - g_gpu_seen_at, 0x7FFFFFFF));
+        g_gpu_at = (g_gpu_at + 1) % kGpuWindow;
+        if (g_gpu_n < kGpuWindow) ++g_gpu_n;
+    }
+    g_gpu_seen = v;
+    g_gpu_seen_at = t;
+    g_gpu_bound = true;
+    if (g_gpu_n < 4 || g_work_n < kMinSamples) return 0;
+    g_gpu_held = true;
+    return t + gpu_frame_time() - g_predicted - g_gpu_margin;
+}
+
+// At a submission: did the GPU run out of work (the hold was too long)?
+void gpu_check_idle(const GpuFence* gpu) {
+    g_idle_last = false;
+    if (!gpu || g_gpu_off || !g_gpu_held) return;
+    g_idle_last = gpu->done(gpu->self, gpu->value);
+    const int64_t cap = std::min<int64_t>(us_to_qpc(4000), gpu_frame_time() / 2);
+    if (g_idle_last) {
+        g_gpu_margin = std::min(cap, g_gpu_margin + us_to_qpc(200));
+        g_gpu_clean = 0;
+    } else if (++g_gpu_clean >= 30) {
+        g_gpu_margin = std::max(us_to_qpc(250), g_gpu_margin - us_to_qpc(50));
+        g_gpu_clean = 0;
+    }
 }
 
 void add_work(int64_t work) {
@@ -151,7 +234,7 @@ bool select(const void* chain, int fps, int mode, int64_t now) {
 }
 }  // namespace
 
-uint32_t before_present(const void* chain, int fps, int mode) {
+uint32_t before_present(const void* chain, int fps, int mode, const GpuFence* gpu) {
     if (fps <= 0 || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
     const int64_t now = qpc();
     uint32_t waited = 0;
@@ -162,7 +245,8 @@ uint32_t before_present(const void* chain, int fps, int mode) {
         } else {
             if (mode == kLowLatency) {
                 if (g_start) add_work(now - g_start);
-                adapt_margin(now);
+                if (!g_gpu_bound) adapt_margin(now);  // late because of the GPU: not a prediction error
+                gpu_check_idle(gpu);
             }
             if (g_target && now < g_target) {
                 wait_until(g_target);
@@ -182,7 +266,7 @@ uint32_t before_present(const void* chain, int fps, int mode) {
     return waited;
 }
 
-uint32_t after_present(const void* chain, int fps, int mode) {
+uint32_t after_present(const void* chain, int fps, int mode, const GpuFence* gpu) {
     if (fps <= 0 || mode == kPresentEdge || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
     uint32_t waited = 0;
     if (chain == g_primary && g_in_frame && fps == g_fps && mode == g_mode) {
@@ -191,8 +275,10 @@ uint32_t after_present(const void* chain, int fps, int mode) {
         int64_t start = now;
         if (mode == kLowLatency) {
             predict();
-            const int64_t at = g_target - g_predicted - g_margin;
-            if (g_target && now < at) {
+            int64_t at = g_target ? g_target - g_predicted - g_margin : 0;
+            at = std::max(at, gpu_start(gpu));  // may wait for the GPU
+            start = qpc();
+            if (at && start < at) {
                 wait_until(at);
                 start = qpc();
             }
@@ -209,6 +295,13 @@ uint32_t after_present(const void* chain, int fps, int mode) {
     }
     ReleaseSRWLockExclusive(&g_lock);
     return waited;
+}
+
+const void* primary() {
+    AcquireSRWLockShared(&g_lock);
+    const void* p = g_primary;
+    ReleaseSRWLockShared(&g_lock);
+    return p;
 }
 
 void reset() { g_reset.store(true, std::memory_order_release); }
