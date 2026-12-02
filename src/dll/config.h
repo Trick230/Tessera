@@ -12,6 +12,8 @@ struct Config {
     int fps_limit_mhz = 0;      // P1: frame limiter in millihertz (59.94 fps = 59940), 0 = off
     bool fps_auto = false;      // P1: fps_limit=auto, a VRR cap below the monitor's refresh rate
     int limiter_mode = 1;       // P1: 0 wait before Present, 1 low latency, 2 wait at frame start
+    bool limiter_vblank = false;  // P1 modes 0/1, cap = refresh rate: lock presents to the display's vertical blanks
+    int limiter_vblank_lead_us = 2000;  // starting lead of a present before its blank (adapted at run time)
     bool limiter_gpu = true;    // P1 mode 1: hold frame starts on GPU completion when the GPU is the limit
     int max_frame_latency = 0;  // P3: DXGI maximum frame latency, 0 = leave the game's
     bool d3d11_call_diagnostics = false;
