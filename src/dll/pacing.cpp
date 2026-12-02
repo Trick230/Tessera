@@ -121,14 +121,20 @@ void fence_signal(IDXGISwapChain* sc) {
 bool gpu_feedback() { return config().limiter_gpu && config().limiter_mode == limiter::kLowLatency; }
 }  // namespace
 
-uint32_t pace_before_present_any(const void* chain) {
+uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu) {
     const int fps = config().fps_limit;
-    return fps > 0 ? limiter::before_present(chain, fps, config().limiter_mode) : 0;
+    if (!gpu_feedback()) gpu = nullptr;
+    return fps > 0 ? limiter::before_present(chain, fps, config().limiter_mode, gpu) : 0;
 }
 
-uint32_t pace_after_present_any(const void* chain) {
+uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu) {
     const int fps = config().fps_limit;
-    return fps > 0 ? limiter::after_present(chain, fps, config().limiter_mode) : 0;
+    if (!gpu_feedback()) gpu = nullptr;
+    return fps > 0 ? limiter::after_present(chain, fps, config().limiter_mode, gpu) : 0;
+}
+
+bool pace_gpu_signal(const void* chain) {
+    return config().fps_limit > 0 && gpu_feedback() && limiter::primary() == chain;
 }
 
 // D3D11/D3D12: with the GPU fence (limiter mode 1).
