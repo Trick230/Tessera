@@ -80,7 +80,7 @@ offline in the executable and checked by the layer before each write.
 `fps_limit` caps the frame rate on every API the layer covers.
 
 - `limiter_mode=1` (default) holds the start of each frame for the time its work is predicted not to need
-  (p90 of the last 32 frames plus an adaptive margin), then aligns the present to the cadence, so input is
+  (p90 of the last 32 frames plus an adaptive margin of at most 1/16 of the interval), then aligns the present to the cadence, so input is
   sampled shortly before the frame is shown. A late frame (stutter) is presented at once and the cadence
   restarts from it, without a burst of short frames.
 - `limiter_mode=0` waits just before the present: steady, up to one interval of added latency.
@@ -219,6 +219,7 @@ scripts (they do not build; run `build.ps1` first):
 | `tests/run_phase4.ps1` | Prediction, dedup and I/O prefetch |
 | `tests/run_quality.ps1` | Mip feedback and BC7/BC6H recompression (needs `-Quality`) |
 | `tests/run_vulkan_replay.ps1` | Vulkan recording and replay (needs `-Vulkan`) |
+| `tests/limiter_sim/run.sh` | Limiter core on a virtual clock against synthetic loads; any host with clang (`sh tests/limiter_sim/run.sh [limiter.cpp] [frames] [seeds]`) |
 
 CI builds and tests every push on Windows Server 2022 and cross-builds on Ubuntu 24.04, with the toolchain
 and build trees cached. Its GPU is the Microsoft Basic Render Driver (no dedicated VRAM), so the smoke test
