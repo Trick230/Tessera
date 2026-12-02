@@ -97,7 +97,9 @@ fixed-refresh display set the refresh rate itself instead. Values below 20 or ab
   also flushed before the present waits for its target, so the GPU works during that wait. The fence is
   freed with its swap chain. Needs D3D11.4 (Windows 10 1703) for D3D11; `limiter_gpu=0` turns it off.
 - Waits sleep on a high-resolution waitable timer and spin only for the last stretch, sized from the
-  timer's measured wake-up lateness (97th percentile + 0.1 ms, between 0.2 and 4 ms).
+  timer's measured wake-up lateness (97th percentile + 0.1 ms, between 0.2 and 4 ms). Between clock polls
+  that stretch waits in a light state, about a microsecond at a time: `TPAUSE` on Intel CPUs with WAITPKG,
+  `MWAITX` on AMD, `PAUSE` otherwise; it frees the core's other hardware thread and draws less power.
 - `limiter_mode=0` waits just before the present: steady, up to one interval of added latency.
 - `limiter_mode=2` waits only at the frame start: lowest latency, uneven cadence.
 
