@@ -83,6 +83,14 @@ struct Stats {
 };
 Stats stats();
 
+// The game's own frame start on its game thread, before it samples input
+// (Reflex: NvAPI_D3D_Sleep), kLowLatency only. Holds the start so that the
+// frame, after its learned start -> present time (p90 plus the margin),
+// reaches the next free present target just in time; while a game calls it,
+// the start hold after the present (after_present) is off. Never holds more
+// than one interval. Returns the time waited in microseconds.
+uint32_t game_frame_start(int rate_mhz, int mode);
+
 // The chain being paced (null before any). Never blocks.
 const void* primary();
 

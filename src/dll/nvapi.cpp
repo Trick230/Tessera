@@ -8,6 +8,8 @@
 // except the few memory.cpp wants (memory_import_hook), patched the same way
 // in import tables and in GetProcAddress results.
 //   M1: NvAPI_GPU_GetMemoryInfo(Ex) reports at most the budget the game is given.
+//   P1: NvAPI_D3D_Sleep (Reflex, the game's frame start) also holds the start
+//       for the limiter (limiter_game_sleep), after the driver's own sleep.
 #include "nvapi.h"
 
 #include <windows.h>
@@ -21,6 +23,7 @@
 #include "log.h"
 #include "memory.h"
 #include "module.h"
+#include "pacing.h"
 #include "stream_io.h"
 
 namespace tessera {
@@ -34,6 +37,9 @@ using GetProc = FARPROC(WINAPI*)(HMODULE, LPCSTR);
 // Ids from the public NVAPI interface table.
 constexpr unsigned kGetMemoryInfo = 0x07F9B368;
 constexpr unsigned kGetMemoryInfoEx = 0xC0599498;
+constexpr unsigned kD3DSleep = 0x852CD1D2;  // NvAPI_D3D_Sleep(IUnknown* device)
+using D3DSleep = NvStatus(__cdecl*)(void*);
+std::atomic<D3DSleep> g_d3d_sleep{nullptr};
 
 GetProc g_get_proc = nullptr;  // written once in DllMain, before the patch
 std::atomic<QueryInterface> g_qi{nullptr};
@@ -87,6 +93,12 @@ NvStatus __cdecl hk_get_memory_info_ex(void* gpu, uint64_t* info) {
     return st;
 }
 
+NvStatus __cdecl hk_d3d_sleep(void* dev) {
+    const NvStatus st = g_d3d_sleep.load(std::memory_order_relaxed)(dev);
+    pace_game_frame_start();
+    return st;
+}
+
 void* __cdecl hk_query_interface(unsigned id) {
     void* const p = g_qi.load(std::memory_order_relaxed)(id);
     if (!p) return p;
@@ -96,6 +108,12 @@ void* __cdecl hk_query_interface(unsigned id) {
         GetMemoryInfo expected = nullptr;
         g_mem.compare_exchange_strong(expected, reinterpret_cast<GetMemoryInfo>(p));
         return reinterpret_cast<void*>(&hk_get_memory_info);
+    }
+    if (id == kD3DSleep) {
+        D3DSleep expected = nullptr;
+        g_d3d_sleep.compare_exchange_strong(expected, reinterpret_cast<D3DSleep>(p));
+        if (g_d3d_sleep.load(std::memory_order_relaxed) != reinterpret_cast<D3DSleep>(p)) return p;
+        return reinterpret_cast<void*>(&hk_d3d_sleep);
     }
     if (id == kGetMemoryInfoEx) {
         GetMemoryInfoEx expected = nullptr;

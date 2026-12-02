@@ -361,6 +361,12 @@ const limiter::VblankClock g_vblank_clock{nullptr, vb_sample, vb_pending};
 int cap_mhz() { return config().fps_auto ? g_auto_rate.load(std::memory_order_relaxed) : config().fps_limit_mhz; }
 }  // namespace
 
+void pace_game_frame_start() {
+    if (!config().limiter_game_sleep) return;
+    const int rate = cap_mhz();
+    if (rate > 0) limiter::game_frame_start(rate, config().limiter_mode);
+}
+
 // Vulkan: no vblank clock (no frame statistics to see a missed blank).
 uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu) {
     track_display(chain, nullptr, nullptr);
