@@ -26,4 +26,5 @@ void YieldProcessor();
 inline BOOL TryAcquireSRWLockExclusive(SRWLOCK*) { return TRUE; }
 inline void ReleaseSRWLockExclusive(SRWLOCK*) {}
 inline void AcquireSRWLockShared(SRWLOCK*) {}
+inline BOOL TryAcquireSRWLockShared(SRWLOCK*) { return TRUE; }
 inline void ReleaseSRWLockShared(SRWLOCK*) {}
