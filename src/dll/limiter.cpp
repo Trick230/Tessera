@@ -28,6 +28,10 @@
 
 #include <algorithm>
 #include <atomic>
+#if defined(_M_X64) || defined(_M_IX86)
+#include <intrin.h>
+#define TESSERA_USER_WAIT 1  // not in the host simulator (tests/limiter_sim)
+#endif
 
 namespace tessera::limiter {
 namespace {
@@ -68,6 +72,47 @@ void note_late(int64_t late) {
     g_spin = std::clamp<int64_t>(copy[at] + g_freq / 10000, g_freq / 5000, g_freq / 250);  // +0.1 ms, 0.2..4 ms
 }
 
+// The last stretch of a wait polls the clock. Between polls the core waits
+// in a light state instead of spinning: TPAUSE (Intel, WAITPKG; C0.1, the
+// fastest wake-up) or MWAITX with C-states off (AMD), about a microsecond at a
+// time, so the overshoot stays far below the clock's resolution. It frees
+// the core's other hardware thread and draws less power than PAUSE in a
+// loop. Without either (or under a hypervisor that hides them) it is PAUSE.
+#ifdef TESSERA_USER_WAIT
+constexpr unsigned kPauseCycles = 2000;  // TSC cycles: ~0.5-1 us
+alignas(64) volatile int g_pause_line = 0;  // MWAITX needs an address to monitor; nothing writes it
+
+enum PauseKind { kPausePlain, kPauseTpause, kPauseMwaitx };
+const PauseKind g_pause_kind = [] {
+    int r[4];
+    __cpuidex(r, 0, 0);
+    if (r[0] >= 7) {
+        __cpuidex(r, 7, 0);
+        if (r[2] & (1 << 5)) return kPauseTpause;  // CPUID.7.0:ECX.WAITPKG
+    }
+    __cpuid(r, static_cast<int>(0x80000000));
+    if (static_cast<unsigned>(r[0]) >= 0x80000001u) {
+        __cpuid(r, static_cast<int>(0x80000001));
+        if (r[2] & (1 << 29)) return kPauseMwaitx;  // CPUID.80000001:ECX.MONITORX
+    }
+    return kPausePlain;
+}();
+
+__attribute__((target("waitpkg"))) void pause_tpause() { _tpause(1, __rdtsc() + kPauseCycles); }
+__attribute__((target("mwaitx"))) void pause_mwaitx() {
+    _mm_monitorx(const_cast<int*>(&g_pause_line), 0, 0);
+    _mm_mwaitx(2, 0xF0, kPauseCycles);  // ECX bit 1: timer; EAX 0xF0: no C-state
+}
+
+void cpu_pause() {
+    if (g_pause_kind == kPauseTpause) pause_tpause();
+    else if (g_pause_kind == kPauseMwaitx) pause_mwaitx();
+    else YieldProcessor();
+}
+#else
+void cpu_pause() { YieldProcessor(); }
+#endif
+
 // Sleeps on a waitable timer until the expected wake-up lateness before the
 // deadline, then spins. The high-resolution timer (Windows 10 1803+) wakes
 // within a fraction of a millisecond; without it the plain timer's lateness
@@ -89,7 +134,7 @@ void wait_until(int64_t deadline) {
                 note_late(qpc() - wake);
         }
     }
-    while (qpc() < deadline) YieldProcessor();
+    while (qpc() < deadline) cpu_pause();
 }
 
 constexpr int kWindow = 32;     // frames of work history
