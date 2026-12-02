@@ -100,7 +100,7 @@ SRWLOCK g_lock = SRWLOCK_INIT;
 std::atomic<bool> g_reset{false};  // applied by the next paced frame
 std::atomic<const void*> g_primary{nullptr};  // written under g_lock, read anywhere
 int64_t g_primary_last = 0;  // last release of the primary chain
-int g_fps = 0;
+int g_rate = 0;  // millihertz
 int g_mode = -1;
 int64_t g_interval = 0;
 int64_t g_target = 0;       // next present target, 0 = none yet
@@ -262,17 +262,17 @@ void adapt_margin(int64_t now) {
 }
 
 // The caller holds g_lock. False when `chain` is not the one to pace.
-bool select(const void* chain, int fps, int mode, int64_t now) {
+bool select(const void* chain, int rate, int mode, int64_t now) {
     const void* primary = g_primary.load(std::memory_order_relaxed);
     if (primary != chain) {
         if (primary && now - g_primary_last < g_freq) return false;
         g_primary.store(chain, std::memory_order_release);
         clear_timing();
     }
-    if (fps != g_fps || mode != g_mode) {
-        g_fps = fps;
+    if (rate != g_rate || mode != g_mode) {
+        g_rate = rate;
         g_mode = mode;
-        g_interval = g_freq / fps;
+        g_interval = g_freq * 1000 / rate;
         clear_timing();
     }
     if (g_reset.exchange(false, std::memory_order_acquire)) clear_timing();
@@ -280,11 +280,11 @@ bool select(const void* chain, int fps, int mode, int64_t now) {
 }
 }  // namespace
 
-uint32_t before_present(const void* chain, int fps, int mode, const GpuFence* gpu) {
-    if (fps <= 0 || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
+uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* gpu) {
+    if (rate <= 0 || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
     const int64_t now = qpc();
     uint32_t waited = 0;
-    if (select(chain, fps, mode, now)) {
+    if (select(chain, rate, mode, now)) {
         int64_t release = now;
         if (mode == kFrameStart) {
             // Cadence is held at the start of the frame; present when done.
@@ -317,10 +317,10 @@ uint32_t before_present(const void* chain, int fps, int mode, const GpuFence* gp
     return waited;
 }
 
-uint32_t after_present(const void* chain, int fps, int mode, const GpuFence* gpu) {
-    if (fps <= 0 || mode == kPresentEdge || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
+uint32_t after_present(const void* chain, int rate, int mode, const GpuFence* gpu) {
+    if (rate <= 0 || mode == kPresentEdge || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
     uint32_t waited = 0;
-    if (chain == g_primary.load(std::memory_order_relaxed) && g_in_frame && fps == g_fps && mode == g_mode) {
+    if (chain == g_primary.load(std::memory_order_relaxed) && g_in_frame && rate == g_rate && mode == g_mode) {
         g_in_frame = false;
         const int64_t now = qpc();
         int64_t start = now;

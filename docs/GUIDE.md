@@ -77,7 +77,12 @@ offline in the executable and checked by the layer before each write.
 
 ## Frame limiter
 
-`fps_limit` caps the frame rate on every API the layer covers.
+`fps_limit` caps the frame rate on every API the layer covers: a rate with up to three decimals
+(`fps_limit=59.94`), or `fps_limit=auto` for a variable refresh rate display: refresh - refresh²/3600 of the
+monitor showing the game (144 Hz -> 138.2 fps, 60 Hz -> 59 fps), so frames stay inside the VRR range instead
+of reaching V-Sync or tearing. The exact refresh rate comes from the display configuration; the monitor is
+checked every 120 frames (window moved, mode changed) and the cap is logged (`limiter: auto cap`). On a
+fixed-refresh display set the refresh rate itself instead. Values below 20 or above 1000 turn it off.
 
 - `limiter_mode=1` (default) holds the start of each frame for the time its work is predicted not to need
   (p90 of the last 32 frames plus an adaptive margin of at most 1/16 of the interval), then aligns the present to the cadence, so input is
