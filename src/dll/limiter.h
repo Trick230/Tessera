@@ -37,10 +37,11 @@ struct GpuFence {
 // The outermost present call of `chain`, before the real present. Only the
 // primary chain (the first presenting, replaced after a second of silence) is
 // paced; another chain presenting concurrently is never blocked.
+// `rate_mhz`: the cap in millihertz (59.94 fps = 59940).
 // Returns the time waited in microseconds.
 // `gpu` (optional, kLowLatency): fence of `chain`; submitted here when `chain`
 // is the paced one.
-uint32_t before_present(const void* chain, int fps, int mode, const GpuFence* gpu = nullptr);
+uint32_t before_present(const void* chain, int rate_mhz, int mode, const GpuFence* gpu = nullptr);
 
 // After the real present of `chain` returned. Returns the time waited in
 // microseconds (the start of the next frame was held). With `gpu`
@@ -48,7 +49,7 @@ uint32_t before_present(const void* chain, int fps, int mode, const GpuFence* gp
 // the frame's submission is predicted to reach the GPU just as it finishes
 // the one before, so frames do not queue up (latency of one GPU frame
 // instead of the swap chain's queue).
-uint32_t after_present(const void* chain, int fps, int mode, const GpuFence* gpu = nullptr);
+uint32_t after_present(const void* chain, int rate_mhz, int mode, const GpuFence* gpu = nullptr);
 
 // The chain being paced (null before any). Never blocks.
 const void* primary();
