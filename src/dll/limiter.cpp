@@ -473,6 +473,18 @@ uint32_t after_present(const void* chain, int rate, int mode, const GpuFence* gp
     return waited;
 }
 
+Stats stats() {
+    Stats s{};
+    if (!TryAcquireSRWLockShared(&g_lock)) return s;
+    s.rate_mhz = g_rate;
+    s.work_us = g_mode == kLowLatency ? qpc_to_us(g_predicted) : 0;
+    s.margin_us = g_mode == kLowLatency ? qpc_to_us(g_margin) : 0;
+    s.gpu_bound = g_gpu_bound;
+    s.vblank_locked = g_vb_locked;
+    ReleaseSRWLockShared(&g_lock);
+    return s;
+}
+
 void set_vblank(const VblankClock* clock, int lead_us) {
     g_vblank_lead.store(lead_us, std::memory_order_relaxed);
     g_vblank.store(clock, std::memory_order_release);
