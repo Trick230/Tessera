@@ -113,6 +113,16 @@ focus, the primary monitor).
   Simulator (bench load, 59.94 Hz, V-Sync): latency 20.3 -> 13.8 ms mean, 30.0 -> 16.4 ms p99, missed
   blanks 0.26% -> 0.02%. Not used at a fraction of the refresh rate (72 on 144 Hz), where it measured worse.
   The log shows `limiter: vblank clock ok|unavailable`.
+- `limiter_game_sleep=1` (off by default; mode 1, D3D11 and D3D12 games with NVIDIA Reflex): the game calls
+  `NvAPI_D3D_Sleep` at the start of each frame on its game thread, before it samples input. The layer holds
+  the frame there (after the driver's own sleep) until a lead before the next free present target, instead
+  of after the present. The lead (frame start to present: simulation, render thread, frames in flight) is
+  found in closed loop, as LatencyFleX does: an early present shrinks it by an eighth of the excess over the
+  margin, a late one grows it by the lateness plus the margin. While a game calls it, the start hold after
+  the present is off; 30 presents without a call bring it back. Simulator, engine with a game and a render
+  thread (one frame in flight): latency 40.3 -> 17.3 ms mean (p99 59 -> 25.5) at 60 FPS, 16.9 -> 7.5 ms at
+  144 FPS (missed intervals 0.34% -> 0.69%), same frame rate. Vulkan (`VK_NV_low_latency2`), AMD Anti-Lag 2
+  and Intel XeLL markers are not used yet.
 - `rtss_osd=1` (off by default): while RivaTuner Statistics Server runs, the limiter's numbers appear in its
   on-screen display, twice a second: cap, frame rate, mean wait, predicted work, margin, and whether the GPU
   is the limit or presents are locked to vertical blanks. It uses one OSD slot of RTSS's public shared memory

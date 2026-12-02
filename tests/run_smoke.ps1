@@ -57,6 +57,17 @@ function CheckPacing {
                 [math]::Abs([double]$Matches[1] - $want) -lt 0.1
             Check "fps_limit=$cap paces at $([math]::Round($want, 3)) ms" $ok
         }
+        # limiter_game_sleep: the frame start is held inside the game's NvAPI_D3D_Sleep
+        # (4 ms of work: ~12 ms held there), the cadence stays, and the work reaches
+        # its present shortly (the start -> present lead converged).
+        $env:TESSERA_DATA_DIR = Join-Path $run "data-game-sleep"
+        Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_game_sleep=1" -Encoding ascii
+        $out = & "$run\d3d11_smoke.exe" --game-sleep
+        $code = $LASTEXITCODE
+        $out | Write-Host
+        $ok = $code -eq 0 -and "$out" -match 'median=([0-9.]+) ms, held in sleep mean=([0-9.]+) ms, sleep to present mean=([0-9.]+) ms' -and
+            [math]::Abs([double]$Matches[1] - 16.667) -lt 0.2 -and [double]$Matches[2] -gt 8 -and [double]$Matches[3] -lt 7
+        Check "limiter_game_sleep=1 holds the frame inside NvAPI_D3D_Sleep" $ok
         # limiter_vblank: the clock is set up and logged; the cadence holds (a blit
         # swap chain has no frame statistics, so it never locks here).
         $env:TESSERA_DATA_DIR = Join-Path $run "data-vblank"
