@@ -85,6 +85,8 @@ function CheckPacing {
             elseif ("$out" -match '^SKIP') { $gpu[$on] = "skip" }
         }
         if ($gpu[0] -eq "skip" -or $gpu[1] -eq "skip") { "SKIP GPU-bound limiter bench (no D3D11 fence)" }
+        # WARP runs the "GPU" work on the CPU: per-run calibration and frame rate are noise there.
+        elseif ($basicRender) { "SKIP GPU-bound limiter bench check (Microsoft Basic Render Driver)" }
         else {
             $ok = $gpu[0] -and $gpu[1] -and $gpu[1][0] -lt 0.8 * $gpu[0][0] -and $gpu[1][1] -gt 0.9 * $gpu[0][1]
             Check "GPU-bound limiter: GPU feedback cuts latency, keeps the frame rate" $ok
