@@ -70,6 +70,20 @@ function CheckPacing {
                 [double]$Matches[1] -lt 13.5 -and [int]$Matches[2] -eq 0 -and [int]$Matches[3] -le 15
             Check "$api low-latency limiter: latency, no catch-up after stutters, cadence" $ok
         }
+        # GPU-bound load: GPU feedback (limiter_gpu) keeps frames from queuing in the swap chain.
+        $gpu = @{}
+        foreach ($on in 0, 1) {
+            Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1`nlimiter_gpu=$on" -Encoding ascii
+            $out = & "$run\d3d11_smoke.exe" --limiter-gpubench 60
+            "limiter_gpu=$on $out" | Write-Host
+            if ("$out" -match 'latency mean=([0-9.]+) .*fps=([0-9.]+)') { $gpu[$on] = @([double]$Matches[1], [double]$Matches[2]) }
+            elseif ("$out" -match '^SKIP') { $gpu[$on] = "skip" }
+        }
+        if ($gpu[0] -eq "skip" -or $gpu[1] -eq "skip") { "SKIP GPU-bound limiter bench (no D3D11 fence)" }
+        else {
+            $ok = $gpu[0] -and $gpu[1] -and $gpu[1][0] -lt 0.8 * $gpu[0][0] -and $gpu[1][1] -gt 0.9 * $gpu[0][1]
+            Check "GPU-bound limiter: GPU feedback cuts latency, keeps the frame rate" $ok
+        }
     } finally { $env:TESSERA_DATA_DIR = $previousDataDir }
 }
 

@@ -18,15 +18,34 @@ enum Mode : int {
     kFrameStart = 2,
 };
 
+// GPU completion of presented frames, implemented per API (a D3D11/D3D12
+// fence signalled just before each present, or a Vulkan fence). `value` is
+// the value signalled for the last presented frame, 0 when none yet.
+struct GpuFence {
+    void* self;
+    uint64_t value;
+    bool (*done)(void* self, uint64_t value);
+    // Blocks until `value` completed or `timeout_ms` passed; false on timeout.
+    bool (*wait)(void* self, uint64_t value, uint32_t timeout_ms);
+};
+
 // The outermost present call of `chain`, before the real present. Only the
 // primary chain (the first presenting, replaced after a second of silence) is
 // paced; another chain presenting concurrently is never blocked.
 // Returns the time waited in microseconds.
-uint32_t before_present(const void* chain, int fps, int mode);
+// `gpu` (optional, kLowLatency): fence of the frames presented so far.
+uint32_t before_present(const void* chain, int fps, int mode, const GpuFence* gpu = nullptr);
 
 // After the real present of `chain` returned. Returns the time waited in
-// microseconds (the start of the next frame was held).
-uint32_t after_present(const void* chain, int fps, int mode);
+// microseconds (the start of the next frame was held). With `gpu`
+// (kLowLatency), when the GPU is the bottleneck the start is also held until
+// the frame's submission is predicted to reach the GPU just as it finishes
+// the one before, so frames do not queue up (latency of one GPU frame
+// instead of the swap chain's queue).
+uint32_t after_present(const void* chain, int fps, int mode, const GpuFence* gpu = nullptr);
+
+// The chain being paced (null before any).
+const void* primary();
 
 // Forgets the cadence and prediction (another pacer took over, or resumed).
 void reset();

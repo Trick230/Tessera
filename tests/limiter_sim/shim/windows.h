@@ -24,3 +24,5 @@ DWORD WaitForSingleObject(HANDLE, DWORD);
 void YieldProcessor();
 inline BOOL TryAcquireSRWLockExclusive(SRWLOCK*) { return TRUE; }
 inline void ReleaseSRWLockExclusive(SRWLOCK*) {}
+inline void AcquireSRWLockShared(SRWLOCK*) {}
+inline void ReleaseSRWLockShared(SRWLOCK*) {}
