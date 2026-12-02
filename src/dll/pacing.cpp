@@ -8,33 +8,83 @@
 #include <d3d11_4.h>
 #include <d3d12.h>
 
+#include <atomic>
+
 #include "config.h"
 #include "limiter.h"
 #include "log.h"
 
 namespace tessera {
 namespace {
-// GPU completion for the paced swap chain (limiter mode 1): a fence of our
-// own, signalled on the game's queue just before each present. It holds a
-// reference on the device, dropped as soon as another swap chain becomes the
-// paced one (a recreated device is then freed). Only the presenting thread
-// of the primary chain touches it.
-struct ChainFence {
-    const void* chain = nullptr;
-    IUnknown* device = nullptr;  // D3D11 device or D3D12 queue the fence was made for (owned)
+// GPU completion per swap chain (limiter mode 1): a fence of our own,
+// signalled on the game's queue once per frame of the paced chain, before the
+// alignment wait (D3D11 also flushes there, so the GPU starts the frame while
+// the present waits). The state lives in private data the swap chain holds:
+// its last Release (swap chain destroyed) frees the fence, so a removed or
+// recreated device is never kept alive past its swap chain.
+// {3b8e6d21-7c4f-4a95-9e0d-1f6a2c8b5e73}
+constexpr GUID kPacingGuid = {0x3b8e6d21, 0x7c4f, 0x4a95, {0x9e, 0x0d, 0x1f, 0x6a, 0x2c, 0x8b, 0x5e, 0x73}};
+
+struct ChainFence : IUnknown {
+    std::atomic<IDXGISwapChain*> sc{nullptr};  // owner; null when the slot is free
+    std::atomic<long> refs{0};
+    // Not owned: the swap chain holds its device (D3D11) or queue (D3D12).
+    ID3D11Device* dev11 = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    // Owned, made on the first submit (only for the paced chain).
     ID3D11DeviceContext4* ctx = nullptr;
     ID3D11Fence* f11 = nullptr;
     ID3D12Fence* f12 = nullptr;
     HANDLE event = nullptr;
     uint64_t value = 0;
-    bool unsupported = false;  // no fence on this chain: limiter without GPU feedback
+    bool made = false;
+    bool unsupported = false;  // no fence: the limiter runs without GPU feedback
     limiter::GpuFence api{};
+
+    void free_fence() {
+        if (ctx) ctx->Release();
+        if (f11) f11->Release();
+        if (f12) f12->Release();
+        if (event) CloseHandle(event);
+        ctx = nullptr;
+        f11 = nullptr;
+        f12 = nullptr;
+        event = nullptr;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        if (!out) return E_POINTER;
+        if (id != __uuidof(IUnknown)) {
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        *out = static_cast<IUnknown*>(this);
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const long n = --refs;
+        if (n == 0) {
+            free_fence();
+            sc.store(nullptr, std::memory_order_release);
+        }
+        return static_cast<ULONG>(n);
+    }
 };
-ChainFence g_fence;
+constexpr int kChains = 16;  // live swap chains with a fence; more run without GPU feedback
+ChainFence g_chains[kChains];
+SRWLOCK g_chains_lock = SRWLOCK_INIT;  // claims only; lookups are lock-free
+
+ChainFence* chain_fence(IDXGISwapChain* sc) {
+    for (ChainFence& c : g_chains)
+        if (c.sc.load(std::memory_order_acquire) == sc) return c.unsupported ? nullptr : &c;
+    return nullptr;
+}
 
 uint64_t completed(const ChainFence& f) {
     return f.f11 ? f.f11->GetCompletedValue() : f.f12 ? f.f12->GetCompletedValue() : UINT64_MAX;
 }
+// A removed device reports UINT64_MAX: always done, the limiter stops holding.
 bool fence_done(void* self, uint64_t v) { return completed(*static_cast<ChainFence*>(self)) >= v; }
 bool fence_wait(void* self, uint64_t v, uint32_t timeout_ms) {
     ChainFence& f = *static_cast<ChainFence*>(self);
@@ -49,73 +99,49 @@ bool fence_wait(void* self, uint64_t v, uint32_t timeout_ms) {
     return true;
 }
 
-void fence_clear() {
-    if (g_fence.ctx) g_fence.ctx->Release();
-    if (g_fence.f11) g_fence.f11->Release();
-    if (g_fence.f12) g_fence.f12->Release();
-    if (g_fence.device) g_fence.device->Release();
-    const HANDLE ev = g_fence.event;
-    g_fence = ChainFence{};
-    g_fence.event = ev;  // reused
-}
-
-// The fence of `sc`, created on first use; null when unavailable (D3D11
-// before Windows 10 1703, or a failure). `dev` is the swap chain's device
-// (D3D11 device or D3D12 queue), checked every frame: a swap chain address
-// reused by a new device must not keep the old fence.
-bool fence_setup(IDXGISwapChain* sc, IUnknown* dev, bool d3d12) {
-    if (g_fence.chain == sc && g_fence.device == dev) return !g_fence.unsupported;
-    fence_clear();
-    g_fence.chain = sc;
-    g_fence.device = dev;
-    dev->AddRef();
-    g_fence.unsupported = true;
-    if (!g_fence.event) g_fence.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!g_fence.event) return false;
-    if (d3d12) {
+// The fence of the chain, made once (D3D11 needs Windows 10 1703+).
+bool fence_make(ChainFence& f) {
+    f.made = true;
+    f.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (f.event && f.queue) {
         ID3D12Device* d = nullptr;
-        if (SUCCEEDED(static_cast<ID3D12CommandQueue*>(dev)->GetDevice(IID_PPV_ARGS(&d)))) {
-            d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence.f12));
+        if (SUCCEEDED(f.queue->GetDevice(IID_PPV_ARGS(&d)))) {
+            if (FAILED(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f.f12)))) f.f12 = nullptr;
             d->Release();
         }
-    } else {
+    } else if (f.event && f.dev11) {
         ID3D11Device5* d5 = nullptr;
-        if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&d5)))) {
+        if (SUCCEEDED(f.dev11->QueryInterface(IID_PPV_ARGS(&d5)))) {
             ID3D11DeviceContext* ctx = nullptr;
             d5->GetImmediateContext(&ctx);
-            if (ctx && SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&g_fence.ctx))) &&
-                FAILED(d5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence.f11))))
-                g_fence.f11 = nullptr;
+            if (ctx && SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&f.ctx))) &&
+                FAILED(d5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&f.f11))))
+                f.f11 = nullptr;
             if (ctx) ctx->Release();
             d5->Release();
         }
     }
-    g_fence.unsupported = !g_fence.f11 && !g_fence.f12;
-    logf("limiter GPU feedback: %s", g_fence.unsupported ? "unavailable" : d3d12 ? "D3D12 fence" : "D3D11 fence");
-    g_fence.api = {&g_fence, 0, fence_done, fence_wait};
-    return !g_fence.unsupported;
+    const bool ok = f.f11 || f.f12;
+    if (!ok) {
+        f.free_fence();
+        f.unsupported = true;
+    }
+    logf("limiter GPU feedback: %s", !ok ? "unavailable" : f.f12 ? "D3D12 fence" : "D3D11 fence");
+    return ok;
 }
 
-// Signals the next fence value for the frame about to be presented on `sc`.
-void fence_signal(IDXGISwapChain* sc) {
-    IUnknown* dev = nullptr;
-    bool d3d12 = false;
-    ID3D12CommandQueue* q = nullptr;
-    if (SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&q)))) {
-        dev = q;
-        d3d12 = true;
-    } else if (FAILED(sc->GetDevice(IID_PPV_ARGS(reinterpret_cast<ID3D11Device**>(&dev))))) {
-        return;
+// limiter::GpuFence::submit, under the limiter's lock on the presenting thread.
+void fence_submit(void* self) {
+    ChainFence& f = *static_cast<ChainFence*>(self);
+    if (!f.made && !fence_make(f)) return;
+    if (f.unsupported) return;
+    const uint64_t v = f.value + 1;
+    const HRESULT hr = f.f12 ? f.queue->Signal(f.f12, v) : f.ctx->Signal(f.f11, v);
+    if (SUCCEEDED(hr)) {
+        f.value = v;
+        f.api.value = v;
     }
-    if (fence_setup(sc, dev, d3d12)) {
-        const uint64_t v = g_fence.value + 1;
-        const HRESULT hr = g_fence.f12 ? q->Signal(g_fence.f12, v) : g_fence.ctx->Signal(g_fence.f11, v);
-        if (SUCCEEDED(hr)) {
-            g_fence.value = v;
-            g_fence.api.value = v;
-        }
-    }
-    dev->Release();
+    if (f.ctx) f.ctx->Flush();  // the frame's commands to the GPU now, not after the wait
 }
 
 bool gpu_feedback() { return config().limiter_gpu && config().limiter_mode == limiter::kLowLatency; }
@@ -133,26 +159,47 @@ uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu)
     return fps > 0 ? limiter::after_present(chain, fps, config().limiter_mode, gpu) : 0;
 }
 
-bool pace_gpu_signal(const void* chain) {
-    return config().fps_limit > 0 && gpu_feedback() && limiter::primary() == chain;
-}
 
-// D3D11/D3D12: with the GPU fence (limiter mode 1).
+// D3D11/D3D12: with the swap chain's GPU fence (limiter mode 1).
 uint32_t pace_before_present(IDXGISwapChain* sc) {
     const int fps = config().fps_limit;
     if (fps <= 0) return 0;
-    if (!gpu_feedback()) return limiter::before_present(sc, fps, config().limiter_mode);
-    const bool own = g_fence.chain == sc && !g_fence.unsupported;
-    const uint32_t waited = limiter::before_present(sc, fps, config().limiter_mode, own ? &g_fence.api : nullptr);
-    if (limiter::primary() == sc) fence_signal(sc);
-    return waited;
+    ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
+    return limiter::before_present(sc, fps, config().limiter_mode, f ? &f->api : nullptr);
 }
 
 uint32_t pace_after_present(IDXGISwapChain* sc) {
     const int fps = config().fps_limit;
     if (fps <= 0) return 0;
-    const bool own = gpu_feedback() && g_fence.chain == sc && !g_fence.unsupported;
-    return limiter::after_present(sc, fps, config().limiter_mode, own ? &g_fence.api : nullptr);
+    ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
+    return limiter::after_present(sc, fps, config().limiter_mode, f ? &f->api : nullptr);
+}
+
+void pacing_track(IDXGISwapChain* sc, IUnknown* dev) {
+    if (!sc || !dev) return;
+    ID3D12CommandQueue* q = nullptr;
+    ID3D11Device* d = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&q)))) q->Release();  // kept raw: the swap chain holds it
+    else if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&d)))) d->Release();
+    if (!q && !d) return;  // D3D10 and others: no fence
+    // A new swap chain at the address of the paced one: its GPU history is not ours.
+    if (limiter::primary() == sc) limiter::reset();
+    AcquireSRWLockExclusive(&g_chains_lock);
+    bool tracked = false;  // nested creation (one factory call inside another)
+    for (const ChainFence& c : g_chains) tracked = tracked || c.sc.load(std::memory_order_acquire) == sc;
+    for (ChainFence& c : g_chains) {
+        if (tracked) break;
+        if (c.sc.load(std::memory_order_acquire) || c.refs.load()) continue;
+        c.dev11 = d;
+        c.queue = q;
+        c.value = 0;
+        c.made = c.unsupported = false;
+        c.api = {&c, 0, fence_done, fence_wait, fence_submit};
+        c.sc.store(sc, std::memory_order_release);
+        if (FAILED(sc->SetPrivateDataInterface(kPacingGuid, &c))) c.sc.store(nullptr, std::memory_order_release);
+        break;
+    }
+    ReleaseSRWLockExclusive(&g_chains_lock);
 }
 
 void pacing_on_swapchain(IDXGISwapChain* sc) {
