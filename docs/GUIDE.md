@@ -83,12 +83,16 @@ offline in the executable and checked by the layer before each write.
   (p90 of the last 32 frames plus an adaptive margin of at most 1/16 of the interval), then aligns the present to the cadence, so input is
   sampled shortly before the frame is shown. A late frame (stutter) is presented at once and the cadence
   restarts from it, without a burst of short frames.
-- `limiter_gpu=1` (default, mode 1 on D3D11 and D3D12): when the GPU cannot reach the cap, frames would
-  otherwise queue in the swap chain and each one waits a full GPU frame there. The layer signals a fence of
-  its own before each present and holds the next frame's start until its submission is predicted to reach
-  the GPU just as it finishes the frame before (like Reflex, without the game's help). The hold backs off
-  when the GPU is found idle. Needs D3D11.4 (Windows 10 1703) for D3D11; `limiter_gpu=0` turns it off.
-  Not on Vulkan yet.
+- `limiter_gpu=1` (default, mode 1 on D3D11, D3D12 and Vulkan): when the GPU cannot reach the cap, frames
+  would otherwise queue in the swap chain and each one waits a full GPU frame there. The layer signals a
+  fence of its own on the present queue once per frame and holds the next frame's start until its
+  submission is predicted to reach the GPU just as it finishes the frame before (like Reflex, without the
+  game's help). The hold backs off when the GPU is found idle, never exceeds one interval, and is paused
+  for 600 frames after repeated 100 ms fence timeouts (loading screens). On D3D11 the frame's commands are
+  also flushed before the present waits for its target, so the GPU works during that wait. The fence is
+  freed with its swap chain. Needs D3D11.4 (Windows 10 1703) for D3D11; `limiter_gpu=0` turns it off.
+- Waits sleep on a high-resolution waitable timer and spin only for the last stretch, sized from the
+  timer's measured wake-up lateness (97th percentile + 0.1 ms, between 0.2 and 4 ms).
 - `limiter_mode=0` waits just before the present: steady, up to one interval of added latency.
 - `limiter_mode=2` waits only at the frame start: lowest latency, uneven cadence.
 

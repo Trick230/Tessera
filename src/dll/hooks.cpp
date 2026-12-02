@@ -461,6 +461,7 @@ HRESULT STDMETHODCALLTYPE hk_CreateSwapChain(IDXGIFactory* self, IUnknown* dev, 
     if (!conv) hr = orig<F>(g_create_sc, self)(self, dev, d, out);
     if (SUCCEEDED(hr) && out && *out) {
         flip_track(*out, dev, conv, tearing);
+        pacing_track(*out, dev);
         const DXGI_SWAP_CHAIN_DESC* u = conv ? &flip : d;
         if (u && depth.outer())
             record_swapchain(u->BufferDesc.Width, u->BufferDesc.Height, u->BufferDesc.Format, u->BufferCount,
@@ -488,6 +489,7 @@ HRESULT STDMETHODCALLTYPE hk_CreateSwapChainForHwnd(IDXGIFactory2* self, IUnknow
     if (!conv) hr = orig<F>(g_create_sc_hwnd, self)(self, dev, wnd, d, fs, output, out);
     if (SUCCEEDED(hr) && out && *out) {
         flip_track(*out, dev, conv, tearing);
+        pacing_track(*out, dev);
         const DXGI_SWAP_CHAIN_DESC1* u = conv ? &flip : d;
         if (u && depth.outer())
             record_swapchain(u->Width, u->Height, u->Format, u->BufferCount, u->SwapEffect, u->Flags, conv);
@@ -504,6 +506,7 @@ HRESULT STDMETHODCALLTYPE hk_CreateSwapChainForCoreWindow(IDXGIFactory2* self, I
     const HRESULT hr = orig<F>(g_create_sc_core, self)(self, dev, window, d, output, out);
     if (SUCCEEDED(hr) && out && *out) {
         flip_track(*out, dev, false, false);
+        pacing_track(*out, dev);
         if (d && depth.outer())
             record_swapchain(d->Width, d->Height, d->Format, d->BufferCount, d->SwapEffect, d->Flags, false);
         on_swapchain(*out);
@@ -519,6 +522,7 @@ HRESULT STDMETHODCALLTYPE hk_CreateSwapChainForComposition(IDXGIFactory2* self, 
     const HRESULT hr = orig<F>(g_create_sc_comp, self)(self, dev, d, output, out);
     if (SUCCEEDED(hr) && out && *out) {
         flip_track(*out, dev, false, false);
+        pacing_track(*out, dev);
         if (d && depth.outer())
             record_swapchain(d->Width, d->Height, d->Format, d->BufferCount, d->SwapEffect, d->Flags, false);
         on_swapchain(*out);
@@ -708,6 +712,7 @@ void on_swapchain(IDXGISwapChain* sc) {
 void on_legacy_swapchain(IDXGISwapChain* sc, IUnknown* dev, const DXGI_SWAP_CHAIN_DESC* d, bool converted,
                          bool tearing) {
     flip_track(sc, dev, converted, tearing);
+    pacing_track(sc, dev);
     if (d)
         record_swapchain(d->BufferDesc.Width, d->BufferDesc.Height, d->BufferDesc.Format, d->BufferCount,
                          d->SwapEffect, d->Flags, converted);

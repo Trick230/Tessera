@@ -13,6 +13,7 @@ typedef struct { void* Ptr; } SRWLOCK;
 #define FALSE 0
 #define TRUE 1
 #define INFINITE 0xFFFFFFFFul
+#define WAIT_OBJECT_0 0ul
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x2
 #define TIMER_ALL_ACCESS 0x1F0003
 

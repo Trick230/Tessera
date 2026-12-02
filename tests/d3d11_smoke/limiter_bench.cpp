@@ -17,7 +17,6 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
-#include <thread>
 #include <vector>
 
 #include "tessera/session_format.h"
@@ -108,6 +107,30 @@ IDXGISwapChain* d3d11_swapchain(HWND wnd, IUnknown** keep) {
         return nullptr;
     *keep = dev;
     return sc;
+}
+
+// --limiter-gpubench: records each frame's GPU completion time.
+struct GpuWaiter {
+    ID3D11Fence* fence;
+    uint64_t base;
+    int64_t* done;
+    int frames;
+    std::atomic<int> submitted{0};
+    std::atomic<bool> stop{false};
+};
+
+DWORD WINAPI gpu_waiter_main(void* p) {
+    GpuWaiter& w = *static_cast<GpuWaiter*>(p);
+    const HANDLE wev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    for (int i = 0; i < w.frames; ++i) {
+        while (w.submitted.load(std::memory_order_acquire) <= i && !w.stop.load()) Sleep(0);
+        if (w.stop.load()) break;
+        w.fence->SetEventOnCompletion(w.base + i + 1, wev);
+        WaitForSingleObject(wev, 10000);
+        w.done[i] = qpc();
+    }
+    CloseHandle(wev);
+    return 0;
 }
 }  // namespace
 
@@ -287,28 +310,33 @@ int limiter_gpubench(int fps) {
     constexpr int kGpuFrames = 360;
     const uint64_t base = value;
     std::vector<int64_t> start(kGpuFrames), done(kGpuFrames, 0);
-    std::atomic<int> submitted{0};
-    std::thread waiter([&] {
-        const HANDLE wev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        for (int i = 0; i < kGpuFrames; ++i) {
-            while (submitted.load(std::memory_order_acquire) <= i) Sleep(0);
-            fence->SetEventOnCompletion(base + i + 1, wev);
-            WaitForSingleObject(wev, 10000);
-            done[i] = qpc();
-        }
-        CloseHandle(wev);
-    });
-    if (FAILED(sc->Present(0, 0))) return bench_fail("initial present");
+    // Completion times on a thread of their own.
+    GpuWaiter w{fence, base, done.data(), kGpuFrames};
+    const HANDLE waiter = CreateThread(nullptr, 0, gpu_waiter_main, &w, 0, nullptr);
+    if (!waiter) return bench_fail("waiter thread");
+    const auto stop_waiter = [&] {
+        w.stop.store(true);
+        WaitForSingleObject(waiter, INFINITE);
+        CloseHandle(waiter);
+    };
+    if (FAILED(sc->Present(0, 0))) {
+        stop_waiter();
+        return bench_fail("initial present");
+    }
     for (int i = 0; i < kGpuFrames; ++i) {
         start[i] = qpc();
         const int64_t end = start[i] + static_cast<int64_t>(0.3 * interval);
         while (qpc() < end) YieldProcessor();
         gpu_work(copies);
         ctx->Signal(fence, base + i + 1);
-        submitted.store(i + 1, std::memory_order_release);
-        if (FAILED(sc->Present(0, 0))) return bench_fail("present");
+        w.submitted.store(i + 1, std::memory_order_release);
+        if (FAILED(sc->Present(0, 0))) {
+            stop_waiter();
+            return bench_fail("present");
+        }
     }
-    waiter.join();
+    WaitForSingleObject(waiter, INFINITE);
+    CloseHandle(waiter);
     CloseHandle(ev);
     std::vector<double> lat;
     for (int i = 60; i < kGpuFrames; ++i) lat.push_back((done[i] - start[i]) * 1000.0 / freq.QuadPart);

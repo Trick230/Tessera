@@ -141,18 +141,19 @@ struct FenceRing {
     tessera::limiter::GpuFence api{};
 };
 FenceRing g_ring;
-SRWLOCK g_ring_lock = SRWLOCK_INIT;
+SRWLOCK g_ring_lock = SRWLOCK_INIT;  // the present path and vkDestroyDevice
+VkHandle g_present_queue = nullptr;  // the queue of the present in progress (under g_ring_lock)
 
 // A value whose fence was reused has completed (a fence is reused only once signalled).
 bool ring_done(void* self, uint64_t v) {
     const FenceRing& r = *static_cast<FenceRing*>(self);
     const int s = static_cast<int>(v % kRing);
-    return r.slot_value[s] != v || r.status(r.device, r.fence[s]) != kNotReady;
+    return !v || r.slot_value[s] != v || r.status(r.device, r.fence[s]) != kNotReady;
 }
 bool ring_wait(void* self, uint64_t v, uint32_t timeout_ms) {
     const FenceRing& r = *static_cast<FenceRing*>(self);
     const int s = static_cast<int>(v % kRing);
-    if (r.slot_value[s] != v) return true;
+    if (!v || r.slot_value[s] != v) return true;
     const VkResult res = r.wait(r.device, 1, &r.fence[s], 1, uint64_t{timeout_ms} * 1000000);
     return res == kSuccess || res < 0;  // device lost: nothing left to wait for
 }
@@ -165,6 +166,9 @@ void ring_clear() {
             g_ring.destroy(g_ring.device, g_ring.fence[i], nullptr);
     g_ring = FenceRing{};
 }
+
+void ring_submit(void*);
+void ring_api() { g_ring.api = {&g_ring, g_ring.value, ring_done, ring_wait, ring_submit}; }
 
 // The ring for `queue`, made on first use; false when there is none.
 bool ring_setup(VkHandle queue) {
@@ -189,6 +193,7 @@ bool ring_setup(VkHandle queue) {
     bool ok = create && g_ring.destroy && g_ring.reset && g_ring.status && g_ring.wait && g_ring.submit;
     const VkFenceCreateInfo ci{kFenceCreateInfo, nullptr, 0};
     for (int i = 0; ok && i < kRing; ++i) ok = create(device, &ci, nullptr, &g_ring.fence[i]) == kSuccess;
+    ring_api();
     if (!ok && g_ring.destroy)
         for (VkFence f : g_ring.fence)
             if (f) g_ring.destroy(device, f, nullptr);
@@ -197,14 +202,16 @@ bool ring_setup(VkHandle queue) {
         g_ring.device = nullptr;  // nothing to free
     }
     g_ring.unsupported = !ok;
-    g_ring.api = {&g_ring, 0, ring_done, ring_wait};
     tessera::logf("limiter GPU feedback: %s", ok ? "Vulkan fence" : "unavailable");
+    tessera::limiter::reset();  // fence values restart: the GPU history is not this queue's
     return ok;
 }
 
-// Submits the next fence value on `queue` for the frame about to be presented.
-// A fence still pending from kRing frames ago is not reused: that frame gets none.
-void ring_signal(VkHandle queue) {
+// limiter::GpuFence::submit, under the limiter's lock: the next fence value on
+// the present queue for the frame about to be presented. A fence still
+// pending from kRing frames ago is not reused: that frame gets none.
+void ring_submit(void*) {
+    const VkHandle queue = g_present_queue;
     if (!ring_setup(queue)) return;
     const uint64_t v = g_ring.value + 1;
     const int s = static_cast<int>(v % kRing);
@@ -223,6 +230,15 @@ void ring_signal(VkHandle queue) {
     g_ring.slot_value[s] = v;
     g_ring.value = v;
     g_ring.api.value = v;
+}
+
+// The fence for a present on `queue`: null once the ring for that queue has
+// none. A ring for another queue is replaced by the paced chain's submit.
+const tessera::limiter::GpuFence* ring_for(VkHandle queue) {
+    if (g_ring.queue == queue && g_ring.unsupported) return nullptr;
+    if (!g_ring.api.done) ring_api();
+    g_present_queue = queue;
+    return &g_ring.api;
 }
 
 std::atomic<uint32_t> g_start_wait{0};
@@ -256,16 +272,13 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
     const void* chain = reinterpret_cast<const void*>(static_cast<uintptr_t>(info->pSwapchains[0]));
     ++t_depth;
     AcquireSRWLockExclusive(&g_ring_lock);
-    const tessera::limiter::GpuFence* gpu = g_ring.queue == queue && !g_ring.unsupported ? &g_ring.api : nullptr;
-    const uint32_t waited = tessera::pace_before_present_any(chain, gpu);
-    if (tessera::pace_gpu_signal(chain)) ring_signal(queue);
+    const uint32_t waited = tessera::pace_before_present_any(chain, ring_for(queue));
     ReleaseSRWLockExclusive(&g_ring_lock);
     tessera::session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed));
     const VkResult r = fn(queue, info);
     if (r == kSuccess || r == kSuboptimal) {
         AcquireSRWLockExclusive(&g_ring_lock);
-        gpu = g_ring.queue == queue && !g_ring.unsupported ? &g_ring.api : nullptr;
-        g_start_wait.store(tessera::pace_after_present_any(chain, gpu), std::memory_order_relaxed);
+        g_start_wait.store(tessera::pace_after_present_any(chain, ring_for(queue)), std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&g_ring_lock);
     }
     --t_depth;
@@ -291,8 +304,8 @@ extern "C" void VKAPI Tessera_vkGetDeviceQueue2(VkHandle device, const void* inf
 extern "C" void VKAPI Tessera_vkDestroyDevice(VkHandle device, const void* allocator) {
     if (device) {
         AcquireSRWLockExclusive(&g_ring_lock);
-        if (g_ring.device == device) ring_clear();
-        if (g_ring.queue && !g_ring.device) g_ring = FenceRing{};  // a failed ring for this device's queue
+        if (g_ring.device == device || (g_ring.queue && !g_ring.device && queue_device(g_ring.queue) == device))
+            ring_clear();
         ReleaseSRWLockExclusive(&g_ring_lock);
         AcquireSRWLockExclusive(&g_queue_lock);
         for (QueueOwner& q : g_queues)
