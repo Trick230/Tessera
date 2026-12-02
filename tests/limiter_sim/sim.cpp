@@ -231,6 +231,77 @@ Result run(const Scenario& sc, int mode, int frames, uint64_t seed, const void* 
             static_cast<int>(dev.size()),
             (frames - warm - 1) * double(kFreq) / (shown[frames - 1] - shown[warm])};
 }
+// Two-thread engine (game thread + render thread, one frame in flight): the
+// game thread starts frame F (input) once it pushed F-1, simulates, and
+// pushes F when the render thread took F-1; the render thread renders F and
+// presents it. "game-sleep" calls game_frame_start at each game frame start,
+// as a Reflex game's NvAPI_D3D_Sleep does. Latency = shown - input.
+Result run_pipe(const Scenario& sc, bool sleep, int frames, uint64_t seed, const void* chain) {
+    const int mode = tessera::limiter::kLowLatency;
+    g_rng = seed * 0x9E3779B97F4A7C15ull + 11;
+    tessera::limiter::reset();
+    tessera::limiter::set_vblank(nullptr, 0);
+    g_now += 2 * kFreq;
+    const double interval_ms = 1000.0 / sc.fps;
+    const int rate = static_cast<int>(std::lround(sc.fps * 1000));
+    std::vector<int64_t> input(frames), simdone(frames), push(frames), take(frames), shown(frames);
+    std::vector<int64_t> render(frames);
+    std::vector<Kind> kind(frames);
+    double state = 0.55;
+    const int64_t t_begin = g_now;
+    int64_t free_r = t_begin;
+    int gF = 0, rF = 0;
+    while (rF < frames) {
+        // Game frame gF can start at push[gF - 1], known once R(gF - 2) took its frame.
+        const bool g_ok = gF < frames && gF <= rF + 1 && (gF == 0 || gF - 1 <= rF);
+        int64_t tg = INT64_MAX;
+        if (g_ok) tg = gF == 0 ? t_begin : std::max(simdone[gF - 1], gF >= 2 ? take[gF - 2] : t_begin);
+        int64_t tr = INT64_MAX;
+        if (rF < gF) {
+            push[rF] = std::max(simdone[rF], rF ? take[rF - 1] : t_begin);
+            take[rF] = std::max(free_r, push[rF]);
+            tr = take[rF] + render[rF];
+        }
+        if (tg <= tr) {
+            g_now = tg;
+            if (sleep) tessera::limiter::game_frame_start(rate, mode);
+            input[gF] = g_now;
+            // Simulation 40% of the work, rendering 60%.
+            const double w = sc.work(gF, kind[gF], state);
+            simdone[gF] = g_now + static_cast<int64_t>(0.4 * w * kFreq / sc.fps);
+            render[gF] = static_cast<int64_t>(0.6 * w * kFreq / sc.fps);
+            ++gF;
+        } else {
+            g_now = tr;
+            tessera::limiter::before_present(chain, rate, mode, nullptr);
+            shown[rF] = g_now;
+            g_now += us(150 + 100 * urand());
+            tessera::limiter::after_present(chain, rate, mode, nullptr);
+            free_r = g_now;
+            ++rF;
+        }
+    }
+    std::vector<double> lat, dev;
+    int misses = 0, shorts = 0;
+    const int warm = 60;
+    for (int i = warm; i < frames; ++i) {
+        const double l = (shown[i] - input[i]) * 1000.0 / kFreq;
+        const double gap = (shown[i] - shown[i - 1]) * 1000.0 / kFreq;
+        const bool recovering = kind[i - 1] == kStutter || kind[i - 2] == kStutter || kind[i - 3] == kStutter;
+        if (kind[i] != kStutter) {
+            lat.push_back(l);
+            dev.push_back(std::fabs(gap - interval_ms));
+            if (gap > interval_ms * 1.1) ++misses;
+        }
+        if (recovering && gap < interval_ms * 0.9) ++shorts;
+    }
+    double sum = 0, sq = 0;
+    for (double l : lat) sum += l;
+    for (double d : dev) sq += d * d;
+    return {sum / lat.size(), pct(lat, 0.99), std::sqrt(sq / dev.size()), pct(dev, 0.99), misses, shorts,
+            static_cast<int>(dev.size()),
+            (frames - warm - 1) * double(kFreq) / (shown[frames - 1] - shown[warm])};
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -266,6 +337,30 @@ int main(int argc, char** argv) {
             }
             std::printf("%-11s %-13s %9.2f %8.2f %8.3f %8.3f %7.2f %6d %7.1f\n", sc.name, names[mode],
                         a.lat_mean, a.lat_p99, a.cad_rms, a.cad_p99, 100.0 * a.misses / n, a.shorts, a.fps);
+        }
+    }
+    // Two-thread engines: present-side hold only, then the game thread's own start hold.
+    const Scenario pipes[] = {{"pipe60", 60, bench_work, nullptr},
+                              {"pipe144", 144, wander_work, nullptr},
+                              {"pipetight60", 60, tight_work, nullptr}};
+    for (const Scenario& sc : pipes) {
+        for (int v = 0; v < 2; ++v) {
+            Result a{};
+            int n = 0;
+            for (int s = 0; s < seeds; ++s) {
+                const Result r = run_pipe(sc, v == 1, frames, s + 1, &chains[c++ % 64]);
+                a.lat_mean += r.lat_mean / seeds;
+                a.lat_p99 += r.lat_p99 / seeds;
+                a.cad_rms += r.cad_rms / seeds;
+                a.cad_p99 += r.cad_p99 / seeds;
+                a.misses += r.misses;
+                a.shorts += r.shorts;
+                a.fps += r.fps / seeds;
+                n += r.n;
+            }
+            std::printf("%-11s %-13s %9.2f %8.2f %8.3f %8.3f %7.2f %6d %7.1f\n", sc.name,
+                        v ? "game-sleep" : "low-latency", a.lat_mean, a.lat_p99, a.cad_rms, a.cad_p99,
+                        100.0 * a.misses / n, a.shorts, a.fps);
         }
     }
     return 0;

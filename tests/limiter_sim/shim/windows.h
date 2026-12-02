@@ -24,6 +24,7 @@ BOOL SetWaitableTimer(HANDLE, const LARGE_INTEGER* due, long, void*, void*, BOOL
 DWORD WaitForSingleObject(HANDLE, DWORD);
 void YieldProcessor();
 inline BOOL TryAcquireSRWLockExclusive(SRWLOCK*) { return TRUE; }
+inline void AcquireSRWLockExclusive(SRWLOCK*) {}
 inline void ReleaseSRWLockExclusive(SRWLOCK*) {}
 inline void AcquireSRWLockShared(SRWLOCK*) {}
 inline BOOL TryAcquireSRWLockShared(SRWLOCK*) { return TRUE; }

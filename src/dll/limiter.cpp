@@ -59,7 +59,7 @@ thread_local HANDLE t_timer = nullptr;
 constexpr int kLateWindow = 64;
 uint32_t g_late[kLateWindow];
 int g_late_n = 0, g_late_at = 0;
-int64_t g_spin = 0;  // 0 = not set yet
+std::atomic<int64_t> g_spin{0};  // 0 = not set yet; also read by the game thread (game_frame_start)
 
 void note_late(int64_t late) {
     g_late[g_late_at] = static_cast<uint32_t>(std::clamp<int64_t>(late, 0, 0x7FFFFFFF));
@@ -70,7 +70,8 @@ void note_late(int64_t late) {
     std::copy(g_late, g_late + g_late_n, copy);
     const int at = (g_late_n * 97) / 100;  // 97th percentile: one slow wake-up in ~30 left to chance
     std::nth_element(copy, copy + at, copy + g_late_n);
-    g_spin = std::clamp<int64_t>(copy[at] + g_freq / 10000, g_freq / 5000, g_freq / 250);  // +0.1 ms, 0.2..4 ms
+    g_spin.store(std::clamp<int64_t>(copy[at] + g_freq / 10000, g_freq / 5000, g_freq / 250),  // +0.1 ms, 0.2..4 ms
+                 std::memory_order_relaxed);
 }
 
 // The last stretch of a wait polls the clock. Between polls the core waits
@@ -135,20 +136,22 @@ void cpu_pause() { YieldProcessor(); }
 // deadline, then spins. The high-resolution timer (Windows 10 1803+) wakes
 // within a fraction of a millisecond; without it the plain timer's lateness
 // is measured the same way and the spin grows to cover it.
-void wait_until(int64_t deadline) {
-    if (!g_spin) g_spin = g_freq / 2000;  // 0.5 ms until measured
+// `learn`: the caller holds g_lock and may update the lateness statistics.
+void wait_until(int64_t deadline, bool learn = true) {
+    int64_t spin = g_spin.load(std::memory_order_relaxed);
+    if (!spin) spin = g_freq / 2000;  // 0.5 ms until measured
     const int64_t now = qpc();
-    if (deadline - now > g_spin) {
+    if (deadline - now > spin) {
         if (!t_timer)
             t_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                              TIMER_ALL_ACCESS);
         if (!t_timer) t_timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
         if (t_timer) {
-            const int64_t wake = deadline - g_spin;
+            const int64_t wake = deadline - spin;
             LARGE_INTEGER due;
             due.QuadPart = -((wake - now) * 10000000 / g_freq);  // relative, 100 ns units
             if (SetWaitableTimer(t_timer, &due, 0, nullptr, nullptr, FALSE) &&
-                WaitForSingleObject(t_timer, INFINITE) == WAIT_OBJECT_0)
+                WaitForSingleObject(t_timer, INFINITE) == WAIT_OBJECT_0 && learn)
                 note_late(qpc() - wake);
         }
     }
@@ -200,6 +203,25 @@ uint32_t g_gpu_gap[kGpuWindow];  // GPU frame times (busy GPU), qpc ticks
 int g_gpu_n = 0, g_gpu_at = 0;
 int64_t g_gpu_margin = 0;
 int g_gpu_clean = 0;
+
+// ---- Game-thread frame start (Reflex's NvAPI_D3D_Sleep, game_frame_start).
+// The render thread publishes its cadence; the game thread holds the start
+// of a frame until a lead before a free present target. The lead is the
+// time a frame needs from its start to its present (simulation, render
+// thread, pipelining), found in closed loop as LatencyFleX does: measuring
+// that time directly would include the queueing the hold is there to remove.
+// Each paced present compares its arrival with its target: early by more
+// than the margin, the lead shrinks by an eighth of the excess; late, it
+// grows by the lateness plus the margin at once.
+SRWLOCK g_sleep_lock = SRWLOCK_INIT;  // never held across a wait
+std::atomic<int64_t> g_pub_target{0}, g_pub_interval{0}, g_pub_margin{0};
+std::atomic<int> g_pub_rate{0};
+std::atomic<int> g_sleep_quiet{1 << 20};  // presents since the last game sleep
+constexpr int kSleepActive = 30;  // presents without a game sleep before the present-side hold is back
+int64_t g_sleep_lead = 0;    // 0 = start from two intervals (no hold)
+int64_t g_sleep_last_t = 0;  // target given to the last held frame
+
+bool game_sleep_active() { return g_sleep_quiet.load(std::memory_order_relaxed) < kSleepActive; }
 
 int64_t margin_floor() { return std::min(us_to_qpc(250), g_interval / 8); }
 // The margin is latency paid on every frame to keep rare heavier frames on
@@ -362,6 +384,21 @@ bool vblank_target(int64_t base, bool restart, int64_t& target) {
     return true;
 }
 
+// A present of the paced chain arriving at `now` (g_lock held): steers the
+// game thread's lead (see above). A stutter (later than half an interval)
+// says nothing about the lead.
+void note_game_sleep_present(int64_t now) {
+    if (g_sleep_quiet.fetch_add(1, std::memory_order_relaxed) >= kSleepActive || !g_target) return;
+    const int64_t slack = g_target - now;  // > 0: early
+    AcquireSRWLockExclusive(&g_sleep_lock);
+    if (g_sleep_lead) {
+        if (slack < 0 && -slack < g_interval / 2) g_sleep_lead += -slack + g_margin;
+        else if (slack > g_margin) g_sleep_lead -= (slack - g_margin) / 8;
+        g_sleep_lead = std::clamp(g_sleep_lead, us_to_qpc(500), 4 * g_interval);
+    }
+    ReleaseSRWLockExclusive(&g_sleep_lock);
+}
+
 // The caller holds g_lock. False when `chain` is not the one to pace.
 bool select(const void* chain, int rate, int mode, int64_t now) {
     const void* primary = g_primary.load(std::memory_order_relaxed);
@@ -393,6 +430,7 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
             // Once per frame: a present retried without an after_present
             // (DXGI_ERROR_WAS_STILL_DRAWING) is the same frame.
             if (mode == kLowLatency && !g_in_frame) {
+                note_game_sleep_present(now);
                 if (g_start) add_work(now - g_start);
                 if (!g_gpu_bound) adapt_margin(now);  // late because of the GPU: not a prediction error
                 gpu_check_idle(gpu);
@@ -437,6 +475,12 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
         waited = qpc_to_us(release - now);
         g_primary_last = release;
         g_in_frame = true;
+        if (mode == kLowLatency) {  // for game_frame_start
+            g_pub_interval.store(g_vb_locked && g_vb_per ? g_vb_per : g_interval, std::memory_order_relaxed);
+            g_pub_margin.store(g_margin, std::memory_order_relaxed);
+            g_pub_rate.store(g_rate, std::memory_order_relaxed);
+            g_pub_target.store(g_target, std::memory_order_release);
+        }
     }
     ReleaseSRWLockExclusive(&g_lock);
     return waited;
@@ -449,7 +493,9 @@ uint32_t after_present(const void* chain, int rate, int mode, const GpuFence* gp
         g_in_frame = false;
         const int64_t now = qpc();
         int64_t start = now;
-        if (mode == kLowLatency) {
+        if (mode == kLowLatency && game_sleep_active()) {
+            // The game holds its frame start itself (game_frame_start).
+        } else if (mode == kLowLatency) {
             predict();
             int64_t at = g_target ? g_target - g_predicted - g_margin : 0;
             at = std::max(at, gpu_start(gpu));  // may wait for the GPU
@@ -471,6 +517,31 @@ uint32_t after_present(const void* chain, int rate, int mode, const GpuFence* gp
     }
     ReleaseSRWLockExclusive(&g_lock);
     return waited;
+}
+
+uint32_t game_frame_start(int rate, int mode) {
+    if (rate <= 0 || mode != kLowLatency) return 0;
+    const int64_t now = qpc();
+    int64_t at = 0;
+    AcquireSRWLockExclusive(&g_sleep_lock);
+    g_sleep_quiet.store(0, std::memory_order_relaxed);
+    const int64_t t0 = g_pub_target.load(std::memory_order_acquire);
+    const int64_t iv = g_pub_interval.load(std::memory_order_relaxed);
+    if (t0 && iv > 0 && g_pub_rate.load(std::memory_order_relaxed) == rate) {
+        if (!g_sleep_lead) g_sleep_lead = 2 * iv;
+        const int64_t lead = g_sleep_lead;
+        // The next free target: after the one given to the frame before
+        // (frames in flight keep theirs), and late enough to be reachable.
+        int64_t t = t0;
+        if (g_sleep_last_t && g_sleep_last_t - t0 < 4 * iv && g_sleep_last_t + iv > t)
+            t += (g_sleep_last_t + iv - t + iv / 2) / iv * iv;
+        if (now + lead > t) t += (now + lead - t + iv - 1) / iv * iv;
+        g_sleep_last_t = t;
+        at = std::min(t - lead, now + iv);  // never more than one interval
+    }
+    ReleaseSRWLockExclusive(&g_sleep_lock);
+    if (at > now) wait_until(at, false);
+    return qpc_to_us(qpc() - now);
 }
 
 Stats stats() {
