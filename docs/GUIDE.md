@@ -113,6 +113,10 @@ focus, the primary monitor).
   Simulator (bench load, 59.94 Hz, V-Sync): latency 20.3 -> 13.8 ms mean, 30.0 -> 16.4 ms p99, missed
   blanks 0.26% -> 0.02%. Not used at a fraction of the refresh rate (72 on 144 Hz), where it measured worse.
   The log shows `limiter: vblank clock ok|unavailable`.
+- `rtss_osd=1` (off by default): while RivaTuner Statistics Server runs, the limiter's numbers appear in its
+  on-screen display, twice a second: cap, frame rate, mean wait, predicted work, margin, and whether the GPU
+  is the limit or presents are locked to vertical blanks. It uses one OSD slot of RTSS's public shared memory
+  (owner "Tessera", freed when the game exits); the layer draws nothing itself.
 - `limiter_mode=0` waits just before the present: steady, up to one interval of added latency.
 - `limiter_mode=2` waits only at the frame start: lowest latency, uneven cadence.
 

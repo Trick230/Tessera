@@ -72,6 +72,17 @@ struct VblankClock {
 // clock must stay valid until replaced; called from any thread.
 void set_vblank(const VblankClock* clock, int lead_us);
 
+// The paced chain's state, for display (RTSS OSD); zeros while the limiter
+// is busy. Never blocks.
+struct Stats {
+    int rate_mhz;
+    uint32_t work_us;    // predicted work of a frame (mode 1)
+    uint32_t margin_us;  // safety margin before the target (mode 1)
+    bool gpu_bound;      // the last frame start waited for the GPU
+    bool vblank_locked;  // presents locked to the display's blanks
+};
+Stats stats();
+
 // The chain being paced (null before any). Never blocks.
 const void* primary();
 

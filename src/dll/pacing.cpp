@@ -15,6 +15,7 @@
 #include "config.h"
 #include "limiter.h"
 #include "log.h"
+#include "osd.h"
 
 namespace tessera {
 namespace {
@@ -365,7 +366,9 @@ uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu
     track_display(chain, nullptr, nullptr);
     const int rate = cap_mhz();
     if (!gpu_feedback()) gpu = nullptr;
-    return rate > 0 ? limiter::before_present(chain, rate, config().limiter_mode, gpu) : 0;
+    const uint32_t waited = rate > 0 ? limiter::before_present(chain, rate, config().limiter_mode, gpu) : 0;
+    if (rate > 0) osd_present(chain, waited);
+    return waited;
 }
 
 uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu) {
@@ -383,7 +386,9 @@ uint32_t pace_before_present(IDXGISwapChain* sc) {
     if (rate <= 0) return 0;
     if (config().limiter_vblank) limiter::set_vblank(&g_vblank_clock, config().limiter_vblank_lead_us);
     ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
-    return limiter::before_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr);
+    const uint32_t waited = limiter::before_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr);
+    osd_present(sc, waited);
+    return waited;
 }
 
 uint32_t pace_after_present(IDXGISwapChain* sc) {
