@@ -47,20 +47,46 @@ int64_t qpc() {
 
 thread_local HANDLE t_timer = nullptr;
 
-// Sleeps on a high-resolution waitable timer until ~0.5 ms before the
-// deadline, then spins: the timer alone is late by up to a scheduler tick.
+// Timer wake-up lateness, measured on every sleep. The spin before a deadline
+// covers its high percentile, so a slow wake-up (loaded CPU, coarse timer)
+// does not make the present late, and a precise timer spins little. Only the
+// thread holding g_lock sleeps, so these need no other guard.
+constexpr int kLateWindow = 64;
+uint32_t g_late[kLateWindow];
+int g_late_n = 0, g_late_at = 0;
+int64_t g_spin = 0;  // 0 = not set yet
+
+void note_late(int64_t late) {
+    g_late[g_late_at] = static_cast<uint32_t>(std::clamp<int64_t>(late, 0, 0x7FFFFFFF));
+    g_late_at = (g_late_at + 1) % kLateWindow;
+    if (g_late_n < kLateWindow) ++g_late_n;
+    if (g_late_n < 16) return;
+    uint32_t copy[kLateWindow];
+    std::copy(g_late, g_late + g_late_n, copy);
+    const int at = (g_late_n * 97) / 100;  // 97th percentile: one slow wake-up in ~30 left to chance
+    std::nth_element(copy, copy + at, copy + g_late_n);
+    g_spin = std::clamp<int64_t>(copy[at] + g_freq / 10000, g_freq / 5000, g_freq / 250);  // +0.1 ms, 0.2..4 ms
+}
+
+// Sleeps on a waitable timer until the expected wake-up lateness before the
+// deadline, then spins. The high-resolution timer (Windows 10 1803+) wakes
+// within a fraction of a millisecond; without it the plain timer's lateness
+// is measured the same way and the spin grows to cover it.
 void wait_until(int64_t deadline) {
-    const int64_t spin = g_freq / 2000;  // 0.5 ms
-    int64_t now = qpc();
-    if (deadline - now > spin) {
+    if (!g_spin) g_spin = g_freq / 2000;  // 0.5 ms until measured
+    const int64_t now = qpc();
+    if (deadline - now > g_spin) {
         if (!t_timer)
             t_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                              TIMER_ALL_ACCESS);
+        if (!t_timer) t_timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
         if (t_timer) {
+            const int64_t wake = deadline - g_spin;
             LARGE_INTEGER due;
-            due.QuadPart = -((deadline - now - spin) * 10000000 / g_freq);  // relative, 100 ns units
-            if (SetWaitableTimer(t_timer, &due, 0, nullptr, nullptr, FALSE))
-                WaitForSingleObject(t_timer, INFINITE);
+            due.QuadPart = -((wake - now) * 10000000 / g_freq);  // relative, 100 ns units
+            if (SetWaitableTimer(t_timer, &due, 0, nullptr, nullptr, FALSE) &&
+                WaitForSingleObject(t_timer, INFINITE) == WAIT_OBJECT_0)
+                note_late(qpc() - wake);
         }
     }
     while (qpc() < deadline) YieldProcessor();
@@ -72,7 +98,7 @@ constexpr int kHeavyRun = 3;    // consecutive long frames that count as a new l
 
 SRWLOCK g_lock = SRWLOCK_INIT;
 std::atomic<bool> g_reset{false};  // applied by the next paced frame
-const void* g_primary = nullptr;
+std::atomic<const void*> g_primary{nullptr};  // written under g_lock, read anywhere
 int64_t g_primary_last = 0;  // last release of the primary chain
 int g_fps = 0;
 int g_mode = -1;
@@ -88,8 +114,12 @@ int64_t g_margin = 0;
 int g_clean = 0;            // on-time frames since the last margin change
 
 constexpr int kGpuWindow = 16;  // GPU frame times kept
-bool g_gpu_off = false;         // fence waits kept timing out: no GPU feedback until reset
+constexpr int kGpuStale = 8;    // frames the GPU keeps up before its frame times are forgotten
+constexpr int kGpuRetry = 600;  // frames before GPU feedback is tried again after timeouts
+bool g_gpu_off = false;         // fence waits kept timing out: no GPU feedback for kGpuRetry frames
+int g_gpu_off_frames = 0;
 int g_gpu_timeouts = 0;         // consecutive fence wait timeouts
+int g_gpu_free = 0;             // consecutive frame starts the GPU had kept up
 bool g_gpu_bound = false;       // the last frame start waited for the GPU
 bool g_gpu_held = false;        // and was then held for the GPU prediction
 bool g_idle_last = false;       // the last submission found the GPU idle
@@ -116,6 +146,7 @@ void clear_timing() {
     g_margin = std::min(us_to_qpc(500), margin_cap());
     g_clean = 0;
     g_gpu_off = g_gpu_bound = g_gpu_held = g_idle_last = g_idle_prev = false;
+    g_gpu_off_frames = g_gpu_free = 0;
     g_gpu_seen = 0;
     g_gpu_seen_at = 0;
     g_gpu_timeouts = 0;
@@ -138,18 +169,30 @@ int64_t gpu_start(const GpuFence* gpu) {
     g_gpu_bound = g_gpu_held = false;
     const bool idle_gap = g_idle_prev;  // the GPU idled before the frame below
     g_idle_prev = g_idle_last;
+    if (g_gpu_off && ++g_gpu_off_frames >= kGpuRetry) {
+        g_gpu_off = false;  // a loading screen or a device reset is over: try again
+        g_gpu_off_frames = g_gpu_timeouts = 0;
+    }
     if (!gpu || g_gpu_off || gpu->value < 2) return 0;
     const uint64_t v = gpu->value - 1;
-    if (gpu->done(gpu->self, v)) return 0;  // the GPU keeps up
+    if (gpu->done(gpu->self, v)) {  // the GPU keeps up
+        if (++g_gpu_free >= kGpuStale) g_gpu_n = 0;  // its old frame times no longer hold
+        return 0;
+    }
+    g_gpu_free = 0;
     if (!gpu->wait(gpu->self, v, 100)) {
         // A very slow GPU frame (loading) or a hung device: no timing from
-        // this one; give up on the fence if it keeps happening.
+        // this one; pause the feedback if it keeps happening.
         g_gpu_off = ++g_gpu_timeouts >= 3;
+        g_gpu_seen = 0;
         return 0;
     }
     g_gpu_timeouts = 0;
     const int64_t t = qpc();
-    if (g_gpu_seen == v - 1 && !idle_gap) {
+    // A GPU frame time needs the frame before to have been waited for too
+    // (the GPU busy across both) and no idle gap in between.
+    const bool fresh = g_gpu_seen == v - 1 && !idle_gap;
+    if (fresh) {
         g_gpu_gap[g_gpu_at] = static_cast<uint32_t>(std::min<int64_t>(t - g_gpu_seen_at, 0x7FFFFFFF));
         g_gpu_at = (g_gpu_at + 1) % kGpuWindow;
         if (g_gpu_n < kGpuWindow) ++g_gpu_n;
@@ -157,9 +200,11 @@ int64_t gpu_start(const GpuFence* gpu) {
     g_gpu_seen = v;
     g_gpu_seen_at = t;
     g_gpu_bound = true;
+    // The frame times are recent (forgotten after kGpuStale frames the GPU
+    // kept up); the hold never exceeds one interval.
     if (g_gpu_n < 4 || g_work_n < kMinSamples) return 0;
     g_gpu_held = true;
-    return t + gpu_frame_time() - g_predicted - g_gpu_margin;
+    return t + std::min(g_interval, gpu_frame_time() - g_predicted - g_gpu_margin);
 }
 
 // At a submission: did the GPU run out of work (the hold was too long)?
@@ -218,9 +263,10 @@ void adapt_margin(int64_t now) {
 
 // The caller holds g_lock. False when `chain` is not the one to pace.
 bool select(const void* chain, int fps, int mode, int64_t now) {
-    if (g_primary != chain) {
-        if (g_primary && now - g_primary_last < g_freq) return false;
-        g_primary = chain;
+    const void* primary = g_primary.load(std::memory_order_relaxed);
+    if (primary != chain) {
+        if (primary && now - g_primary_last < g_freq) return false;
+        g_primary.store(chain, std::memory_order_release);
         clear_timing();
     }
     if (fps != g_fps || mode != g_mode) {
@@ -243,10 +289,15 @@ uint32_t before_present(const void* chain, int fps, int mode, const GpuFence* gp
         if (mode == kFrameStart) {
             // Cadence is held at the start of the frame; present when done.
         } else {
-            if (mode == kLowLatency) {
+            // Once per frame: a present retried without an after_present
+            // (DXGI_ERROR_WAS_STILL_DRAWING) is the same frame.
+            if (mode == kLowLatency && !g_in_frame) {
                 if (g_start) add_work(now - g_start);
                 if (!g_gpu_bound) adapt_margin(now);  // late because of the GPU: not a prediction error
                 gpu_check_idle(gpu);
+                // The frame's work reaches the GPU before the alignment wait,
+                // not when the real present runs after it.
+                if (gpu && !g_gpu_off) gpu->submit(gpu->self);
             }
             if (g_target && now < g_target) {
                 wait_until(g_target);
@@ -269,7 +320,7 @@ uint32_t before_present(const void* chain, int fps, int mode, const GpuFence* gp
 uint32_t after_present(const void* chain, int fps, int mode, const GpuFence* gpu) {
     if (fps <= 0 || mode == kPresentEdge || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
     uint32_t waited = 0;
-    if (chain == g_primary && g_in_frame && fps == g_fps && mode == g_mode) {
+    if (chain == g_primary.load(std::memory_order_relaxed) && g_in_frame && fps == g_fps && mode == g_mode) {
         g_in_frame = false;
         const int64_t now = qpc();
         int64_t start = now;
@@ -297,12 +348,7 @@ uint32_t after_present(const void* chain, int fps, int mode, const GpuFence* gpu
     return waited;
 }
 
-const void* primary() {
-    AcquireSRWLockShared(&g_lock);
-    const void* p = g_primary;
-    ReleaseSRWLockShared(&g_lock);
-    return p;
-}
+const void* primary() { return g_primary.load(std::memory_order_acquire); }
 
 void reset() { g_reset.store(true, std::memory_order_release); }
 }  // namespace tessera::limiter

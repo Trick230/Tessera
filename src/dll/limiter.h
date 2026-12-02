@@ -19,21 +19,27 @@ enum Mode : int {
 };
 
 // GPU completion of presented frames, implemented per API (a D3D11/D3D12
-// fence signalled just before each present, or a Vulkan fence). `value` is
-// the value signalled for the last presented frame, 0 when none yet.
+// fence or a Vulkan fence on the present queue). `value` is the value
+// signalled for the last submitted frame, 0 when none yet.
 struct GpuFence {
     void* self;
     uint64_t value;
     bool (*done)(void* self, uint64_t value);
     // Blocks until `value` completed or `timeout_ms` passed; false on timeout.
     bool (*wait)(void* self, uint64_t value, uint32_t timeout_ms);
+    // Signals value + 1 after the frame's work on the queue and sends that
+    // work to the GPU now (D3D11: Flush), so the GPU runs while the present
+    // waits for its target. Raises `value` on success. Called by the limiter,
+    // under its lock, once per frame of the paced chain only, before the wait.
+    void (*submit)(void* self);
 };
 
 // The outermost present call of `chain`, before the real present. Only the
 // primary chain (the first presenting, replaced after a second of silence) is
 // paced; another chain presenting concurrently is never blocked.
 // Returns the time waited in microseconds.
-// `gpu` (optional, kLowLatency): fence of the frames presented so far.
+// `gpu` (optional, kLowLatency): fence of `chain`; submitted here when `chain`
+// is the paced one.
 uint32_t before_present(const void* chain, int fps, int mode, const GpuFence* gpu = nullptr);
 
 // After the real present of `chain` returned. Returns the time waited in
@@ -44,7 +50,7 @@ uint32_t before_present(const void* chain, int fps, int mode, const GpuFence* gp
 // instead of the swap chain's queue).
 uint32_t after_present(const void* chain, int fps, int mode, const GpuFence* gpu = nullptr);
 
-// The chain being paced (null before any).
+// The chain being paced (null before any). Never blocks.
 const void* primary();
 
 // Forgets the cadence and prediction (another pacer took over, or resumed).
