@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #if defined(_M_X64) || defined(_M_IX86)
 #include <intrin.h>
 #define TESSERA_USER_WAIT 1  // not in the host simulator (tests/limiter_sim)
@@ -83,26 +84,43 @@ constexpr unsigned kPauseCycles = 2000;  // TSC cycles: ~0.5-1 us
 alignas(64) volatile int g_pause_line = 0;  // MWAITX needs an address to monitor; nothing writes it
 
 enum PauseKind { kPausePlain, kPauseTpause, kPauseMwaitx };
-const PauseKind g_pause_kind = [] {
-    int r[4];
-    __cpuidex(r, 0, 0);
-    if (r[0] >= 7) {
-        __cpuidex(r, 7, 0);
-        if (r[2] & (1 << 5)) return kPauseTpause;  // CPUID.7.0:ECX.WAITPKG
-    }
-    __cpuid(r, static_cast<int>(0x80000000));
-    if (static_cast<unsigned>(r[0]) >= 0x80000001u) {
-        __cpuid(r, static_cast<int>(0x80000001));
-        if (r[2] & (1 << 29)) return kPauseMwaitx;  // CPUID.80000001:ECX.MONITORX
-    }
-    return kPausePlain;
-}();
 
 __attribute__((target("waitpkg"))) void pause_tpause() { _tpause(1, __rdtsc() + kPauseCycles); }
 __attribute__((target("mwaitx"))) void pause_mwaitx() {
     _mm_monitorx(const_cast<int*>(&g_pause_line), 0, 0);
     _mm_mwaitx(2, 0xF0, kPauseCycles);  // ECX bit 1: timer; EAX 0xF0: no C-state
 }
+
+// A hypervisor can report WAITPKG or MONITORX and still fault on the
+// instruction (#UD): one guarded try before the first use.
+bool pause_works(PauseKind k) {
+    __try {
+        if (k == kPauseTpause) pause_tpause();
+        else pause_mwaitx();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+PauseKind pause_detect() {
+    int r[4];
+    __cpuidex(r, 0, 0);
+    PauseKind k = kPausePlain;
+    if (r[0] >= 7) {
+        __cpuidex(r, 7, 0);
+        if (r[2] & (1 << 5)) k = kPauseTpause;  // CPUID.7.0:ECX.WAITPKG
+    }
+    if (k == kPausePlain) {
+        __cpuid(r, static_cast<int>(0x80000000));
+        if (static_cast<unsigned>(r[0]) >= 0x80000001u) {
+            __cpuid(r, static_cast<int>(0x80000001));
+            if (r[2] & (1 << 29)) k = kPauseMwaitx;  // CPUID.80000001:ECX.MONITORX
+        }
+    }
+    return k != kPausePlain && pause_works(k) ? k : kPausePlain;
+}
+const PauseKind g_pause_kind = pause_detect();
 
 void cpu_pause() {
     if (g_pause_kind == kPauseTpause) pause_tpause();
@@ -144,6 +162,13 @@ constexpr int kHeavyRun = 3;    // consecutive long frames that count as a new l
 SRWLOCK g_lock = SRWLOCK_INIT;
 std::atomic<bool> g_reset{false};  // applied by the next paced frame
 std::atomic<const void*> g_primary{nullptr};  // written under g_lock, read anywhere
+std::atomic<const VblankClock*> g_vblank{nullptr};
+std::atomic<int> g_vblank_lead{0};  // microseconds, the starting lead
+int64_t g_vb_lead = 0;              // adaptive lead, qpc ticks (0 = from g_vblank_lead)
+int g_vb_clean = 0;                 // frames since the last drain
+bool g_vb_blind = false;            // the chain's pending presents are unknown
+bool g_vb_locked = false;           // the last target was on the vblank grid
+int64_t g_vb_per = 0;               // the display's refresh period
 int64_t g_primary_last = 0;  // last release of the primary chain
 int g_rate = 0;  // millihertz
 int g_mode = -1;
@@ -186,6 +211,10 @@ int64_t margin_cap() { return std::max(margin_floor(), std::min(us_to_qpc(2000),
 void clear_timing() {
     g_target = g_start = g_next_start = 0;
     g_in_frame = false;
+    g_vb_locked = false;
+    g_vb_lead = 0;
+    g_vb_clean = 0;
+    g_vb_blind = false;
     g_work_n = g_work_at = g_heavy = 0;
     g_predicted = 0;
     g_margin = std::min(us_to_qpc(500), margin_cap());
@@ -306,6 +335,33 @@ void adapt_margin(int64_t now) {
     }
 }
 
+// The present target one step after `base` on the display's vblank grid, in
+// `target`; false when no clock or the cap is not within 0.5% of the
+// refresh rate. A target that just restarted (late frame, first lock)
+// moves to the nearest aligned instant, at most half a refresh either way:
+// the display shows one frame per blank, so this keeps the late frame's
+// successor on the next free blank instead of skipping one. Otherwise the
+// phase is corrected a quarter of its error per frame, at most 1/32 of a
+// refresh.
+bool vblank_target(int64_t base, bool restart, int64_t& target) {
+    const VblankClock* vb = g_vblank.load(std::memory_order_acquire);
+    int64_t vt = 0, per = 0;
+    if (!vb || g_vb_blind || !vb->sample(vb->self, &vt, &per) || per <= 0) return false;
+    // Only a cap at the refresh rate: at a fraction of it (72 on 144 Hz) the
+    // simulator showed more misses and latency than the plain cadence.
+    if (std::abs(g_interval - per) * 200 > g_interval) return false;
+    int64_t t = base + per;
+    g_vb_per = per;
+    if (!g_vb_lead) g_vb_lead = us_to_qpc(g_vblank_lead.load(std::memory_order_relaxed));
+    const int64_t want = vt - g_vb_lead;
+    int64_t err = (t - want) % per;  // how far t lies after the wanted phase
+    if (err < 0) err += per;
+    if (err > per / 2) err -= per;  // (-per/2, per/2]
+    t -= restart ? err : std::clamp(err / 4, -per / 32, per / 32);
+    target = t;
+    return true;
+}
+
 // The caller holds g_lock. False when `chain` is not the one to pace.
 bool select(const void* chain, int rate, int mode, int64_t now) {
     const void* primary = g_primary.load(std::memory_order_relaxed);
@@ -348,11 +404,35 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
                 wait_until(g_target);
                 release = qpc();
             }
+            // On the vblank grid, the previous frame should be on screen by
+            // now; still pending: the queue is a refresh behind, drain it.
+            // Unknown (no frame statistics): a missed blank could not be seen
+            // and drained, so no lock.
+            const VblankClock* vb = g_vblank.load(std::memory_order_acquire);
+            if (vb && g_target && release - g_target <= us_to_qpc(200)) {
+                const int pending = vb->pending ? vb->pending(vb->self, chain) : -1;
+                g_vb_blind = pending < 0;
+                if (g_vb_locked && pending > 0) {
+                    // The lead did not cover the GPU's tail after the present:
+                    // widen it; narrow it back while no frame misses.
+                    g_vb_lead = std::min(g_vb_lead + us_to_qpc(500), g_vb_per / 2);
+                    g_vb_clean = 0;
+                    g_target += g_vb_per;
+                    wait_until(g_target);
+                    release = qpc();
+                } else if (g_vb_locked && ++g_vb_clean >= 120) {
+                    g_vb_lead = std::max(us_to_qpc(500), g_vb_lead - us_to_qpc(100));
+                    g_vb_clean = 0;
+                }
+            }
             // On the grid (early or within the spin overshoot): keep it, so
             // the cadence does not drift. Late: restart from this present,
             // never squeezing the next interval to catch up.
-            g_target = g_target && release - g_target <= us_to_qpc(200) ? g_target + g_interval
-                                                                         : release + g_interval;
+            const bool on_grid = g_target && release - g_target <= us_to_qpc(200);
+            int64_t next = on_grid ? g_target + g_interval : release + g_interval;
+            const bool locked = vblank_target(on_grid ? g_target : release, !on_grid || !g_vb_locked, next);
+            g_vb_locked = locked;
+            g_target = next;
         }
         waited = qpc_to_us(release - now);
         g_primary_last = release;
@@ -365,7 +445,7 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
 uint32_t after_present(const void* chain, int rate, int mode, const GpuFence* gpu) {
     if (rate <= 0 || mode == kPresentEdge || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
     uint32_t waited = 0;
-    if (chain == g_primary.load(std::memory_order_relaxed) && g_in_frame && rate == g_rate && mode == g_mode) {
+    if (chain == g_primary.load(std::memory_order_relaxed) && g_in_frame && mode == g_mode) {
         g_in_frame = false;
         const int64_t now = qpc();
         int64_t start = now;
@@ -391,6 +471,11 @@ uint32_t after_present(const void* chain, int rate, int mode, const GpuFence* gp
     }
     ReleaseSRWLockExclusive(&g_lock);
     return waited;
+}
+
+void set_vblank(const VblankClock* clock, int lead_us) {
+    g_vblank_lead.store(lead_us, std::memory_order_relaxed);
+    g_vblank.store(clock, std::memory_order_release);
 }
 
 const void* primary() { return g_primary.load(std::memory_order_acquire); }

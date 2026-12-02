@@ -57,6 +57,18 @@ function CheckPacing {
                 [math]::Abs([double]$Matches[1] - $want) -lt 0.1
             Check "fps_limit=$cap paces at $([math]::Round($want, 3)) ms" $ok
         }
+        # limiter_vblank: the clock is set up and logged; the cadence holds (a blit
+        # swap chain has no frame statistics, so it never locks here).
+        $env:TESSERA_DATA_DIR = Join-Path $run "data-vblank"
+        Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_vblank=1" -Encoding ascii
+        $out = & "$run\d3d11_smoke.exe" --pacing
+        $code = $LASTEXITCODE
+        $out | Write-Host
+        $line = Select-String -Path "$env:TESSERA_DATA_DIR\logs\d3d11_smoke.exe.log" -Pattern "limiter: vblank clock" |
+            Select-Object -First 1
+        if ($line) { $line.Line | Write-Host }
+        $ok = $code -eq 0 -and $line -and "$out" -match 'median=([0-9.]+) ms' -and [math]::Abs([double]$Matches[1] - 16.667) -lt 0.1
+        Check "limiter_vblank=1 logs its clock and keeps the cadence" $ok
         $env:TESSERA_DATA_DIR = Join-Path $run "data"
         # Low-latency limiter on a noisy load with stutters, through d3d11.dll and (D3D12) dxgi.dll.
         $proxy = Join-Path $root "build\pacing-smoke\$([guid]::NewGuid())"

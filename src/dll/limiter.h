@@ -51,6 +51,27 @@ uint32_t before_present(const void* chain, int rate_mhz, int mode, const GpuFenc
 // instead of the swap chain's queue).
 uint32_t after_present(const void* chain, int rate_mhz, int mode, const GpuFence* gpu = nullptr);
 
+// Vertical blanks of the paced chain's display (fixed refresh with V-Sync):
+// `sample` returns the start of the last vertical blank and the refresh
+// period, in QPC ticks; false when unknown right now. `pending` (optional)
+// returns how many presents of the chain still wait for a blank, -1 unknown.
+struct VblankClock {
+    void* self;
+    bool (*sample)(void* self, int64_t* vblank, int64_t* period);
+    int (*pending)(void* self, const void* chain);
+};
+
+// Locks the present cadence (modes 0 and 1) to the display's vertical blanks
+// when the cap is within 0.5% of the refresh rate: the interval becomes the
+// refresh period and each present target sits a lead (from `lead_us`,
+// adapted: wider after a missed blank, narrower while none) before a blank, so a frame neither waits in the
+// queue for most of a refresh nor misses its blank (judder). A frame that
+// missed its blank leaves the queue one refresh behind for good; when the
+// previous present is still pending at a target, the present waits one more
+// refresh, so the queue drains (the repeat already happened). Null: off. The
+// clock must stay valid until replaced; called from any thread.
+void set_vblank(const VblankClock* clock, int lead_us);
+
 // The chain being paced (null before any). Never blocks.
 const void* primary();
 
