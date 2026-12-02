@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // vulkan-1.dll proxy (TESSERA_PROXY_VULKAN): the frame limiter for Vulkan
 // games. Only the present path is touched: vkQueuePresentKHR is wrapped,
-// whether the game calls the export or gets it from vkGet*ProcAddr. Every
-// other function is the real loader's.
+// whether the game calls the export or gets it from vkGet*ProcAddr, plus
+// vkGetDeviceQueue(2) and vkDestroyDevice, which only record which device a
+// queue belongs to (for the limiter's GPU fence). Every other function is the
+// real loader's.
 // Needs no Vulkan SDK: the few types used are declared here.
 #include <windows.h>
 
@@ -11,6 +13,7 @@
 #include <cstring>
 
 #include "exports_vulkan_gen.h"
+#include "limiter.h"
 #include "log.h"
 #include "pacing.h"
 #include "session.h"
@@ -61,6 +64,167 @@ PFN_QueuePresent present_target() {
     return p;
 }
 
+// Queue -> device, recorded by vkGetDeviceQueue(2). Written at device setup,
+// read once per frame.
+using PFN_GetDeviceQueue = void(VKAPI*)(VkHandle, uint32_t, uint32_t, VkHandle*);
+using PFN_GetDeviceQueue2 = void(VKAPI*)(VkHandle, const void*, VkHandle*);
+using PFN_DestroyDevice = void(VKAPI*)(VkHandle, const void*);
+struct QueueOwner {
+    VkHandle queue, device;
+};
+constexpr int kMaxQueues = 64;
+QueueOwner g_queues[kMaxQueues];
+SRWLOCK g_queue_lock = SRWLOCK_INIT;
+
+void queue_record(VkHandle device, VkHandle queue) {
+    if (!device || !queue) return;
+    AcquireSRWLockExclusive(&g_queue_lock);
+    QueueOwner* free_slot = nullptr;
+    bool known = false;
+    for (QueueOwner& q : g_queues) {
+        if (q.queue == queue) {
+            q.device = device;
+            known = true;
+            break;
+        }
+        if (!q.queue && !free_slot) free_slot = &q;
+    }
+    if (!known && free_slot) *free_slot = {queue, device};
+    ReleaseSRWLockExclusive(&g_queue_lock);
+}
+
+VkHandle queue_device(VkHandle queue) {
+    VkHandle d = nullptr;
+    AcquireSRWLockShared(&g_queue_lock);
+    for (const QueueOwner& q : g_queues)
+        if (q.queue == queue) {
+            d = q.device;
+            break;
+        }
+    ReleaseSRWLockShared(&g_queue_lock);
+    return d;
+}
+
+// GPU completion for the paced swap chain (limiter mode 1): a ring of our own
+// fences, each submitted with an empty vkQueueSubmit on the present queue just
+// before the present, so it signals when the frame's work on that queue is
+// done. The game is inside vkQueuePresentKHR on that queue, so the queue is
+// already externally synchronized. Only the presenting thread of the paced
+// chain touches it; vkDestroyDevice takes the lock to free it.
+using VkFence = uint64_t;
+using PFN_CreateFence = VkResult(VKAPI*)(VkHandle, const void*, const void*, VkFence*);
+using PFN_DestroyFence = void(VKAPI*)(VkHandle, VkFence, const void*);
+using PFN_ResetFences = VkResult(VKAPI*)(VkHandle, uint32_t, const VkFence*);
+using PFN_GetFenceStatus = VkResult(VKAPI*)(VkHandle, VkFence);
+using PFN_WaitForFences = VkResult(VKAPI*)(VkHandle, uint32_t, const VkFence*, uint32_t, uint64_t);
+using PFN_QueueSubmit = VkResult(VKAPI*)(VkHandle, uint32_t, const void*, VkFence);
+struct VkFenceCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    uint32_t flags;
+};
+constexpr int32_t kFenceCreateInfo = 8;
+constexpr VkResult kNotReady = 1;
+constexpr int kRing = 8;
+
+struct FenceRing {
+    VkHandle device = nullptr, queue = nullptr;
+    bool unsupported = false;
+    PFN_DestroyFence destroy = nullptr;
+    PFN_ResetFences reset = nullptr;
+    PFN_GetFenceStatus status = nullptr;
+    PFN_WaitForFences wait = nullptr;
+    PFN_QueueSubmit submit = nullptr;
+    VkFence fence[kRing] = {};
+    uint64_t slot_value[kRing] = {};  // value last submitted with each fence, 0 when none
+    uint64_t value = 0;
+    tessera::limiter::GpuFence api{};
+};
+FenceRing g_ring;
+SRWLOCK g_ring_lock = SRWLOCK_INIT;
+
+// A value whose fence was reused has completed (a fence is reused only once signalled).
+bool ring_done(void* self, uint64_t v) {
+    const FenceRing& r = *static_cast<FenceRing*>(self);
+    const int s = static_cast<int>(v % kRing);
+    return r.slot_value[s] != v || r.status(r.device, r.fence[s]) != kNotReady;
+}
+bool ring_wait(void* self, uint64_t v, uint32_t timeout_ms) {
+    const FenceRing& r = *static_cast<FenceRing*>(self);
+    const int s = static_cast<int>(v % kRing);
+    if (r.slot_value[s] != v) return true;
+    const VkResult res = r.wait(r.device, 1, &r.fence[s], 1, uint64_t{timeout_ms} * 1000000);
+    return res == kSuccess || res < 0;  // device lost: nothing left to wait for
+}
+
+// Destroys the ring's fences; a fence still pending is left alone (destroying
+// it would be invalid), which only leaks a handle on a device switch.
+void ring_clear() {
+    for (int i = 0; i < kRing; ++i)
+        if (g_ring.fence[i] && g_ring.status(g_ring.device, g_ring.fence[i]) != kNotReady)
+            g_ring.destroy(g_ring.device, g_ring.fence[i], nullptr);
+    g_ring = FenceRing{};
+}
+
+// The ring for `queue`, made on first use; false when there is none.
+bool ring_setup(VkHandle queue) {
+    if (g_ring.queue == queue) return !g_ring.unsupported;
+    const VkHandle device = queue_device(queue);
+    if (g_ring.device) ring_clear();
+    g_ring.queue = queue;
+    g_ring.device = device;
+    g_ring.unsupported = true;
+    const auto gdpa = real<PFN_GetDeviceProcAddr>(tessera::exports::kvkGetDeviceProcAddr);
+    if (!device || !gdpa) {
+        tessera::logf("limiter GPU feedback: unavailable (%s)", device ? "no loader" : "queue of an unknown device");
+        g_ring.device = nullptr;
+        return false;
+    }
+    const auto create = reinterpret_cast<PFN_CreateFence>(gdpa(device, "vkCreateFence"));
+    g_ring.destroy = reinterpret_cast<PFN_DestroyFence>(gdpa(device, "vkDestroyFence"));
+    g_ring.reset = reinterpret_cast<PFN_ResetFences>(gdpa(device, "vkResetFences"));
+    g_ring.status = reinterpret_cast<PFN_GetFenceStatus>(gdpa(device, "vkGetFenceStatus"));
+    g_ring.wait = reinterpret_cast<PFN_WaitForFences>(gdpa(device, "vkWaitForFences"));
+    g_ring.submit = reinterpret_cast<PFN_QueueSubmit>(gdpa(device, "vkQueueSubmit"));
+    bool ok = create && g_ring.destroy && g_ring.reset && g_ring.status && g_ring.wait && g_ring.submit;
+    const VkFenceCreateInfo ci{kFenceCreateInfo, nullptr, 0};
+    for (int i = 0; ok && i < kRing; ++i) ok = create(device, &ci, nullptr, &g_ring.fence[i]) == kSuccess;
+    if (!ok && g_ring.destroy)
+        for (VkFence f : g_ring.fence)
+            if (f) g_ring.destroy(device, f, nullptr);
+    if (!ok) {
+        for (VkFence& f : g_ring.fence) f = 0;
+        g_ring.device = nullptr;  // nothing to free
+    }
+    g_ring.unsupported = !ok;
+    g_ring.api = {&g_ring, 0, ring_done, ring_wait};
+    tessera::logf("limiter GPU feedback: %s", ok ? "Vulkan fence" : "unavailable");
+    return ok;
+}
+
+// Submits the next fence value on `queue` for the frame about to be presented.
+// A fence still pending from kRing frames ago is not reused: that frame gets none.
+void ring_signal(VkHandle queue) {
+    if (!ring_setup(queue)) return;
+    const uint64_t v = g_ring.value + 1;
+    const int s = static_cast<int>(v % kRing);
+    const VkFence f = g_ring.fence[s];
+    if (g_ring.slot_value[s]) {
+        if (g_ring.status(g_ring.device, f) == kNotReady) return;
+        g_ring.slot_value[s] = 0;
+        if (g_ring.reset(g_ring.device, 1, &f) != kSuccess) return;
+    }
+    const VkResult r = g_ring.submit(queue, 0, nullptr, f);
+    if (r != kSuccess) {
+        tessera::logf("limiter GPU feedback: off (vkQueueSubmit %d)", static_cast<int>(r));
+        g_ring.unsupported = true;
+        return;
+    }
+    g_ring.slot_value[s] = v;
+    g_ring.value = v;
+    g_ring.api.value = v;
+}
+
 std::atomic<uint32_t> g_start_wait{0};
 std::atomic<bool> g_logged{false};
 thread_local int t_depth = 0;
@@ -78,6 +242,9 @@ bool layer_on() {
 
 extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPresentInfoKHR* info);
 extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetDeviceProcAddr(VkHandle device, const char* name);
+extern "C" void VKAPI Tessera_vkGetDeviceQueue(VkHandle device, uint32_t family, uint32_t index, VkHandle* queue);
+extern "C" void VKAPI Tessera_vkGetDeviceQueue2(VkHandle device, const void* info, VkHandle* queue);
+extern "C" void VKAPI Tessera_vkDestroyDevice(VkHandle device, const void* allocator);
 
 extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPresentInfoKHR* info) {
     const PFN_QueuePresent fn = present_target();
@@ -88,12 +255,60 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
     // The first swap chain of the call identifies the chain the limiter paces.
     const void* chain = reinterpret_cast<const void*>(static_cast<uintptr_t>(info->pSwapchains[0]));
     ++t_depth;
-    tessera::session_frame(tessera::pace_before_present_any(chain), g_start_wait.exchange(0, std::memory_order_relaxed));
+    AcquireSRWLockExclusive(&g_ring_lock);
+    const tessera::limiter::GpuFence* gpu = g_ring.queue == queue && !g_ring.unsupported ? &g_ring.api : nullptr;
+    const uint32_t waited = tessera::pace_before_present_any(chain, gpu);
+    if (tessera::pace_gpu_signal(chain)) ring_signal(queue);
+    ReleaseSRWLockExclusive(&g_ring_lock);
+    tessera::session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed));
     const VkResult r = fn(queue, info);
-    if (r == kSuccess || r == kSuboptimal)
-        g_start_wait.store(tessera::pace_after_present_any(chain), std::memory_order_relaxed);
+    if (r == kSuccess || r == kSuboptimal) {
+        AcquireSRWLockExclusive(&g_ring_lock);
+        gpu = g_ring.queue == queue && !g_ring.unsupported ? &g_ring.api : nullptr;
+        g_start_wait.store(tessera::pace_after_present_any(chain, gpu), std::memory_order_relaxed);
+        ReleaseSRWLockExclusive(&g_ring_lock);
+    }
     --t_depth;
     return r;
+}
+
+extern "C" void VKAPI Tessera_vkGetDeviceQueue(VkHandle device, uint32_t family, uint32_t index, VkHandle* queue) {
+    const auto fn = real<PFN_GetDeviceQueue>(tessera::exports::kvkGetDeviceQueue);
+    if (!fn) return;
+    fn(device, family, index, queue);
+    if (queue) queue_record(device, *queue);
+}
+
+extern "C" void VKAPI Tessera_vkGetDeviceQueue2(VkHandle device, const void* info, VkHandle* queue) {
+    const auto fn = real<PFN_GetDeviceQueue2>(tessera::exports::kvkGetDeviceQueue2);
+    if (!fn) return;
+    fn(device, info, queue);
+    if (queue) queue_record(device, *queue);
+}
+
+// Frees our fences and forgets the device's queues before the device goes.
+// The game has waited for its queues to go idle, which covers our submits.
+extern "C" void VKAPI Tessera_vkDestroyDevice(VkHandle device, const void* allocator) {
+    if (device) {
+        AcquireSRWLockExclusive(&g_ring_lock);
+        if (g_ring.device == device) ring_clear();
+        if (g_ring.queue && !g_ring.device) g_ring = FenceRing{};  // a failed ring for this device's queue
+        ReleaseSRWLockExclusive(&g_ring_lock);
+        AcquireSRWLockExclusive(&g_queue_lock);
+        for (QueueOwner& q : g_queues)
+            if (q.device == device) q = {};
+        ReleaseSRWLockExclusive(&g_queue_lock);
+    }
+    const auto fn = real<PFN_DestroyDevice>(tessera::exports::kvkDestroyDevice);
+    if (fn) fn(device, allocator);
+}
+
+// The queue-to-device wrappers, for a name the loader resolved (`p` non-null).
+PFN_vkVoidFunction own_device_function(const char* name, PFN_vkVoidFunction p) {
+    if (!strcmp(name, "vkGetDeviceQueue")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetDeviceQueue);
+    if (!strcmp(name, "vkGetDeviceQueue2")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetDeviceQueue2);
+    if (!strcmp(name, "vkDestroyDevice")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkDestroyDevice);
+    return p;
 }
 
 // Device-level lookups: present gets the wrapper.
@@ -104,7 +319,7 @@ extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetDeviceProcAddr(VkHandle device,
     if (!p || !name) return p;
     if (!strcmp(name, "vkQueuePresentKHR")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkQueuePresentKHR);
     if (!strcmp(name, "vkGetDeviceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetDeviceProcAddr);
-    return p;
+    return own_device_function(name, p);
 }
 
 extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetInstanceProcAddr(VkHandle instance, const char* name) {
@@ -116,5 +331,5 @@ extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetInstanceProcAddr(VkHandle insta
         return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetInstanceProcAddr);
     if (!strcmp(name, "vkGetDeviceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetDeviceProcAddr);
     if (!strcmp(name, "vkQueuePresentKHR")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkQueuePresentKHR);
-    return p;
+    return own_device_function(name, p);
 }
