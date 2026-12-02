@@ -79,14 +79,18 @@ int64_t g_margin = 0;
 int g_clean = 0;            // on-time frames since the last margin change
 
 int64_t margin_floor() { return std::min(us_to_qpc(250), g_interval / 8); }
-int64_t margin_cap() { return std::min(us_to_qpc(2000), g_interval / 4); }
+// The margin is latency paid on every frame to keep rare heavier frames on
+// the cadence. Capped at 1/16 of the interval (1.04 ms at 60 FPS): the same
+// relative cadence error at any rate; a larger cap bought little smoothness
+// for its latency (tests/limiter_sim).
+int64_t margin_cap() { return std::max(margin_floor(), std::min(us_to_qpc(2000), g_interval / 16)); }
 
 void clear_timing() {
     g_target = g_start = g_next_start = 0;
     g_in_frame = false;
     g_work_n = g_work_at = g_heavy = 0;
     g_predicted = 0;
-    g_margin = us_to_qpc(500);
+    g_margin = std::min(us_to_qpc(500), margin_cap());
     g_clean = 0;
 }
 
