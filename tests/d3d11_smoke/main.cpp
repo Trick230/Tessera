@@ -3,6 +3,7 @@
 //   d3d11_smoke            render through both creation paths, then exit cleanly
 //   d3d11_smoke --crash    create a device and die without DLL detach
 //   d3d11_smoke --tiled    mip residency (M3-M5), with mip_residency=1 and mip_force_evict=1
+//   d3d11_smoke --game-sleep        limiter hold inside NvAPI_D3D_Sleep (limiter_game_sleep)
 //   d3d11_smoke --pacing [driver]   measure recovery after a late frame or verify the cap ignores driver pacing
 //   d3d11_smoke --limiter-bench / --limiter-report   frame limiter latency and cadence (limiter_bench.cpp)
 //   d3d11_smoke --limiter-gpubench <fps>   limiter GPU feedback on a GPU-bound load (limiter_bench.cpp)
@@ -524,6 +525,63 @@ int pacing_driver(ID3D11Device* dev, IDXGISwapChain* sc, int64_t freq) {
     if (set_mode(dev, &params) != 0 || !measure()) return fail("an explicit NVAPI cap must leave the cap active");
     params.interval = 0;
     if (set_mode(dev, &params) != 0 || !measure()) return fail("cap after the NVAPI cap is disabled");
+    return 0;
+}
+
+// --game-sleep: a Reflex game calls NvAPI_D3D_Sleep at each frame start,
+// before input; with limiter_game_sleep the limiter holds the frame there.
+// Frame: sleep, 4 ms of work, present. Prints the present cadence and where
+// the time went.
+int game_sleep_mode() {
+    using QueryInterface = void*(__cdecl*)(unsigned);
+    using D3DSleep = int(__cdecl*)(IUnknown*);
+    const HMODULE probe = LoadLibraryW(L"load_probe.dll");
+    const auto qi = probe ? reinterpret_cast<QueryInterface>(GetProcAddress(probe, "nvapi_QueryInterface")) : nullptr;
+    const auto d3d_sleep = qi ? reinterpret_cast<D3DSleep>(qi(0x852CD1D2)) : nullptr;
+    if (!d3d_sleep) return fail("could not resolve the probe's NvAPI_D3D_Sleep");
+    const HWND wnd = make_window();
+    if (!wnd) return fail("make game sleep window");
+    DXGI_SWAP_CHAIN_DESC desc = {};
+    desc.BufferDesc = {64, 64, {0, 1}, DXGI_FORMAT_R8G8B8A8_UNORM};
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.OutputWindow = wnd;
+    desc.Windowed = TRUE;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    IDXGISwapChain* sc = nullptr;
+    ID3D11Device* dev = nullptr;
+    const HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                                     D3D11_SDK_VERSION, &desc, &sc, &dev, nullptr, nullptr);
+    if (FAILED(hr)) return fail("create game sleep swap chain", hr);
+    LARGE_INTEGER freq, t0, t1, t2, last{};
+    QueryPerformanceFrequency(&freq);
+    const auto ms = [&](int64_t a, int64_t b) { return 1000.0 * (b - a) / freq.QuadPart; };
+    std::vector<double> gaps, held, to_present;
+    constexpr int frames = 240;
+    for (int i = 0; i < frames; ++i) {
+        QueryPerformanceCounter(&t0);
+        d3d_sleep(dev);
+        QueryPerformanceCounter(&t1);
+        do { QueryPerformanceCounter(&t2); } while (ms(t1.QuadPart, t2.QuadPart) < 4.0);  // input + work
+        if (FAILED(sc->Present(0, 0))) return fail("game sleep present");
+        QueryPerformanceCounter(&t2);
+        if (i >= 60) {  // after the limiter learned the frame
+            gaps.push_back(ms(last.QuadPart, t2.QuadPart));
+            held.push_back(ms(t0.QuadPart, t1.QuadPart));
+            to_present.push_back(ms(t1.QuadPart, t2.QuadPart));
+        }
+        last = t2;
+    }
+    std::sort(gaps.begin(), gaps.end());
+    double h = 0, p = 0;
+    for (double v : held) h += v / held.size();
+    for (double v : to_present) p += v / to_present.size();
+    std::printf("game sleep: median=%.3f ms, held in sleep mean=%.2f ms, sleep to present mean=%.2f ms\n",
+                gaps[gaps.size() / 2], h, p);
+    sc->Release();
+    dev->Release();
+    DestroyWindow(wnd);
     return 0;
 }
 
@@ -1511,6 +1569,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc >= 3 && wcscmp(argv[1], L"--limiter-gpubench") == 0) return limiter_gpubench(_wtoi(argv[2]));
     if (argc >= 5 && wcscmp(argv[1], L"--limiter-report") == 0) return limiter_report(argv[2], argv[3], _wtoi(argv[4]));
     if (argc >= 2 && wcscmp(argv[1], L"--pacing") == 0) return pacing_mode(argc >= 3 && wcscmp(argv[2], L"driver") == 0);
+    if (argc >= 2 && wcscmp(argv[1], L"--game-sleep") == 0) return game_sleep_mode();
     if (argc >= 2 && wcscmp(argv[1], L"--d3d11-calls") == 0)
         return d3d11_calls_mode(argc >= 3 && wcscmp(argv[2], L"bench") == 0);
     if (argc >= 3 && wcscmp(argv[1], L"--verify") == 0) return verify(argv[2], argc >= 4 ? _wtoi(argv[3]) : 0);
