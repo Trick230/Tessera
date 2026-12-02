@@ -35,8 +35,15 @@ BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
     // M2 off by default: in FF7R (NVIDIA 621.14) it crashed the driver (AV in
     // nvwgf2umx, render thread hang, device removed) in 7 of 7 runs.
     c.residency = get(L"residency", 0) != 0;
-    c.fps_limit = clamp_int(get(L"fps_limit", 0), 0, 1000);
-    if (c.fps_limit && c.fps_limit < 20) c.fps_limit = 0;  // nonsense values: off
+    // fps_limit: a rate with up to three decimals (59.94), or "auto".
+    wchar_t fps[32];
+    GetPrivateProfileStringW(L"tessera", L"fps_limit", L"0", fps, 32, ini);
+    if (_wcsicmp(fps, L"auto") == 0) {
+        c.fps_auto = true;
+    } else {
+        const double v = wcstod(fps, nullptr);
+        c.fps_limit_mhz = v >= 20.0 && v <= 1000.0 ? static_cast<int>(v * 1000.0 + 0.5) : 0;  // nonsense: off
+    }
     c.limiter_mode = clamp_int(get(L"limiter_mode", 1), 0, 2);
     c.limiter_gpu = get(L"limiter_gpu", 1) != 0;
     c.max_frame_latency = clamp_int(get(L"max_frame_latency", 0), 0, 16);
@@ -70,11 +77,11 @@ void config_load() { InitOnceExecuteOnce(&g_once, load_once, nullptr, nullptr); 
 
 void config_log() {
     const Config& c = g_config;
-    logf("config: process %d priority %d residency %d fps_limit %d limiter_mode %d limiter_gpu %d max_frame_latency %d "
+    logf("config: process %d priority %d residency %d fps_limit %d.%03d%s limiter_mode %d limiter_gpu %d max_frame_latency %d "
          "vram_budget_mb %d "
          "flip_model %d workset %d mip_residency %d mip_ram_mb %d mip_force_evict %d rt_recycle %d ue_cvars %d "
          "present_cpu_sets %d texture_dedup %d stream_io %d mip_prediction %d mip_streaming %d mip_feedback %d texture_quality %d",
-         c.process, c.priority, c.residency, c.fps_limit, c.limiter_mode, c.limiter_gpu, c.max_frame_latency, c.vram_budget_mb,
+         c.process, c.priority, c.residency, c.fps_limit_mhz / 1000, c.fps_limit_mhz % 1000, c.fps_auto ? " (auto)" : "", c.limiter_mode, c.limiter_gpu, c.max_frame_latency, c.vram_budget_mb,
          c.flip_model, c.workset, c.mip_residency, c.mip_ram_mb, c.mip_force_evict, c.rt_recycle, c.ue_cvars,
          c.present_cpu_sets, c.texture_dedup, c.stream_io, c.mip_prediction, c.mip_streaming, c.mip_feedback, c.texture_quality);
 }
