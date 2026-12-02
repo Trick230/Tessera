@@ -176,7 +176,12 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
   creates as CSV, to match against a PresentMon capture taken with `--v1_metrics --qpc_time`.
 - `cargo run -p tessera-core --example layer -- ue <dir> <exe>` rewrites the Unreal cvar lines of a `tessera.ini`.
 - `tools/global_test.ps1` runs interleaved A/B launches through Steam with PresentMon (elevated);
-  `tools/measure_overhead.ps1` measures the layer's cost.
+  `tools/measure_overhead.ps1` measures the layer's cost. Limiter comparison: `-FpsLimit 60 -NoWarmup -Variants
+  "limiter_mode=1;ext:rtss-front;ext:nvcp;ext:sk;limiter_mode=1;ext:rtss-front;ext:nvcp;ext:sk"`; an
+  `ext:<name>` run goes without the layer and waits for Enter while you set that limiter up (and turn the
+  others off). The summary adds display cadence (p99 deviation of `MsBetweenDisplayChange`), present-to-screen
+  time and input-to-photon latency (`MsAllInputToPhotonLatency`, PresentMon 2.x, needs input during the route).
+  For the GPU-bound case pick settings where the GPU cannot reach the cap and add `limiter_gpu=0` runs.
 
 ## Shader discovery
 
