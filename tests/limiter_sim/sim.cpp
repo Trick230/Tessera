@@ -18,6 +18,10 @@
 // interval|; miss = gap > 1.1 interval; short = gap < 0.9 interval within 3
 // frames of a stutter. Stutter frames are excluded from latency and cadence.
 // Without GPU work, shown = release, as in the bench.
+// Fixed-refresh scenarios: V-Sync on, a frame is shown at the first vertical
+// blank after it is ready (one per blank); the display clock runs 30 ppm off
+// the refresh rate the system reports. Mode "low-lat+vblank" passes a vblank
+// clock (as the scanline sampler does) with a 2 ms lead.
 //
 //   limiter_sim [frames] [seeds]
 #include <windows.h>
@@ -79,10 +83,11 @@ enum Kind { kNormal, kHeavy, kStutter, kStep };
 
 struct Scenario {
     const char* name;
-    int fps;
+    double fps;
     // Work of frame i as a fraction of the interval; sets the kind.
     double (*work)(int i, Kind& kind, double& state);
     double (*gpu)(int i);  // GPU work of frame i, fraction of the interval; null: none
+    double refresh = 0;    // fixed-refresh display (Hz, reported), V-Sync on; 0: VRR or none
 };
 
 // tests/d3d11_smoke/limiter_bench.cpp, repeated every 480 frames.
@@ -117,6 +122,28 @@ double cpu_light(int i, Kind& k, double&) {
     return k = kNormal, 0.30 + 0.10 * urand();
 }
 
+// A short GPU tail after the present (fixed-refresh scenarios).
+double gpu_tail(int) { return 0.06 + 0.04 * urand(); }
+
+// Vertical blanks of the simulated display.
+int64_t g_vb_phase = 0, g_vb_true = 0, g_vb_reported = 0;  // true period runs 30 ppm long
+int64_t vblank_at_or_after(int64_t t) {
+    const int64_t n = (t - g_vb_phase + g_vb_true - 1) / g_vb_true;
+    return g_vb_phase + std::max<int64_t>(0, n) * g_vb_true;
+}
+std::vector<int64_t>* g_shown = nullptr;
+int g_presented = 0;
+int vb_pending(void*, const void*) {  // like DXGI frame statistics: presents not shown yet
+    int n = 0;
+    for (int j = std::max(0, g_presented - 3); j < g_presented; ++j) n += (*g_shown)[j] > g_now;
+    return n;
+}
+bool vb_sample(void*, int64_t* vblank, int64_t* period) {
+    *vblank = g_vb_phase + (g_now - g_vb_phase) / g_vb_true * g_vb_true;
+    *period = g_vb_reported;
+    return true;
+}
+
 // Fence over the simulated GPU: value v = frame v-1 done.
 std::vector<int64_t>* g_done = nullptr;
 bool fence_done(void*, uint64_t v) { return v == 0 || (*g_done)[v - 1] <= g_now; }
@@ -141,17 +168,27 @@ double pct(std::vector<double> v, double p) {
 
 Result run(const Scenario& sc, int mode, int frames, uint64_t seed, const void* chain) {
     const bool use_fence = mode == 3;
-    if (use_fence) mode = tessera::limiter::kLowLatency;
+    const bool use_vblank = mode == 4;
+    if (use_fence || use_vblank) mode = tessera::limiter::kLowLatency;
+    const tessera::limiter::VblankClock clock{nullptr, vb_sample, vb_pending};
+    tessera::limiter::set_vblank(use_vblank ? &clock : nullptr, 2000);
+    if (sc.refresh > 0) {
+        g_vb_reported = static_cast<int64_t>(kFreq / sc.refresh);
+        g_vb_true = static_cast<int64_t>(kFreq / sc.refresh * (1 + 30e-6));
+        g_vb_phase = g_now + us(4321);
+    }
     g_rng = seed * 0x9E3779B97F4A7C15ull + 7;
     tessera::limiter::reset();
     g_now += 2 * kFreq;  // > 1 s of silence: the new chain becomes primary
     const double interval_ms = 1000.0 / sc.fps;
     std::vector<int64_t> start(frames), released(frames), done(frames), shown(frames);
     g_done = &done;
+    g_shown = &shown;
     tessera::limiter::GpuFence fence{nullptr, 0, fence_done, fence_wait, fence_submit};
     g_fence = &fence;
     const tessera::limiter::GpuFence* f = use_fence ? &fence : nullptr;
-    const int64_t interval = kFreq / sc.fps, refresh_min = kFreq / 240;
+    const int64_t interval = static_cast<int64_t>(kFreq / sc.fps), refresh_min = kFreq / 240;
+    const int rate = static_cast<int>(std::lround(sc.fps * 1000));
     std::vector<Kind> kind(frames);
     double state = 0.55;
     int64_t t_start = g_now;
@@ -159,14 +196,18 @@ Result run(const Scenario& sc, int mode, int frames, uint64_t seed, const void* 
         start[i] = t_start;
         const double w = sc.work(i, kind[i], state);
         g_now += static_cast<int64_t>(w * kFreq / sc.fps);
-        tessera::limiter::before_present(chain, sc.fps * 1000, mode, f);
+        g_presented = i;
+        tessera::limiter::before_present(chain, rate, mode, f);
         released[i] = g_now;
         const double g = sc.gpu ? sc.gpu(i) : 0;
         done[i] = std::max(released[i], i ? done[i - 1] : 0) + static_cast<int64_t>(g * interval);
-        shown[i] = sc.gpu ? std::max(done[i], i ? shown[i - 1] + refresh_min : 0) : released[i];
-        if (i >= 3) g_now = std::max(g_now, done[i - 3]);  // swap chain queue full
+        if (sc.refresh > 0)  // V-Sync: the first blank after it is ready, one frame per blank
+            shown[i] = vblank_at_or_after(std::max(done[i], i ? shown[i - 1] + 1 : 0));
+        else
+            shown[i] = sc.gpu ? std::max(done[i], i ? shown[i - 1] + refresh_min : 0) : released[i];
+        if (i >= 3) g_now = std::max(g_now, sc.refresh > 0 ? shown[i - 3] : done[i - 3]);  // swap chain queue full
         g_now += us(150 + 100 * urand());                   // the present call itself
-        tessera::limiter::after_present(chain, sc.fps * 1000, mode, f);
+        tessera::limiter::after_present(chain, rate, mode, f);
         t_start = g_now;
     }
     std::vector<double> lat, dev;
@@ -200,14 +241,16 @@ int main(int argc, char** argv) {
         {"wander60", 60, wander_work, nullptr},   {"wander144", 144, wander_work, nullptr},
         {"tight60", 60, tight_work, nullptr},     {"gpubound60", 60, cpu_light, gpu_slow},
         {"gpubound144", 144, cpu_light, gpu_slow}, {"gpunear60", 60, cpu_light, gpu_near},
+        {"fix59.94c60", 60, bench_work, gpu_tail, 59.94},  {"fix59.94", 59.94, bench_work, gpu_tail, 59.94},
+        {"fix144c72", 72, wander_work, gpu_tail, 144},
     };
-    const char* names[] = {"present-edge", "low-latency", "front-edge", "low-lat+gpu"};
+    const char* names[] = {"present-edge", "low-latency", "front-edge", "low-lat+gpu", "low-lat+vblank"};
     static char chains[64];
     int c = 0;
     std::printf("%-11s %-13s %9s %8s %8s %8s %7s %6s %7s\n", "scenario", "mode", "lat mean", "lat p99",
                 "cad rms", "cad p99", "miss%", "short", "fps");
     for (const Scenario& sc : scenarios) {
-        for (int mode = 0; mode < 4; ++mode) {
+        for (int mode = 0; mode < (sc.refresh > 0 ? 5 : 4); ++mode) {
             Result a{};
             int n = 0;
             for (int s = 0; s < seeds; ++s) {

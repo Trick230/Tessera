@@ -148,123 +148,246 @@ void fence_submit(void* self) {
 
 bool gpu_feedback() { return config().limiter_gpu && config().limiter_mode == limiter::kLowLatency; }
 
-// The refresh rate of a monitor in millihertz, exact (59.94, 143.856) from the
-// display configuration, else the whole hertz of its display mode; 0 unknown.
-int monitor_refresh_mhz(HMONITOR mon) {
-    MONITORINFOEXW mi{};
-    mi.cbSize = sizeof(mi);
-    if (!mon || !GetMonitorInfoW(mon, &mi)) return 0;
+// ---- The paced chain's display: refresh rate (fps_limit=auto) and vertical
+// blank clock (limiter_vblank). Looked up for the paced chain only, every
+// kDisplayCheck presents (window moved to another monitor); the display mode
+// every fifth time (refresh rate changed). The exact rate and the signal
+// timing come from the display configuration, which can take milliseconds:
+// only read when the monitor or its mode changed.
+constexpr int kDisplayCheck = 120;
+
+// gdi32's D3DKMT calls (d3dkmthk.h is not part of the plain SDK headers).
+struct KmtOpenFromHdc {
+    HDC hdc;
+    UINT adapter;
+    LUID luid;
+    UINT source;
+};
+struct KmtGetScanLine {
+    UINT adapter;
+    UINT source;
+    BOOLEAN in_vblank;
+    UINT scan_line;
+};
+struct KmtClose {
+    UINT adapter;
+};
+using PFN_KmtOpen = LONG(APIENTRY*)(KmtOpenFromHdc*);
+using PFN_KmtScanLine = LONG(APIENTRY*)(KmtGetScanLine*);
+using PFN_KmtClose = LONG(APIENTRY*)(KmtClose*);
+std::atomic<PFN_KmtScanLine> g_kmt_scan{nullptr};
+
+struct DisplayInfo {
+    HMONITOR mon = nullptr;
+    int refresh_mhz = 0;  // exact when from the display configuration, 0 unknown
+    DWORD mode_hz = 0;    // dmDisplayFrequency last read (Windows truncates 59.94 to 59)
+    int total_lines = 0, active_lines = 0;  // video signal, 0 unknown
+    UINT adapter = 0, source = 0;           // D3DKMT adapter and VidPN source, 0 none
+};
+// Published by the one thread that wins g_display_busy; readers copy a slot.
+// Four slots: a reader never sees one rewritten under it (monitor changes are rare).
+DisplayInfo g_display[4];
+std::atomic<int> g_display_at{-1};
+std::atomic<bool> g_display_busy{false};
+std::atomic<int> g_display_count{0};
+std::atomic<int> g_auto_rate{0};
+
+DWORD mode_hz(const MONITORINFOEXW& mi) {
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    return EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) ? dm.dmDisplayFrequency : 0;
+}
+
+// Refresh rate and signal timing of `mon` from the display configuration,
+// else the whole hertz of its display mode.
+void read_display(HMONITOR mon, const MONITORINFOEXW& mi, DisplayInfo& d) {
+    d.mon = mon;
+    d.mode_hz = mode_hz(mi);
+    d.refresh_mhz = d.mode_hz > 1 ? static_cast<int>(d.mode_hz) * 1000 : 0;
     UINT32 np = 0, nm = 0;
     DISPLAYCONFIG_PATH_INFO paths[16];
     DISPLAYCONFIG_MODE_INFO modes[32];
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) == ERROR_SUCCESS && np <= 16 && nm <= 32 &&
-        QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths, &nm, modes, nullptr) == ERROR_SUCCESS) {
-        for (UINT32 i = 0; i < np; ++i) {
-            DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
-            src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-            src.header.size = sizeof(src);
-            src.header.adapterId = paths[i].sourceInfo.adapterId;
-            src.header.id = paths[i].sourceInfo.id;
-            if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS || wcscmp(src.viewGdiDeviceName, mi.szDevice))
-                continue;
-            const DISPLAYCONFIG_RATIONAL r = paths[i].targetInfo.refreshRate;
-            if (r.Numerator && r.Denominator)
-                return static_cast<int>(static_cast<uint64_t>(r.Numerator) * 1000 / r.Denominator);
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS || np > 16 || nm > 32 ||
+        QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths, &nm, modes, nullptr) != ERROR_SUCCESS)
+        return;
+    for (UINT32 i = 0; i < np; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
+        src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = sizeof(src);
+        src.header.adapterId = paths[i].sourceInfo.adapterId;
+        src.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS || wcscmp(src.viewGdiDeviceName, mi.szDevice))
+            continue;
+        DISPLAYCONFIG_RATIONAL r = paths[i].targetInfo.refreshRate;
+        const UINT32 m = paths[i].targetInfo.modeInfoIdx;
+        if (m < nm && modes[m].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+            const DISPLAYCONFIG_VIDEO_SIGNAL_INFO& v = modes[m].targetMode.targetVideoSignalInfo;
+            if (v.vSyncFreq.Numerator && v.vSyncFreq.Denominator) r = v.vSyncFreq;
+            d.total_lines = static_cast<int>(v.totalSize.cy);
+            d.active_lines = static_cast<int>(v.activeSize.cy);
         }
+        if (r.Numerator && r.Denominator) {
+            const uint64_t mhz = static_cast<uint64_t>(r.Numerator) * 1000 / r.Denominator;
+            if (mhz >= 20000 && mhz <= 1000000) d.refresh_mhz = static_cast<int>(mhz);
+        }
+        return;
     }
-    DEVMODEW dm{};
-    dm.dmSize = sizeof(dm);
-    if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
-        return static_cast<int>(dm.dmDisplayFrequency) * 1000;
-    return 0;
 }
 
-// fps_limit=auto: a VRR cap kept inside the monitor's range so frames never
-// reach its refresh rate (where V-Sync or tearing take over): refresh -
-// refresh^2 / 3600, e.g. 144 Hz -> 138.2 fps, 60 Hz -> 59 fps. The monitor is
-// looked up every kAutoCheck presents, its rate only when it changed (or its
-// mode did), so the present path pays almost nothing.
-constexpr int kAutoCheck = 120;
-std::atomic<int> g_auto_rate{0};
-std::atomic<int> g_auto_count{0};
-HMONITOR g_auto_mon = nullptr;  // only the thread that wins g_auto_busy touches these
-int g_auto_refresh = 0;
-std::atomic<bool> g_auto_busy{false};
+// The D3DKMT adapter and VidPN source of `mi`'s display, for scan line reads.
+void open_scanout(const MONITORINFOEXW& mi, DisplayInfo& d) {
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
+    const auto open = gdi ? reinterpret_cast<PFN_KmtOpen>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromHdc")) : nullptr;
+    const auto scan = gdi ? reinterpret_cast<PFN_KmtScanLine>(GetProcAddress(gdi, "D3DKMTGetScanLine")) : nullptr;
+    if (!open || !scan) return;
+    HDC dc = CreateDCW(nullptr, mi.szDevice, nullptr, nullptr);
+    if (!dc) return;
+    KmtOpenFromHdc o{};
+    o.hdc = dc;
+    if (open(&o) == 0) {
+        d.adapter = o.adapter;
+        d.source = o.source;
+        g_kmt_scan.store(scan, std::memory_order_release);
+    }
+    DeleteDC(dc);
+}
 
-void auto_update(HWND hwnd) {
-    if (g_auto_busy.exchange(true, std::memory_order_acquire)) return;
+void close_scanout(DisplayInfo& d) {
+    if (!d.adapter) return;
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    const auto close = gdi ? reinterpret_cast<PFN_KmtClose>(GetProcAddress(gdi, "D3DKMTCloseAdapter")) : nullptr;
+    KmtClose c{d.adapter};
+    if (close) close(&c);
+    d.adapter = 0;
+}
+
+void display_update(HWND hwnd, bool full) {
+    if (g_display_busy.exchange(true, std::memory_order_acquire)) return;
     if (!hwnd) {  // Vulkan: the game's window when it has the focus
         HWND fg = GetForegroundWindow();
         DWORD pid = 0;
         if (fg) GetWindowThreadProcessId(fg, &pid);
         hwnd = pid == GetCurrentProcessId() ? fg : nullptr;
     }
+    const int at = g_display_at.load(std::memory_order_relaxed);
+    const DisplayInfo* cur = at >= 0 ? &g_display[at] : nullptr;
     HMONITOR mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY)
-                        : g_auto_mon ? g_auto_mon : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    int refresh = g_auto_refresh;
-    if (mon != g_auto_mon || !refresh) {
-        refresh = monitor_refresh_mhz(mon);
-    } else {  // a mode change: whole hertz differ
-        MONITORINFOEXW mi{};
-        mi.cbSize = sizeof(mi);
-        DEVMODEW dm{};
-        dm.dmSize = sizeof(dm);
-        if (GetMonitorInfoW(mon, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
-            dm.dmDisplayFrequency > 1 && static_cast<int>(dm.dmDisplayFrequency) != (refresh + 500) / 1000)
-            refresh = monitor_refresh_mhz(mon);
-    }
-    g_auto_mon = mon;
-    if (refresh != g_auto_refresh || !g_auto_rate.load(std::memory_order_relaxed)) {
-        g_auto_refresh = refresh;
-        const int64_t r = refresh > 0 ? refresh : 60000;  // unknown: 60 Hz
+                        : cur ? cur->mon : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    // Same monitor: re-read only when its mode changed (compared with the
+    // mode's own whole hertz, as Windows reports it).
+    if (mon && GetMonitorInfoW(mon, &mi) && (!cur || mon != cur->mon || (full && mode_hz(mi) != cur->mode_hz))) {
+        const int next = (at + 1) % 4;
+        DisplayInfo& d = g_display[next];
+        close_scanout(d);  // the slot written four changes ago
+        d = DisplayInfo{};
+        read_display(mon, mi, d);
+        if (config().limiter_vblank) open_scanout(mi, d);
+        g_display_at.store(next, std::memory_order_release);
+        const int64_t r = d.refresh_mhz > 0 ? d.refresh_mhz : 60000;  // unknown: 60 Hz
         const int rate = static_cast<int>(std::max<int64_t>(20000, r - r * r / 3600000));
-        g_auto_rate.store(rate, std::memory_order_relaxed);
-        logf("limiter: auto cap %d.%03d fps (refresh %d.%03d Hz)", rate / 1000, rate % 1000,
-             static_cast<int>(r / 1000), static_cast<int>(r % 1000));
+        if (config().fps_auto) {
+            g_auto_rate.store(rate, std::memory_order_relaxed);
+            logf("limiter: auto cap %d.%03d fps (refresh %d.%03d Hz%s)", rate / 1000, rate % 1000,
+                 static_cast<int>(r / 1000), static_cast<int>(r % 1000), d.refresh_mhz > 0 ? "" : ", unknown");
+        }
+        if (config().limiter_vblank)
+            logf("limiter: vblank clock %s (refresh %d.%03d Hz, %d of %d lines)",
+                 d.adapter && d.total_lines > d.active_lines && d.active_lines > 0 ? "ok" : "unavailable",
+                 static_cast<int>(r / 1000), static_cast<int>(r % 1000), d.active_lines, d.total_lines);
     }
-    g_auto_busy.store(false, std::memory_order_release);
+    g_display_busy.store(false, std::memory_order_release);
 }
 
-// The cap in millihertz for a present (0 = off). For fps_limit=auto, `sc`'s
-// window locates the monitor (null, Vulkan: the focused window of the game).
-int cap_mhz(IDXGISwapChain* sc) {
-    if (!config().fps_auto) return config().fps_limit_mhz;
-    if (g_auto_count.fetch_add(1, std::memory_order_relaxed) % kAutoCheck == 0 ||
-        !g_auto_rate.load(std::memory_order_relaxed)) {
-        HWND hwnd = nullptr;
-        DXGI_SWAP_CHAIN_DESC d;
-        if (sc && SUCCEEDED(sc->GetDesc(&d))) hwnd = d.OutputWindow;
-        auto_update(hwnd);
-    }
-    return g_auto_rate.load(std::memory_order_relaxed);
+// Called for every present; looks the display up only for the paced chain
+// (or before any), every kDisplayCheck presents.
+void track_display(const void* chain, HWND hwnd_or_null, IDXGISwapChain* sc) {
+    if (!config().fps_auto && !config().limiter_vblank) return;
+    const void* p = limiter::primary();
+    if (p && p != chain) return;
+    const int n = g_display_count.fetch_add(1, std::memory_order_relaxed);
+    if (n % kDisplayCheck && g_display_at.load(std::memory_order_relaxed) >= 0) return;
+    HWND hwnd = hwnd_or_null;
+    DXGI_SWAP_CHAIN_DESC d;
+    if (!hwnd && sc && SUCCEEDED(sc->GetDesc(&d))) hwnd = d.OutputWindow;
+    display_update(hwnd, n % (5 * kDisplayCheck) == 0);
 }
-// After the present: the rate the matching before_present used.
-int cap_mhz_now() { return config().fps_auto ? g_auto_rate.load(std::memory_order_relaxed) : config().fps_limit_mhz; }
+
+// limiter::VblankClock over the scan line: the start of the last vertical
+// blank is now minus the lines scanned since, at total lines per refresh.
+const int64_t g_qpc_freq = [] {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return f.QuadPart;
+}();
+bool vb_sample(void*, int64_t* vblank, int64_t* period) {
+    const int at = g_display_at.load(std::memory_order_acquire);
+    const PFN_KmtScanLine scan = g_kmt_scan.load(std::memory_order_acquire);
+    if (at < 0 || !scan) return false;
+    const DisplayInfo d = g_display[at];
+    if (!d.adapter || d.refresh_mhz <= 0 || d.active_lines <= 0 || d.total_lines <= d.active_lines) return false;
+    KmtGetScanLine s{d.adapter, d.source, 0, 0};
+    if (scan(&s) != 0) return false;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    const int64_t per = g_qpc_freq * 1000 / d.refresh_mhz;
+    int64_t lines;  // since the blank started (the line after the last active one)
+    if (s.in_vblank) {
+        if (s.scan_line < static_cast<UINT>(d.active_lines)) return false;  // some drivers report 0 in the blank
+        lines = s.scan_line - d.active_lines;
+    } else {
+        if (s.scan_line >= static_cast<UINT>(d.active_lines)) return false;
+        lines = s.scan_line + (d.total_lines - d.active_lines);
+    }
+    *vblank = now.QuadPart - lines * per / d.total_lines;
+    *period = per;
+    return true;
+}
+// Presents of the DXGI chain still waiting for a blank (frame statistics:
+// flip model or full screen), -1 unknown. Only DXGI chains get this clock.
+int vb_pending(void*, const void* chain) {
+    auto* sc = static_cast<IDXGISwapChain*>(const_cast<void*>(chain));
+    UINT last = 0;
+    DXGI_FRAME_STATISTICS st{};
+    if (FAILED(sc->GetLastPresentCount(&last)) || FAILED(sc->GetFrameStatistics(&st))) return -1;
+    return last > st.PresentCount ? static_cast<int>(last - st.PresentCount) : 0;
+}
+const limiter::VblankClock g_vblank_clock{nullptr, vb_sample, vb_pending};
+
+// The cap in millihertz (0 = off).
+int cap_mhz() { return config().fps_auto ? g_auto_rate.load(std::memory_order_relaxed) : config().fps_limit_mhz; }
 }  // namespace
 
+// Vulkan: no vblank clock (no frame statistics to see a missed blank).
 uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu) {
-    const int rate = cap_mhz(nullptr);
+    track_display(chain, nullptr, nullptr);
+    const int rate = cap_mhz();
     if (!gpu_feedback()) gpu = nullptr;
     return rate > 0 ? limiter::before_present(chain, rate, config().limiter_mode, gpu) : 0;
 }
 
 uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu) {
-    const int rate = cap_mhz_now();
+    const int rate = cap_mhz();
     if (!gpu_feedback()) gpu = nullptr;
     return rate > 0 ? limiter::after_present(chain, rate, config().limiter_mode, gpu) : 0;
 }
 
 
-// D3D11/D3D12: with the swap chain's GPU fence (limiter mode 1).
+// D3D11/D3D12: with the swap chain's GPU fence (limiter mode 1) and, with
+// limiter_vblank, the display's vblank clock.
 uint32_t pace_before_present(IDXGISwapChain* sc) {
-    const int rate = cap_mhz(sc);
+    track_display(sc, nullptr, sc);
+    const int rate = cap_mhz();
     if (rate <= 0) return 0;
+    if (config().limiter_vblank) limiter::set_vblank(&g_vblank_clock, config().limiter_vblank_lead_us);
     ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
     return limiter::before_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr);
 }
 
 uint32_t pace_after_present(IDXGISwapChain* sc) {
-    const int rate = cap_mhz_now();
+    const int rate = cap_mhz();
     if (rate <= 0) return 0;
     ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
     return limiter::after_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr);

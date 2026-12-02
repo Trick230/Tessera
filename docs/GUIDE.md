@@ -83,6 +83,8 @@ monitor showing the game (144 Hz -> 138.2 fps, 60 Hz -> 59 fps), so frames stay 
 of reaching V-Sync or tearing. The exact refresh rate comes from the display configuration; the monitor is
 checked every 120 frames (window moved, mode changed) and the cap is logged (`limiter: auto cap`). On a
 fixed-refresh display set the refresh rate itself instead. Values below 20 or above 1000 turn it off.
+The monitor is the one holding the swap chain's window (Vulkan: the game's focused window; until it has the
+focus, the primary monitor).
 
 - `limiter_mode=1` (default) holds the start of each frame for the time its work is predicted not to need
   (p90 of the last 32 frames plus an adaptive margin of at most 1/16 of the interval), then aligns the present to the cadence, so input is
@@ -100,6 +102,17 @@ fixed-refresh display set the refresh rate itself instead. Values below 20 or ab
   timer's measured wake-up lateness (97th percentile + 0.1 ms, between 0.2 and 4 ms). Between clock polls
   that stretch waits in a light state, about a microsecond at a time: `TPAUSE` on Intel CPUs with WAITPKG,
   `MWAITX` on AMD, `PAUSE` otherwise; it frees the core's other hardware thread and draws less power.
+- `limiter_vblank=1` (off by default; D3D11 and D3D12, limiter modes 0 and 1): on a fixed-refresh display with
+  V-Sync and the cap within 0.5% of the refresh rate (`fps_limit=59.94` on a 59.94 Hz display; 60 also
+  locks), presents are locked to the display's vertical blanks, read from the scan line (D3DKMT). The interval
+  becomes the refresh period and each present lands a lead before a blank (`limiter_vblank_lead_us`, default
+  2000, then adapted: +0.5 ms after a missed blank, -0.1 ms per 120 clean frames, 0.5 ms to half a refresh),
+  so a frame neither waits most of a refresh in the queue nor misses its blank. A missed blank leaves the
+  V-Sync queue a refresh behind for good; seen through the swap chain's frame statistics, the next present
+  waits one more refresh so the queue drains. Without frame statistics (blit model windowed) it does not lock.
+  Simulator (bench load, 59.94 Hz, V-Sync): latency 20.3 -> 13.8 ms mean, 30.0 -> 16.4 ms p99, missed
+  blanks 0.26% -> 0.02%. Not used at a fraction of the refresh rate (72 on 144 Hz), where it measured worse.
+  The log shows `limiter: vblank clock ok|unavailable`.
 - `limiter_mode=0` waits just before the present: steady, up to one interval of added latency.
 - `limiter_mode=2` waits only at the frame start: lowest latency, uneven cadence.
 
