@@ -14,6 +14,15 @@
 #   powershell -File tools\global_test.ps1 -AppId 1462040 -LaunchArgs "-dx11" `
 #       -GameDir "D:\Steam\steamapps\common\FINAL FANTASY VII REMAKE\End\Binaries\Win64" `
 #       -ExeName ff7remake_.exe -PresentMon build\bench\pm\PresentMon-2.6.0-x64.exe
+# Limiter comparison: a variant "ext:<name>" is a run without the layer for
+# another limiter (RTSS, the NVIDIA limiter, Special K, the game's Reflex);
+# the script waits for Enter while you set it up (and turn the previous one
+# off), e.g. -FpsLimit 60 -NoWarmup -Variants
+# "limiter_mode=1;ext:rtss-front;ext:rtss-async;ext:nvcp;ext:sk;limiter_mode=1;ext:rtss-front;..."
+# The summary adds display-side numbers per run: cadence (MsBetweenDisplayChange
+# p99 deviation from its median), present-to-screen time (MsUntilDisplayed)
+# and input-to-photon latency (MsAllInputToPhotonLatency, needs input during
+# the route) when the PresentMon version reports them.
 # -Auto records at whatever the game shows after -Settle seconds (no player).
 # The "on" runs use the game's tessera.ini with mip_residency=1 and fps_limit
 # set to -FpsLimit (0 by default, so the limiter does not bias the
@@ -116,8 +125,9 @@ try {
     if ($Variants.Count) { $Runs = $Variants.Count }
     for ($i = $first; $i -le $Runs; $i++) {
         $variant = if ($Variants.Count) { $Variants[$i - 1].Trim() } else { "" }
-        $on = $i -gt 0 -and $(if ($Variants.Count) { $variant -ne "off" } else { ($i % 2) -eq 0 })
-        $mode = if ($i -eq 0) { "warm" } elseif (-not $on) { "off" } elseif ($variant) { "on-" + ($variant -replace "\W+", "_") } else { "on" }
+        $ext = $variant -match "^ext:(.+)$"
+        $on = $i -gt 0 -and -not $ext -and $(if ($Variants.Count) { $variant -ne "off" } else { ($i % 2) -eq 0 })
+        $mode = if ($i -eq 0) { "warm" } elseif ($ext) { "ext-" + ($Matches[1] -replace "\W+", "_") } elseif (-not $on) { "off" } elseif ($variant) { "on-" + ($variant -replace "\W+", "_") } else { "on" }
         if ($on) {
             & $layer install $GameDir $payload | Out-Null
             if (-not $LASTEXITCODE) {
@@ -132,6 +142,11 @@ try {
             if ($safe.Count) { $safe | Remove-Item; Log "run ${i}: safe-mode counter cleared" }
         } elseif (((& $layer status $GameDir) -join "") -notmatch "NotInstalled") { & $layer uninstall $GameDir | Out-Null }
         if ($LASTEXITCODE) { throw "layer $mode failed" }
+        if ($ext) {
+            [console]::Beep(500, 300)
+            Read-Host "run $i ($mode): set up $($mode -replace '^ext-', '') now (and turn the other limiters off), then press Enter" | Out-Null
+            Log "run ${i}: $mode set up by the player"
+        }
         $start = Get-Date
         Start-Process $Steam -ArgumentList "-applaunch $AppId $LaunchArgs"
         $p = $null
@@ -201,6 +216,15 @@ $rows = Get-ChildItem (Join-Path $OutDir "run*_*.csv") | Sort-Object { [int]($_.
     if ($v.Count -eq 0) { return }
     $avg = ($v | Measure-Object -Average).Average
     $p50 = Pct $v 50
+    # Display side (PresentMon 1.9+/2.x), NaN when the column is missing or empty.
+    $names = $r[0].PSObject.Properties.Name
+    $colv = { param($c) if ($names -contains $c) { @($r | ForEach-Object { $_.$c } | Where-Object { $_ -match '^[0-9.]+$' } | ForEach-Object { [double]$_ } | Where-Object { $_ -gt 0 } | Sort-Object) } else { @() } }
+    $disp = & $colv "MsBetweenDisplayChange"
+    $cad = [double]::NaN
+    if ($disp.Count) { $dm = Pct $disp 50; $cad = Pct @($disp | ForEach-Object { [math]::Abs($_ - $dm) } | Sort-Object) 99 }
+    $until = & $colv "MsUntilDisplayed"
+    $lat = & $colv "MsAllInputToPhotonLatency"
+    $avgOf = { param($a) if ($a.Count) { ($a | Measure-Object -Average).Average } else { [double]::NaN } }
     $secs = ($v | Measure-Object -Sum).Sum / 1000
     [pscustomobject]@{
         Run = $_.BaseName + $(if (Test-Path ($_.FullName -replace ".csv$", ".crashed")) { "!" } else { "" }); Mode = ($_.BaseName -replace "^run\d+_", ""); Frames = $v.Count; Fps = 1000 / $avg
@@ -208,6 +232,7 @@ $rows = Get-ChildItem (Join-Path $OutDir "run*_*.csv") | Sort-Object { [int]($_.
         # Stutters a player notices: over twice the median, and over 50 ms; per minute.
         Hitches = 60 * @($v | Where-Object { $_ -gt 2 * $p50 }).Count / $secs
         Over50 = 60 * @($v | Where-Object { $_ -gt 50 }).Count / $secs
+        Cad99 = $cad; Until = (& $avgOf $until); Lat = (& $avgOf $lat); Lat99 = $(if ($lat.Count) { Pct $lat 99 } else { [double]::NaN })
     }
 }
 $out = @()
@@ -215,6 +240,8 @@ $out += "Frame times (ms; hitches = frames over 2x the median, per minute; ! = t
 foreach ($r in $rows) {
     $out += "{0,-30} n={1,6}  fps {2,6:N1}  p50 {3,6:N2}  p99 {4,6:N2}  p99.9 {5,6:N2}  max {6,7:N1}  hitches/min {7,6:N1}  >50ms/min {8,5:N1}" -f `
         $r.Run, $r.Frames, $r.Fps, $r.P50, $r.P99, $r.P999, $r.Max, $r.Hitches, $r.Over50
+    $out += "{0,-30} display cadence p99 dev {1,6:N2}  present-to-screen {2,6:N2}  input-to-photon mean {3,6:N2} p99 {4,6:N2}" -f `
+        "", $r.Cad99, $r.Until, $r.Lat, $r.Lat99
 }
 foreach ($m in @($rows | ForEach-Object { $_.Mode } | Select-Object -Unique)) {
     $g = @($rows | Where-Object { $_.Mode -eq $m -and $_.Run -notmatch "!$" })
@@ -222,6 +249,8 @@ foreach ($m in @($rows | ForEach-Object { $_.Mode } | Select-Object -Unique)) {
     $mean = { param($k) ($g | Measure-Object -Property $k -Average).Average }
     $out += "{0,-30} runs={1}  fps {2,6:N1}  p50 {3,6:N2}  p99 {4,6:N2}  p99.9 {5,6:N2}  hitches/min {6,6:N1}  >50ms/min {7,5:N1}" -f `
         "mean $m", $g.Count, (& $mean Fps), (& $mean P50), (& $mean P99), (& $mean P999), (& $mean Hitches), (& $mean Over50)
+    $out += "{0,-30} display cadence p99 dev {1,6:N2}  present-to-screen {2,6:N2}  input-to-photon mean {3,6:N2} p99 {4,6:N2}" -f `
+        "", (& $mean Cad99), (& $mean Until), (& $mean Lat), (& $mean Lat99)
 }
 if (-not $rows) { $out += "no PresentMon CSVs: nothing measured (see run*.pm.txt)" }
 
