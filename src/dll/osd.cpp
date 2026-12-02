@@ -29,6 +29,7 @@ constexpr size_t kOsd = 0, kOwnerAt = 256, kOsdEx = 512;
 std::atomic<bool> g_busy{false};  // one present thread at a time; others skip
 HANDLE g_map = nullptr;
 uint8_t* g_mem = nullptr;
+size_t g_size = 0;  // bytes mapped: the header and the OSD array only
 int64_t g_freq = 0, g_next = 0, g_retry = 0;  // next update, next attempt to find RTSS
 int64_t g_win_start = 0;
 uint32_t g_win_frames = 0;
@@ -45,13 +46,35 @@ void unmap() {
     if (g_map) CloseHandle(g_map);
     g_mem = nullptr;
     g_map = nullptr;
+    g_size = 0;
 }
 
+// The section's size as far as the view reaches (whole pages).
+size_t view_size(const void* p) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    return VirtualQuery(p, &mbi, sizeof mbi) ? mbi.RegionSize : 0;
+}
+
+// Maps the header, then only up to the end of the OSD array (the section
+// also holds the larger per-application array, megabytes in a 32-bit game).
 bool map() {
     if (g_mem) return true;
     g_map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"RTSSSharedMemoryV2");
-    if (g_map) g_mem = static_cast<uint8_t*>(MapViewOfFile(g_map, FILE_MAP_ALL_ACCESS, 0, 0, 0));
-    if (!g_mem) unmap();
+    if (!g_map) return false;
+    auto* head = static_cast<uint8_t*>(MapViewOfFile(g_map, FILE_MAP_READ, 0, 0, sizeof(RtssHeader)));
+    uint64_t need = 0;
+    if (head && view_size(head) >= sizeof(RtssHeader)) {
+        RtssHeader h;
+        memcpy(&h, head, sizeof h);
+        if (h.signature == kSignature)
+            need = static_cast<uint64_t>(h.osd_arr_offset) + static_cast<uint64_t>(h.osd_arr_size) * h.osd_entry_size;
+    }
+    if (head) UnmapViewOfFile(head);
+    if (need >= sizeof(RtssHeader) && need <= (64u << 20)) {
+        g_mem = static_cast<uint8_t*>(MapViewOfFile(g_map, FILE_MAP_ALL_ACCESS, 0, 0, static_cast<SIZE_T>(need)));
+        g_size = g_mem ? static_cast<size_t>(need) : 0;
+    }
+    if (!g_mem || view_size(g_mem) < g_size) unmap();
     return g_mem != nullptr;
 }
 
@@ -59,6 +82,9 @@ bool map() {
 uint8_t* slot(bool claim) {
     const auto* h = reinterpret_cast<const RtssHeader*>(g_mem);
     if (h->signature != kSignature || h->version < 0x00020000 || h->osd_entry_size < kOsdEx) return nullptr;
+    // Never past the mapped view, whatever the header says now.
+    if (static_cast<uint64_t>(h->osd_arr_offset) + static_cast<uint64_t>(h->osd_arr_size) * h->osd_entry_size > g_size)
+        return nullptr;
     for (int pass = 0; pass < (claim ? 2 : 1); ++pass) {
         for (DWORD i = 1; i < h->osd_arr_size; ++i) {
             uint8_t* e = g_mem + h->osd_arr_offset + static_cast<size_t>(i) * h->osd_entry_size;

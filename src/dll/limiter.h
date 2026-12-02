@@ -40,8 +40,11 @@ struct GpuFence {
 // `rate_mhz`: the cap in millihertz (59.94 fps = 59940).
 // Returns the time waited in microseconds.
 // `gpu` (optional, kLowLatency): fence of `chain`; submitted here when `chain`
-// is the paced one.
-uint32_t before_present(const void* chain, int rate_mhz, int mode, const GpuFence* gpu = nullptr);
+// is the paced one. `vblank` (optional): the vertical blank clock of `chain`'s
+// display (see VblankClock); only for chains it can query.
+struct VblankClock;
+uint32_t before_present(const void* chain, int rate_mhz, int mode, const GpuFence* gpu = nullptr,
+                        const VblankClock* vblank = nullptr);
 
 // After the real present of `chain` returned. Returns the time waited in
 // microseconds (the start of the next frame was held). With `gpu`
@@ -61,16 +64,18 @@ struct VblankClock {
     int (*pending)(void* self, const void* chain);
 };
 
-// Locks the present cadence (modes 0 and 1) to the display's vertical blanks
-// when the cap is within 0.5% of the refresh rate: the interval becomes the
+// A clock passed to before_present locks the present cadence (modes 0 and 1)
+// to the display's vertical blanks when the cap is within 0.5% of the refresh rate: the interval becomes the
 // refresh period and each present target sits a lead (from `lead_us`,
-// adapted: wider after a missed blank, narrower while none) before a blank, so a frame neither waits in the
-// queue for most of a refresh nor misses its blank (judder). A frame that
+// adapted: wider after a missed blank, narrower while none) before a blank,
+// so a frame neither waits in the queue for most of a refresh nor misses its
+// blank (judder). A GPU tail after the present too long for the widest lead
+// (3/4 of a refresh) ends the lock until the timing restarts. A frame that
 // missed its blank leaves the queue one refresh behind for good; when the
 // previous present is still pending at a target, the present waits one more
-// refresh, so the queue drains (the repeat already happened). Null: off. The
-// clock must stay valid until replaced; called from any thread.
-void set_vblank(const VblankClock* clock, int lead_us);
+// refresh, so the queue drains (the repeat already happened). The clock is
+// read only inside the before_present call it is passed to.
+void set_vblank_lead(int lead_us);
 
 // The paced chain's state, for display (RTSS OSD); zeros while the limiter
 // is busy. Never blocks.
@@ -85,8 +90,8 @@ Stats stats();
 
 // The game's own frame start on its game thread, before it samples input
 // (Reflex: NvAPI_D3D_Sleep), kLowLatency only. Holds the start so that the
-// frame, after its learned start -> present time (p90 plus the margin),
-// reaches the next free present target just in time; while a game calls it,
+// frame, after its start -> present lead (learned in closed loop from how
+// early or late its present arrives), reaches the next free present target just in time; while a game calls it,
 // the start hold after the present (after_present) is off. Never holds more
 // than one interval. Returns the time waited in microseconds.
 uint32_t game_frame_start(int rate_mhz, int mode);

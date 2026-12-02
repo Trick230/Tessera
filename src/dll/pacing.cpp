@@ -298,6 +298,10 @@ void display_update(HWND hwnd, bool full) {
             logf("limiter: vblank clock %s (refresh %d.%03d Hz, %d of %d lines)",
                  d.adapter && d.total_lines > d.active_lines && d.active_lines > 0 ? "ok" : "unavailable",
                  static_cast<int>(r / 1000), static_cast<int>(r % 1000), d.active_lines, d.total_lines);
+    } else if (!cur && config().fps_auto && !g_auto_rate.load(std::memory_order_relaxed)) {
+        // No monitor yet: cap as for 60 Hz until one is found.
+        g_auto_rate.store(59000, std::memory_order_relaxed);
+        logf("limiter: auto cap 59.000 fps (no monitor info yet)");
     }
     g_display_busy.store(false, std::memory_order_release);
 }
@@ -309,7 +313,8 @@ void track_display(const void* chain, HWND hwnd_or_null, IDXGISwapChain* sc) {
     const void* p = limiter::primary();
     if (p && p != chain) return;
     const int n = g_display_count.fetch_add(1, std::memory_order_relaxed);
-    if (n % kDisplayCheck && g_display_at.load(std::memory_order_relaxed) >= 0) return;
+    // No display yet (monitor info failed): retry more often, not every present.
+    if (n % (g_display_at.load(std::memory_order_relaxed) >= 0 ? kDisplayCheck : 30)) return;
     HWND hwnd = hwnd_or_null;
     DXGI_SWAP_CHAIN_DESC d;
     if (!hwnd && sc && SUCCEEDED(sc->GetDesc(&d))) hwnd = d.OutputWindow;
@@ -390,9 +395,13 @@ uint32_t pace_before_present(IDXGISwapChain* sc) {
     track_display(sc, nullptr, sc);
     const int rate = cap_mhz();
     if (rate <= 0) return 0;
-    if (config().limiter_vblank) limiter::set_vblank(&g_vblank_clock, config().limiter_vblank_lead_us);
+    const limiter::VblankClock* vb = nullptr;
+    if (config().limiter_vblank) {
+        limiter::set_vblank_lead(config().limiter_vblank_lead_us);
+        vb = &g_vblank_clock;
+    }
     ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
-    const uint32_t waited = limiter::before_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr);
+    const uint32_t waited = limiter::before_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr, vb);
     osd_present(sc, waited);
     return waited;
 }

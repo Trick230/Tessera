@@ -165,11 +165,12 @@ constexpr int kHeavyRun = 3;    // consecutive long frames that count as a new l
 SRWLOCK g_lock = SRWLOCK_INIT;
 std::atomic<bool> g_reset{false};  // applied by the next paced frame
 std::atomic<const void*> g_primary{nullptr};  // written under g_lock, read anywhere
-std::atomic<const VblankClock*> g_vblank{nullptr};
 std::atomic<int> g_vblank_lead{0};  // microseconds, the starting lead
 int64_t g_vb_lead = 0;              // adaptive lead, qpc ticks (0 = from g_vblank_lead)
 int g_vb_clean = 0;                 // frames since the last drain
 bool g_vb_blind = false;            // the chain's pending presents are unknown
+bool g_vb_off = false;              // the GPU tail outgrew the widest lead: no lock
+int g_vb_maxed = 0;                 // consecutive drains with the lead at its widest
 bool g_vb_locked = false;           // the last target was on the vblank grid
 int64_t g_vb_per = 0;               // the display's refresh period
 int64_t g_primary_last = 0;  // last release of the primary chain
@@ -214,7 +215,7 @@ int g_gpu_clean = 0;
 // than the margin, the lead shrinks by an eighth of the excess; late, it
 // grows by the lateness plus the margin at once.
 SRWLOCK g_sleep_lock = SRWLOCK_INIT;  // never held across a wait
-std::atomic<int64_t> g_pub_target{0}, g_pub_interval{0}, g_pub_margin{0};
+std::atomic<int64_t> g_pub_target{0}, g_pub_interval{0};
 std::atomic<int> g_pub_rate{0};
 std::atomic<int> g_sleep_quiet{1 << 20};  // presents since the last game sleep
 constexpr int kSleepActive = 30;  // presents without a game sleep before the present-side hold is back
@@ -237,6 +238,8 @@ void clear_timing() {
     g_vb_lead = 0;
     g_vb_clean = 0;
     g_vb_blind = false;
+    g_vb_off = false;
+    g_vb_maxed = 0;
     g_work_n = g_work_at = g_heavy = 0;
     g_predicted = 0;
     g_margin = std::min(us_to_qpc(500), margin_cap());
@@ -365,15 +368,14 @@ void adapt_margin(int64_t now) {
 // successor on the next free blank instead of skipping one. Otherwise the
 // phase is corrected a quarter of its error per frame, at most 1/32 of a
 // refresh.
-bool vblank_target(int64_t base, bool restart, int64_t& target) {
-    const VblankClock* vb = g_vblank.load(std::memory_order_acquire);
+bool vblank_target(const VblankClock* vb, int64_t base, bool restart, int64_t& target) {
     int64_t vt = 0, per = 0;
-    if (!vb || g_vb_blind || !vb->sample(vb->self, &vt, &per) || per <= 0) return false;
+    if (!vb || g_vb_blind || g_vb_off || !vb->sample(vb->self, &vt, &per) || per <= 0) return false;
+    g_vb_per = per;
     // Only a cap at the refresh rate: at a fraction of it (72 on 144 Hz) the
     // simulator showed more misses and latency than the plain cadence.
     if (std::abs(g_interval - per) * 200 > g_interval) return false;
     int64_t t = base + per;
-    g_vb_per = per;
     if (!g_vb_lead) g_vb_lead = us_to_qpc(g_vblank_lead.load(std::memory_order_relaxed));
     const int64_t want = vt - g_vb_lead;
     int64_t err = (t - want) % per;  // how far t lies after the wanted phase
@@ -388,7 +390,11 @@ bool vblank_target(int64_t base, bool restart, int64_t& target) {
 // game thread's lead (see above). A stutter (later than half an interval)
 // says nothing about the lead.
 void note_game_sleep_present(int64_t now) {
-    if (g_sleep_quiet.fetch_add(1, std::memory_order_relaxed) >= kSleepActive || !g_target) return;
+    // Count only up to the threshold (a game that never sleeps would overflow).
+    const int quiet = g_sleep_quiet.load(std::memory_order_relaxed);
+    if (quiet >= kSleepActive) return;
+    g_sleep_quiet.store(quiet + 1, std::memory_order_relaxed);  // a game_frame_start reset in between is lost: harmless
+    if (!g_target) return;
     const int64_t slack = g_target - now;  // > 0: early
     AcquireSRWLockExclusive(&g_sleep_lock);
     if (g_sleep_lead) {
@@ -418,7 +424,7 @@ bool select(const void* chain, int rate, int mode, int64_t now) {
 }
 }  // namespace
 
-uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* gpu) {
+uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* gpu, const VblankClock* vb) {
     if (rate <= 0 || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
     const int64_t now = qpc();
     uint32_t waited = 0;
@@ -446,14 +452,21 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
             // now; still pending: the queue is a refresh behind, drain it.
             // Unknown (no frame statistics): a missed blank could not be seen
             // and drained, so no lock.
-            const VblankClock* vb = g_vblank.load(std::memory_order_acquire);
-            if (vb && g_target && release - g_target <= us_to_qpc(200)) {
+            // Frame statistics only for a cap the grid can take (last period seen).
+            const bool vb_fit = g_vb_per && std::abs(g_interval - g_vb_per) * 200 <= g_interval;
+            if (vb && vb_fit && g_target && release - g_target <= us_to_qpc(200)) {
                 const int pending = vb->pending ? vb->pending(vb->self, chain) : -1;
                 g_vb_blind = pending < 0;
                 if (g_vb_locked && pending > 0) {
                     // The lead did not cover the GPU's tail after the present:
-                    // widen it; narrow it back while no frame misses.
-                    g_vb_lead = std::min(g_vb_lead + us_to_qpc(500), g_vb_per / 2);
+                    // widen it; narrow it back while no frame misses. Still
+                    // draining at the widest lead: the tail is longer than
+                    // the grid can absorb, and every drain repeats a frame,
+                    // so stop locking to the grid.
+                    const int64_t widest = g_vb_per * 3 / 4;
+                    g_vb_maxed = g_vb_lead >= widest ? g_vb_maxed + 1 : 0;
+                    if (g_vb_maxed >= 3) g_vb_off = true;
+                    g_vb_lead = std::min(g_vb_lead + us_to_qpc(500), widest);
                     g_vb_clean = 0;
                     g_target += g_vb_per;
                     wait_until(g_target);
@@ -468,7 +481,7 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
             // never squeezing the next interval to catch up.
             const bool on_grid = g_target && release - g_target <= us_to_qpc(200);
             int64_t next = on_grid ? g_target + g_interval : release + g_interval;
-            const bool locked = vblank_target(on_grid ? g_target : release, !on_grid || !g_vb_locked, next);
+            const bool locked = vblank_target(vb, on_grid ? g_target : release, !on_grid || !g_vb_locked, next);
             g_vb_locked = locked;
             g_target = next;
         }
@@ -477,7 +490,6 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
         g_in_frame = true;
         if (mode == kLowLatency) {  // for game_frame_start
             g_pub_interval.store(g_vb_locked && g_vb_per ? g_vb_per : g_interval, std::memory_order_relaxed);
-            g_pub_margin.store(g_margin, std::memory_order_relaxed);
             g_pub_rate.store(g_rate, std::memory_order_relaxed);
             g_pub_target.store(g_target, std::memory_order_release);
         }
@@ -556,10 +568,7 @@ Stats stats() {
     return s;
 }
 
-void set_vblank(const VblankClock* clock, int lead_us) {
-    g_vblank_lead.store(lead_us, std::memory_order_relaxed);
-    g_vblank.store(clock, std::memory_order_release);
-}
+void set_vblank_lead(int lead_us) { g_vblank_lead.store(lead_us, std::memory_order_relaxed); }
 
 const void* primary() { return g_primary.load(std::memory_order_acquire); }
 
