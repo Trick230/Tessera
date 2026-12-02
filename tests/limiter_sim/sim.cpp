@@ -124,6 +124,9 @@ bool fence_wait(void*, uint64_t v, uint32_t) {
     if (v) g_now = std::max(g_now, (*g_done)[v - 1]) + us(15);  // event wake-up
     return true;
 }
+// The submission of frame i (in before_present) signals value i + 1.
+tessera::limiter::GpuFence* g_fence = nullptr;
+void fence_submit(void*) { ++g_fence->value; }
 
 struct Result {
     double lat_mean, lat_p99, cad_rms, cad_p99;
@@ -145,7 +148,8 @@ Result run(const Scenario& sc, int mode, int frames, uint64_t seed, const void* 
     const double interval_ms = 1000.0 / sc.fps;
     std::vector<int64_t> start(frames), released(frames), done(frames), shown(frames);
     g_done = &done;
-    tessera::limiter::GpuFence fence{nullptr, 0, fence_done, fence_wait};
+    tessera::limiter::GpuFence fence{nullptr, 0, fence_done, fence_wait, fence_submit};
+    g_fence = &fence;
     const tessera::limiter::GpuFence* f = use_fence ? &fence : nullptr;
     const int64_t interval = kFreq / sc.fps, refresh_min = kFreq / 240;
     std::vector<Kind> kind(frames);
@@ -160,7 +164,6 @@ Result run(const Scenario& sc, int mode, int frames, uint64_t seed, const void* 
         const double g = sc.gpu ? sc.gpu(i) : 0;
         done[i] = std::max(released[i], i ? done[i - 1] : 0) + static_cast<int64_t>(g * interval);
         shown[i] = sc.gpu ? std::max(done[i], i ? shown[i - 1] + refresh_min : 0) : released[i];
-        fence.value = i + 1;
         if (i >= 3) g_now = std::max(g_now, done[i - 3]);  // swap chain queue full
         g_now += us(150 + 100 * urand());                   // the present call itself
         tessera::limiter::after_present(chain, sc.fps, mode, f);
