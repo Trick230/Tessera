@@ -69,6 +69,11 @@ function CheckPacing {
             $ok = "$out" -match 'latency mean=([0-9.]+) .*short after stutter=([0-9]+), misses=([0-9]+)/' -and
                 [double]$Matches[1] -lt 13.5 -and [int]$Matches[2] -eq 0 -and [int]$Matches[3] -le 15
             Check "$api low-latency limiter: latency, no catch-up after stutters, cadence" $ok
+            $exeName = if ($api -eq "vulkan") { "tessera_vulkan_present.exe" } else { "d3d11_smoke.exe" }
+            $fence = @{ d3d11 = "D3D11 fence"; d3d12 = "D3D12 fence"; vulkan = "Vulkan fence" }[$api]
+            $vlog = "$env:TESSERA_DATA_DIR\logs\$exeName.log"
+            Check "$api limiter GPU feedback: $fence" ((Test-Path $vlog) -and
+                (Select-String -Path $vlog -Pattern "limiter GPU feedback: $fence" -SimpleMatch -Quiet))
         }
         # GPU-bound load: GPU feedback (limiter_gpu) keeps frames from queuing in the swap chain.
         $gpu = @{}
