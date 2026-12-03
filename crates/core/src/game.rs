@@ -63,11 +63,14 @@ pub fn analyze(entry: GameEntry) -> GameInfo {
         Some(p) => (pe::scan_exe(p).unwrap_or_default(), hash_file(p).ok()),
         None => (ExeScan::default(), None),
     };
-    if let (Engine::Unity, Some(p)) = (engine, exe.as_deref()) {
-        if let Some(apis) = crate::unity::graphics_apis(p) {
-            scan.imported = ApiSet::default();
-            scan.referenced = apis;
-        }
+    let selected = match (engine, exe.as_deref()) {
+        (Engine::Unity, Some(p)) => crate::unity::graphics_apis(p),
+        (Engine::Godot, Some(p)) => crate::godot::graphics_apis(p),
+        _ => None,
+    };
+    if let Some(apis) = selected {
+        scan.imported = ApiSet::default();
+        scan.referenced = apis;
     }
     let install = exe
         .as_deref()
