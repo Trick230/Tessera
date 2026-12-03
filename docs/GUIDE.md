@@ -100,12 +100,16 @@ focus, the primary monitor).
   freed with its swap chain. Needs D3D11.4 (Windows 10 1703) for D3D11; `limiter_gpu=0` turns it off.
 - `limiter_reflex=1` (off by default; D3D11 and D3D12 on NVIDIA, any limiter mode, also without `fps_limit`):
   for a game that does not use NVIDIA Reflex, the layer turns on the driver's Reflex low latency mode and boost
-  (`NvAPI_D3D_SetSleepMode` on the game's device, through the game's NVAPI or the driver's `nvapi64.dll`) and
-  calls `NvAPI_D3D_Sleep` at each frame start, right after the present and before the limiter's own hold. The
+  (`NvAPI_D3D_SetSleepMode` on the game's device, through the game's NVAPI or the driver's `nvapi64.dll` from
+  System32) and calls `NvAPI_D3D_Sleep` at each frame start, right after the present and before the limiter's
+  own hold. One swap chain sleeps at a time: the one the limiter paces, or another once it has not presented
+  for a second. The
   driver then keeps a GPU-bound game from queueing frames, so `limiter_gpu`'s hold is left out while it runs;
   the cap stays the limiter's (no Reflex interval). A game seen setting its own sleep mode or calling
   `NvAPI_D3D_Sleep` owns Reflex (on or off in its menu) and injection stops. The log shows `reflex: injected`,
-  `reflex: not available (...)` or `reflex: the game sets its own sleep mode`. Unmeasured: compare with
+  `reflex: not available (...)` or `reflex: the game sets its own sleep mode`. Only Reflex calls from modules in
+  the game's folder are seen: a game calling Reflex from a module elsewhere would sleep twice per frame, so
+  leave `limiter_reflex` off there. Unmeasured: compare with
   `limiter_reflex=0` in `tools/global_test.ps1`.
 - Waits sleep on a high-resolution waitable timer and spin only for the last stretch, sized from the
   timer's measured wake-up lateness (97th percentile + 0.1 ms, between 0.2 and 4 ms). Between clock polls
@@ -125,14 +129,16 @@ focus, the primary monitor).
   (a tail of 80-88% unlocks and matches mode 1). Not used at a fraction of the refresh rate (72 on 144 Hz), where it measured worse.
   The log shows `limiter: vblank clock ok|unavailable`.
   Without V-Sync (the game presents with sync interval 0 and the present tears: tearing allowed in a
-  borderless window, or exclusive full screen), the same clock gives scan line sync instead: each present lands
+  borderless window covering its monitor, or exclusive full screen; a smaller window is composed by the
+  desktop and does not tear), the same clock gives scan line sync instead: each present lands
   at a fixed point of the refresh, `limiter_tearline_us` after the vertical blank starts (default 0; negative:
   before it, near the bottom of the picture), so the tear sits in the blank or at an edge instead of wandering
   over the picture, with no V-Sync queue. In mode 1 with `limiter_gpu` the layer waits for the GPU to finish
   the frame before that point (a flip happens only once the frame is done) and counts the GPU time in the
   frame's work, so the start hold leaves room for it. A frame not done by then is presented at once (one tear
   in the picture). Frames that do not fit a refresh (over a quarter of 32 late) end it until the timing
-  restarts. Simulator, 60 Hz, 1080p signal timing: frames with the tear in the picture 96% -> 4.5% at the
+  restarts. After a stutter the next targets go back to the refresh grid, so a few frames can be shorter than
+  the interval (simulator, 60 Hz: 78 in 40 s, all after stutters). Simulator, 60 Hz, 1080p signal timing: frames with the tear in the picture 96% -> 4.5% at the
   same latency (11.9 ms) and 0.08% missed intervals; 144 Hz: 95% -> 1.9%. Where the tear lands depends on
   the time from the present to the flip on each system: move it with `limiter_tearline_us`. The RTSS OSD
   shows `scan line` while it holds.
