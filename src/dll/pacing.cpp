@@ -416,14 +416,22 @@ uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu)
 
 // D3D11/D3D12: with the swap chain's GPU fence (limiter mode 1) and, with
 // limiter_vblank, the display's vblank clock.
-uint32_t pace_before_present(IDXGISwapChain* sc) {
+uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     track_display(sc, nullptr, sc);
     const int rate = cap_mhz();
     if (rate <= 0) return 0;
+    limiter::VblankClock clock = g_vblank_clock;
     const limiter::VblankClock* vb = nullptr;
     if (config().limiter_vblank) {
         limiter::set_vblank_lead(config().limiter_vblank_lead_us);
-        vb = &g_vblank_clock;
+        limiter::set_tearline(config().limiter_tearline_us);
+        // Without V-Sync a flip model present tears only with ALLOW_TEARING
+        // (else the compositor shows it at a blank); exclusive full screen always.
+        if (sync == 0) {
+            BOOL fs = FALSE;
+            clock.tearing = (flags & DXGI_PRESENT_ALLOW_TEARING) || (SUCCEEDED(sc->GetFullscreenState(&fs, nullptr)) && fs);
+        }
+        vb = &clock;
     }
     ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
     const uint32_t waited = limiter::before_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr, vb);
