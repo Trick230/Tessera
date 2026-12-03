@@ -249,9 +249,10 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   incremental warm-up, geometry shaders, pixel shaders paired with compatible game vertex shaders), S6,
   coverage meter, NVIDIA cache status and per-game cache clearing.
 - Pregame pipelines without a recording (2026-12-03, unmeasured on a real GPU): D3D12 builds every
-  scanned vertex, pixel, geometry and compute shader on several threads, with the game's root signatures (embedded
-  or serialized in its files) or one made from the shader's bindings, pixel and geometry shaders paired
-  with a linking game vertex shader; Vulkan compute pipelines from the SPIR-V's own layout join the recording replay.
+  scanned vertex, pixel, geometry, hull, domain and compute shader on several threads, with the game's root
+  signatures (embedded or serialized in its files) or one made from the shader's bindings, pixel and geometry
+  shaders paired with a linking game vertex shader, domain shaders with a linking hull shader of the same
+  domain and its vertex shader; Vulkan compute pipelines from the SPIR-V's own layout join the recording replay.
   Verified on WARP in the smoke test; whether inferred state hits the driver cache needs a game test.
 - Phase 3 (off by default): M3/M4/M5/M10 mip residency (tiled tier 2 only), M11 working-set meter (on),
   C3, deferred contexts, device replacement takeover, opt-in feature level 11_1 (`d3d11_prefer_11_1`).
@@ -320,7 +321,7 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
 **What is left (in order):**
 0. Shaders: measure the pregame D3D12 build (first-session frame times) and Vulkan scan pipelines (cache
    hits in **Play and verify cache**); a Godot game with baked shaders and one with an encrypted pack;
-   then hull/domain/mesh stages, Vulkan graphics from SPIR-V, stripped DXBC bindings (`dcl_*`).
+   then mesh shaders, Vulkan graphics from SPIR-V, stripped DXBC bindings (`dcl_*`).
 1. Limiter: measure on real games (PresentMon head-to-head against RTSS, the NVIDIA limiter, Steam and
    Special K; `limiter_game_sleep` with Reflex, Anti-Lag 2, XeLL and with frame generation) before any
    default changes. Not covered: frame generation groups not aligned to game frames, Reflex latency
