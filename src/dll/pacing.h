@@ -25,6 +25,11 @@ uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu 
 // (Reflex, Anti-Lag 2, XeLL, VK_NV_low_latency2): holds it for the limiter
 // (limiter::game_frame_start).
 void pace_game_frame_start();
+// P1: FSR 3.1 frame generation's per-frame prepare dispatch (no frame start
+// of its own): the same hold, only while none of the calls above was seen
+// in the last second (they mark the frame start better; both would count
+// each frame twice).
+void pace_fg_prepare();
 // P1: a new swap chain and the device (D3D11) or queue (D3D12) it was made
 // for: gives it a GPU fence for the limiter, freed with the swap chain.
 void pacing_track(IDXGISwapChain* sc, IUnknown* dev);
