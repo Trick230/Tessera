@@ -320,7 +320,7 @@ pub fn add_scanned_vulkan(exe: &Path) -> io::Result<u64> {
         // Graphics packets need the mixed format (a packet kind).
         if mixed && graphics_bytes + module.len() <= MAX_VULKAN / 2 {
             if let Some(code) = crate::vulkan_synth::words(&module).filter(|code| {
-                crate::vulkan_synth::reflect_module(code).is_some_and(|m| m.entries.iter().any(|e| matches!(e.model, 0 | 4)))
+                code.len() <= crate::vulkan_synth::WORD_LIMIT && crate::vulkan_synth::reflect_module(code).is_some_and(|m| m.entries.iter().any(|e| matches!(e.model, 0 | 4)))
             }) {
                 graphics_bytes += module.len();
                 graphics.push(code);
@@ -328,11 +328,14 @@ pub fn add_scanned_vulkan(exe: &Path) -> io::Result<u64> {
         }
     }
     if !full {
-        for packet in crate::vulkan_synth::graphics_packets(&graphics) {
-            if out.len() + 4 + packet.len() > MAX_VULKAN / 2 { break; }
+        crate::vulkan_synth::graphics_packets(&graphics, |packet| {
+            // The import refuses a packet over 32 MiB (and with it the whole file).
+            if packet.len() > crate::vulkan_synth::PACKET_LIMIT { return true; }
+            if out.len() + 4 + packet.len() > MAX_VULKAN / 2 { return false; }
             out.extend_from_slice(&(packet.len() as u32).to_le_bytes());
             out.extend_from_slice(&packet);
-        }
+            true
+        });
     }
     if out.len() == header.len() {
         return Err(io::Error::other("no shaders to add from the scan"));
