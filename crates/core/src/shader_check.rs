@@ -53,6 +53,11 @@ pub struct ShaderCheck {
     pub unreal_shaders_dxbc: u64,
     pub unreal_shaders_dxil: u64,
     pub unreal_shaders_spirv: u64,
+    pub godot_packs: u64,
+    pub godot_locked: u64,
+    pub godot_shader_caches: u64,
+    pub godot_shaders: u64,
+    pub godot_shaders_failed: u64,
     /// Whether the install changed since the last scan (None: never scanned
     /// or install folder unknown).
     pub scan_outdated: Option<bool>,
@@ -198,6 +203,11 @@ fn check_sources(stores: [Option<&Path>; 2], scan: Option<&Path>, install_key: O
         c.unreal_shaders_expected = r.unreal_shaders_expected.unwrap_or(0);
         c.unreal_shaders_decoded = r.unreal_shaders_decoded.unwrap_or(0);
         c.unreal_shaders_dxbc = r.unreal_shaders_dxbc.unwrap_or(0);
+        c.godot_packs = r.godot_packs.unwrap_or(0);
+        c.godot_locked = r.godot_locked.unwrap_or(0);
+        c.godot_shader_caches = r.godot_shader_caches.unwrap_or(0);
+        c.godot_shaders = r.godot_shaders.unwrap_or(0);
+        c.godot_shaders_failed = r.godot_shaders_failed.unwrap_or(0);
         c.unreal_shaders_dxil = r.unreal_shaders_dxil.unwrap_or(0);
         c.unreal_shaders_spirv = r.unreal_shaders_spirv.unwrap_or(0);
         c.scan_outdated = install_key.map(|k| k != r.key);
