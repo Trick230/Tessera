@@ -30,6 +30,10 @@ void pace_game_frame_start();
 // in the last second (they mark the frame start better; both would count
 // each frame twice).
 void pace_fg_prepare();
+// P1: a latency SDK's simulation-start marker (Reflex, VK_NV_low_latency2,
+// XeLL), which games send even with the latency mode off in their menu: the
+// same hold, only while no sleep call above came in the last second.
+void pace_marker_frame_start();
 // P1: a new swap chain and the device (D3D11) or queue (D3D12) it was made
 // for: gives it a GPU fence for the limiter, freed with the swap chain.
 void pacing_track(IDXGISwapChain* sc, IUnknown* dev);

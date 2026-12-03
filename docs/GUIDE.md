@@ -117,8 +117,11 @@ focus, the primary monitor).
   The log shows `limiter: vblank clock ok|unavailable`.
 - `limiter_game_sleep=1` (off by default; mode 1, games with a latency SDK): the game calls its SDK's frame
   start on its game thread, before it samples input: NVIDIA Reflex (`NvAPI_D3D_Sleep`, D3D11 and D3D12;
-  `vkLatencySleepNV`, Vulkan), AMD Anti-Lag 2 (64-bit, D3D11 and D3D12) or Intel XeLL (`xellSleep`). A game with AMD FidelityFX frame
-  generation (FSR 3.1 or later) and none of these is held at its per-frame prepare dispatch (`ffxDispatch`) instead,
+  `vkLatencySleepNV`, Vulkan), AMD Anti-Lag 2 (64-bit, D3D11 and D3D12) or Intel XeLL (`xellSleep`). A game that
+  sends the SDK's latency markers without the sleep call (latency mode off in its menu) is held at its
+  simulation-start marker instead (`NvAPI_D3D_SetLatencyMarker`, `vkSetLatencyMarkerNV`, `xellAddMarkerData`). A
+  game with AMD FidelityFX frame generation (FSR 3.1 or later) and none of these is held at its per-frame prepare
+  dispatch (`ffxDispatch`) instead,
   later in the frame (the closed-loop lead below adapts to it). The layer holds
   the frame there (after the driver's own sleep) until a lead before the next free present target, instead
   of after the present. The lead (frame start to present: simulation, render thread, frames in flight) is

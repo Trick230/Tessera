@@ -9,7 +9,9 @@
 // in import tables and in GetProcAddress results.
 //   M1: NvAPI_GPU_GetMemoryInfo(Ex) reports at most the budget the game is given.
 //   P1: NvAPI_D3D_Sleep (Reflex, the game's frame start) also holds the start
-//       for the limiter (limiter_game_sleep), after the driver's own sleep.
+//       for the limiter (limiter_game_sleep), after the driver's own sleep;
+//       NvAPI_D3D_SetLatencyMarker's SIMULATION_START stands in for it when
+//       the game sends markers without sleeping (Reflex off in its menu).
 #include "nvapi.h"
 
 #include <windows.h>
@@ -41,6 +43,11 @@ constexpr unsigned kGetMemoryInfoEx = 0xC0599498;
 constexpr unsigned kD3DSleep = 0x852CD1D2;  // NvAPI_D3D_Sleep(IUnknown* device)
 using D3DSleep = NvStatus(__cdecl*)(void*);
 std::atomic<D3DSleep> g_d3d_sleep{nullptr};
+// NvAPI_D3D_SetLatencyMarker(IUnknown* device, NV_LATENCY_MARKER_PARAMS*):
+// {u32 version, u64 frameID, u32 markerType, ...}; SIMULATION_START is 0.
+constexpr unsigned kD3DSetLatencyMarker = 0xD9984C05;
+using D3DMarker = NvStatus(__cdecl*)(void*, void*);
+std::atomic<D3DMarker> g_d3d_marker{nullptr};
 
 GetProc g_get_proc = nullptr;  // written once in DllMain, before the patch
 std::atomic<QueryInterface> g_qi{nullptr};
@@ -101,6 +108,13 @@ NvStatus __cdecl hk_d3d_sleep(void* dev) {
     return st;
 }
 
+NvStatus __cdecl hk_d3d_marker(void* dev, void* params) {
+    uint32_t type = ~0u;
+    if (params) memcpy(&type, static_cast<const uint8_t*>(params) + 16, sizeof type);
+    if (type == 0) pace_marker_frame_start();
+    return g_d3d_marker.load(std::memory_order_relaxed)(dev, params);
+}
+
 void* __cdecl hk_query_interface(unsigned id) {
     void* const p = g_qi.load(std::memory_order_relaxed)(id);
     if (!p) return p;
@@ -116,6 +130,12 @@ void* __cdecl hk_query_interface(unsigned id) {
         g_d3d_sleep.compare_exchange_strong(expected, reinterpret_cast<D3DSleep>(p));
         if (g_d3d_sleep.load(std::memory_order_relaxed) != reinterpret_cast<D3DSleep>(p)) return p;
         return reinterpret_cast<void*>(&hk_d3d_sleep);
+    }
+    if (id == kD3DSetLatencyMarker) {
+        D3DMarker expected = nullptr;
+        g_d3d_marker.compare_exchange_strong(expected, reinterpret_cast<D3DMarker>(p));
+        if (g_d3d_marker.load(std::memory_order_relaxed) != reinterpret_cast<D3DMarker>(p)) return p;
+        return reinterpret_cast<void*>(&hk_d3d_marker);
     }
     if (id == kGetMemoryInfoEx) {
         GetMemoryInfoEx expected = nullptr;

@@ -77,6 +77,14 @@ int32_t __cdecl hk_xell_sleep(void* context, uint32_t frame) {
     return r;
 }
 
+// xellAddMarkerData(context, frame_id, marker): XELL_SIMULATION_START is 0.
+using XellMarker = int32_t(__cdecl*)(void*, uint32_t, int32_t);
+std::atomic<XellMarker> g_xell_marker{nullptr};
+int32_t __cdecl hk_xell_marker(void* context, uint32_t frame, int32_t marker) {
+    if (marker == 0) pace_marker_frame_start();
+    return g_xell_marker.load(std::memory_order_relaxed)(context, frame, marker);
+}
+
 // ---- AMD FidelityFX API (FSR 3.1+, amd_fidelityfx_*.dll or its loader):
 // ffxDispatch(context, desc). With frame generation the game dispatches its
 // prepare step once per rendered frame on its render thread, after the
@@ -109,7 +117,7 @@ VendorSleep::VendorSleep() : outer_(t_vendor_depth++ == 0) {}
 VendorSleep::~VendorSleep() { --t_vendor_depth; }
 
 bool latency_import_wanted(const char* name) {
-    return (name[0] == 'x' && std::strcmp(name, "xellSleep") == 0) ||
+    return (name[0] == 'x' && (std::strcmp(name, "xellSleep") == 0 || std::strcmp(name, "xellAddMarkerData") == 0)) ||
            (name[0] == 'f' && std::strcmp(name, "ffxDispatch") == 0);
 }
 
@@ -129,7 +137,10 @@ void* latency_import_hook(const char* name, void* p) {
                 return chain(g_ffx_dispatch, p, reinterpret_cast<void*>(&hk_ffx_dispatch), name);
             return nullptr;
         case 'x':
-            if (latency_import_wanted(name)) return chain(g_xell_sleep, p, reinterpret_cast<void*>(&hk_xell_sleep), name);
+            if (std::strcmp(name, "xellSleep") == 0)
+                return chain(g_xell_sleep, p, reinterpret_cast<void*>(&hk_xell_sleep), name);
+            if (std::strcmp(name, "xellAddMarkerData") == 0)
+                return chain(g_xell_marker, p, reinterpret_cast<void*>(&hk_xell_marker), name);
             return nullptr;
         default:
             return nullptr;
