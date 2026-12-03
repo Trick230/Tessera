@@ -4,7 +4,8 @@
 // shader no vertex shader feeds (generated feeder), compute shaders with an
 // embedded root signature, with a serialized game root signature and with a
 // made one, a geometry shader fed by a vertex shader without a position, and
-// a domain shader with its hull shader and their vertex shader. Exit 0 pass,
+// a domain shader with its hull shader and their vertex shader, and a compute
+// shader without reflection (bindings from its declarations). Exit 0 pass,
 // 77 no D3D12 device, anything else fail.
 #define wmain tessera_warm_main
 #include "../src/warm/main.cpp"
@@ -94,6 +95,10 @@ int wmain() {
         "struct C { float3 p : CPOS; }; struct K { float e[3] : SV_TessFactor; float i : SV_InsideTessFactor; };\n"
         "[domain(\"tri\")] float4 main(K k, float3 b : SV_DomainLocation, const OutputPatch<C, 3> cp) : SV_Position {\n"
         "  return float4(cp[0].p * b.x + cp[1].p * b.y + cp[2].p * b.z, 1); }";
+    // Bindings no game root signature covers (t3 in space 2, s1), reflection stripped.
+    const char* cs_bare_src =
+        "Texture2D<float> t : register(t3, space2); SamplerState s : register(s1); RWBuffer<float> u : register(u2);\n"
+        "[numthreads(1, 1, 1)] void main(uint i : SV_DispatchThreadID) { u[i] = t.SampleLevel(s, 0.5, 0); }";
     const char* game_root_src =
         "#define GAME \"RootFlags(0), CBV(b0), DescriptorTable(SRV(t0, space = 1, numDescriptors = 8), UAV(u0, numDescriptors = 4))\"\n";
     auto vs = compile(vs_src, "main", "vs_5_1"), ps = compile(ps_src, "main", "ps_5_1"),
@@ -101,9 +106,17 @@ int wmain() {
          cs_own = compile(cs_own_src, "main", "cs_5_1"), cs_game = compile(cs_game_src, "main", "cs_5_1"),
          game_root = compile(game_root_src, "GAME", "rootsig_1_1"), vs_gs = compile(vs_gs_src, "main", "vs_5_1"),
          gs = compile(gs_src, "main", "gs_5_1"), vs_hs = compile(vs_hs_src, "main", "vs_5_1"),
-         hs = compile(hs_src, "main", "hs_5_1"), ds = compile(ds_src, "main", "ds_5_1");
-    if (!vs || !ps || !lonely || !cs || !cs_own || !cs_game || !game_root || !vs_gs || !gs || !vs_hs || !hs || !ds)
+         hs = compile(hs_src, "main", "hs_5_1"), ds = compile(ds_src, "main", "ds_5_1"),
+         cs_full = compile(cs_bare_src, "main", "cs_5_1");
+    if (!vs || !ps || !lonely || !cs || !cs_own || !cs_game || !game_root || !vs_gs || !gs || !vs_hs || !hs || !ds ||
+        !cs_full)
         return 2;
+    Microsoft::WRL::ComPtr<ID3DBlob> cs_bare;
+    if (FAILED(D3DStripShader(cs_full->GetBufferPointer(), cs_full->GetBufferSize(), D3DCOMPILER_STRIP_REFLECTION_DATA,
+                              &cs_bare)) ||
+        !d3d12_build::part(static_cast<const uint8_t*>(cs_bare->GetBufferPointer()), cs_bare->GetBufferSize(), "RDEF")
+             .empty())
+        return 13;
 
     wchar_t temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
@@ -114,13 +127,13 @@ int wmain() {
                             {TESSERA_STAGE_CS, cs_own.Get()}, {TESSERA_STAGE_CS, cs_game.Get()},
                             {TESSERA_STAGE_GS, gs.Get()}, {TESSERA_STAGE_VS, vs_gs.Get()},
                             {TESSERA_STAGE_DS, ds.Get()}, {TESSERA_STAGE_HS, hs.Get()},
-                            {TESSERA_STAGE_VS, vs_hs.Get()}}) ||
+                            {TESSERA_STAGE_VS, vs_hs.Get()}, {TESSERA_STAGE_CS, cs_bare.Get()}}) ||
         !write_store(base + L".rs", {{TESSERA_STAGE_ROOT_SIGNATURE, game_root.Get()}}))
         return 3;
     std::vector<uint8_t> store, index;
     if (!read_file(base + L".tshd", &store) || !read_file(base + L".tshi", &index)) return 4;
     const auto shaders = load_store(store, index);
-    if (shaders.size() != 11) return 5;
+    if (shaders.size() != 12) return 5;
     // The game's root signatures: cs_own's embedded one and the serialized GAME one.
     {
         std::vector<uint8_t> rs_store, rs_index;
@@ -140,7 +153,7 @@ int wmain() {
     const auto results = outcomes(log, &pending);
     size_t ok = 0;
     for (const auto& [hash, word] : results) ok += word == 'o';
-    if (ok != 11 || !pending.empty()) {
+    if (ok != 12 || !pending.empty()) {
         fwrite(log.data(), 1, log.size(), stderr);
         return 8;
     }
@@ -150,6 +163,6 @@ int wmain() {
     if (!read_file(base + L".warp.twarm", &again) || again.size() != log.size()) return 10;
     for (const wchar_t* suffix : {L".tshd", L".tshi", L".rs.tshd", L".rs.tshi", L".warp.twarm"})
         DeleteFileW((base + suffix).c_str());
-    printf("warm d3d12: 11 of 11 built\n");
+    printf("warm d3d12: 12 of 12 built\n");
     return 0;
 }
