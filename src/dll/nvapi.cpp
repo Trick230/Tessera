@@ -21,6 +21,7 @@
 #include <cstring>
 
 #include "log.h"
+#include "low_latency.h"
 #include "memory.h"
 #include "module.h"
 #include "pacing.h"
@@ -94,8 +95,9 @@ NvStatus __cdecl hk_get_memory_info_ex(void* gpu, uint64_t* info) {
 }
 
 NvStatus __cdecl hk_d3d_sleep(void* dev) {
+    VendorSleep call;
     const NvStatus st = g_d3d_sleep.load(std::memory_order_relaxed)(dev);
-    pace_game_frame_start();
+    if (call.outermost()) pace_game_frame_start();
     return st;
 }
 
@@ -130,6 +132,8 @@ FARPROC WINAPI hk_get_proc_address(HMODULE m, LPCSTR name) {
     // HIWORD 0: lookup by ordinal, no name to read.
     if (!p || !(reinterpret_cast<uintptr_t>(name) >> 16)) return p;
     if (name[0] != 'n' || std::strcmp(name, "nvapi_QueryInterface") != 0) {
+        // P1: other vendors' frame-start calls (Anti-Lag 2, XeLL).
+        if (void* h = latency_import_hook(name, reinterpret_cast<void*>(p))) return reinterpret_cast<FARPROC>(h);
         // M1 (also delay-load imports, whose helper resolves through here).
         if (void* h = memory_import_hook(name, reinterpret_cast<void*>(p))) return reinterpret_cast<FARPROC>(h);
         if (g_stream_imports.load(std::memory_order_relaxed))
@@ -200,10 +204,16 @@ bool patch_module(uint8_t* base, bool stream_only = false) {
             const char* const name = reinterpret_cast<const char*>(by_name->Name);
             const bool stream = g_stream_imports.load(std::memory_order_relaxed) && stream_import_wanted(name);
             const bool gpa = !stream_only && std::strcmp(name, "GetProcAddress") == 0;
-            if (!stream && !gpa && (stream_only || !memory_import_wanted(name))) continue;
+            const bool latency = !stream_only && latency_import_wanted(name);
+            if (!stream && !gpa && !latency && (stream_only || !memory_import_wanted(name))) continue;
             void* const current = reinterpret_cast<void*>(iat->u1.Function);
             if (iat->u1.Function == names->u1.AddressOfData || (prebound && !in_image(current))) {
                 bound = false;  // still the name entry
+                continue;
+            }
+            if (latency) {
+                if (void* h = latency_import_hook(name, current))
+                    write_slot(reinterpret_cast<void* volatile*>(&iat->u1.Function), h);
                 continue;
             }
             if (!gpa) {
