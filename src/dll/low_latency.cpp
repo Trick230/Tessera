@@ -81,7 +81,8 @@ int32_t __cdecl hk_xell_sleep(void* context, uint32_t frame) {
 using XellMarker = int32_t(__cdecl*)(void*, uint32_t, int32_t);
 std::atomic<XellMarker> g_xell_marker{nullptr};
 int32_t __cdecl hk_xell_marker(void* context, uint32_t frame, int32_t marker) {
-    if (marker == 0) pace_marker_frame_start();
+    VendorSleep call;
+    if (marker == 0 && call.outermost()) pace_marker_frame_start();
     return g_xell_marker.load(std::memory_order_relaxed)(context, frame, marker);
 }
 
