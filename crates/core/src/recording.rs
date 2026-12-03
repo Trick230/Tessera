@@ -257,6 +257,72 @@ pub fn import(exe: &Path, api: ShaderApi, path: &Path) -> io::Result<u64> {
     Ok(count)
 }
 
+/// Adds compute pipelines made from the scan's SPIR-V (`vulkan_synth`) to the
+/// Vulkan recording, creating one when there is none: modules a recording
+/// already holds are skipped, and the import keeps each record once.
+/// Returns the pipelines the merged recording holds.
+pub fn add_scanned_vulkan(exe: &Path) -> io::Result<u64> {
+    let export = scan::export_path_for(exe, ShaderApi::Vulkan).filter(|path| path.is_file())
+        .ok_or_else(|| io::Error::other("scan the game's Vulkan shaders first"))?;
+    let dir = directory(exe, ShaderApi::Vulkan).ok_or_else(|| io::Error::other("invalid game path"))?;
+    // A new recording names no device: the replay takes the system's GPU and stamps it.
+    let mut header = b"TSRVKC3\0".to_vec();
+    header.extend_from_slice(&((1u32 << 22) | (2 << 12)).to_le_bytes()); // VK_API_VERSION_1_2
+    header.resize(36, 0);
+    let mut recorded = std::collections::HashSet::new();
+    {
+        let _lock = scan::lock(exe)?;
+        if let Some(active) = active(&dir) {
+            let bytes = open_capture(&active.file)?;
+            let format = format(ShaderApi::Vulkan, &bytes)?;
+            if bytes.starts_with(b"TSRVKC1\0") {
+                return Err(io::Error::other("the Vulkan recording uses an old format; record a new session"));
+            }
+            header = bytes[..format.header].to_vec();
+            for record in format.records(&bytes)? {
+                let payload = &record[4..];
+                let code = if header.starts_with(b"TSRVKC3\0") {
+                    crate::vulkan_synth::recorded_code(payload)
+                } else {
+                    // TSRVKC2: compute recipes without a packet kind.
+                    let count = read_u32(payload, 0) as usize;
+                    payload.get(4..4 + count * 4)
+                };
+                if let Some(code) = code { recorded.insert(xxh3_128(code)); }
+            }
+        }
+    }
+    let mixed = header.starts_with(b"TSRVKC3\0");
+    let mut archive = zip::ZipArchive::new(File::open(&export)?).map_err(io::Error::other)?;
+    let mut out = header.clone();
+    let mut module = Vec::new();
+    'modules: for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(io::Error::other)?;
+        if !entry.name().starts_with("vulkan/") { continue; }
+        module.clear();
+        io::Read::read_to_end(&mut entry, &mut module)?;
+        for packet in crate::vulkan_synth::packets(&module) {
+            if crate::vulkan_synth::recorded_code(&packet).is_some_and(|code| recorded.contains(&xxh3_128(code))) {
+                continue;
+            }
+            let payload = if mixed { &packet[..] } else { &packet[4..] };
+            // Leave room for the recording it merges into.
+            if out.len() + 4 + payload.len() > MAX_VULKAN / 2 { break 'modules; }
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+    }
+    if out.len() == header.len() {
+        return Err(io::Error::other("no compute shaders to add from the scan"));
+    }
+    fs::create_dir_all(&dir)?;
+    let temporary = dir.join("scanned.tmp");
+    fs::write(&temporary, &out)?;
+    let result = import(exe, ShaderApi::Vulkan, &temporary);
+    let _ = fs::remove_file(&temporary);
+    result
+}
+
 pub fn prepare(exe: &Path, api: ShaderApi, helper_dir: &Path) -> io::Result<String> {
     let dir = directory(exe, api).ok_or_else(|| io::Error::other("unsupported pipeline recording API"))?;
     let _lock = scan::lock(exe)?;

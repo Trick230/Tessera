@@ -187,6 +187,16 @@ try {
     if (-not $ok) { $w3 | Write-Host }
     Check "app warm-up reads the log" $ok
     Check "warm copy has the game's exe name" (@(Get-ChildItem "$data\warm\*\d3d11_smoke.exe").Count -eq 1)
+    # D3D12 pipeline build from a scanned store on WARP (pairs, generated feeder, game and made root signatures, threads).
+    $ErrorActionPreference = "Continue"  # stderr is part of $d12, shown when it fails
+    $d12 = & (Join-Path $root "$native\src\warm\warm_d3d12_smoke.exe") 2>&1
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($code -eq 77) { "SKIP D3D12 pipeline build (no D3D12 WARP device)" }
+    else {
+        if ($code -ne 0) { $d12 | Write-Host; "exit $code" }
+        Check "D3D12 pipeline build from a scanned store" ($code -eq 0)
+    }
 } finally { Remove-Item $ini; Remove-Item Env:TESSERA_SMOKE_CAP_MB }
 
 CheckPacing

@@ -12,3 +12,10 @@ target_include_directories(warm_geometry_smoke PRIVATE ${PROJECT_SOURCE_DIR}/inc
 target_compile_definitions(warm_geometry_smoke PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(warm_geometry_smoke PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/EHsc>)
 target_link_libraries(warm_geometry_smoke PRIVATE d3d11 d3d12 dxgi d3dcompiler dxguid)
+
+# D3D12 pipeline build from a scanned store on WARP (tests/run_smoke.ps1).
+add_executable(warm_d3d12_smoke ../../tests/warm_d3d12.cpp)
+target_include_directories(warm_d3d12_smoke PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_compile_definitions(warm_d3d12_smoke PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_options(warm_d3d12_smoke PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/EHsc>)
+target_link_libraries(warm_d3d12_smoke PRIVATE d3d11 d3d12 dxgi d3dcompiler dxguid)

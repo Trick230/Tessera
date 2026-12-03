@@ -20,7 +20,8 @@ use rayon::prelude::*;
 use crate::oodle::{self, Oodle};
 use crate::unreal_pak::{self, PakKey};
 use crate::unreal_shader::{self, Payload};
-use crate::shaders::{Shader, FLAG_DXBC, FLAG_DXIL, STAGE_CS, STAGE_DS, STAGE_GS, STAGE_HS, STAGE_PS, STAGE_VS};
+use crate::shaders::{Shader, FLAG_DXBC, FLAG_DXIL, STAGE_CS, STAGE_DS, STAGE_GS, STAGE_HS, STAGE_PS, STAGE_ROOT_SIGNATURE,
+    STAGE_VS};
 
 /// Largest decompressed stream searched; bigger ones are cut (their start is still searched).
 const STREAM_CAP: u64 = 64 << 20;
@@ -261,6 +262,38 @@ pub fn container_at(b: &[u8]) -> Option<Container> {
     Some(Container { len, hash: hash_of(code), stage, flags, major, minor })
 }
 
+/// A serialized root signature (fxc/dxc `rootsig_1_x` output): a DXBC
+/// container whose parts are in bounds, with a non-empty RTS0 part and no
+/// shader program. Returns the container length.
+fn root_signature_at(b: &[u8]) -> Option<usize> {
+    if b.len() < 32 || &b[..4] != b"DXBC" || u32_at(b, 20) != 1 {
+        return None;
+    }
+    let len = u32_at(b, 24) as usize;
+    let parts = u32_at(b, 28) as usize;
+    if parts == 0 || parts > 8 || len > b.len() || len < 32 + 4 * parts {
+        return None;
+    }
+    let mut root = false;
+    for i in 0..parts {
+        let off = u32_at(b, 32 + 4 * i) as usize;
+        if off < 32 + 4 * parts || off + 8 > len {
+            return None;
+        }
+        let size = u32_at(b, off + 4) as usize;
+        if off + 8 + size > len {
+            return None;
+        }
+        match &b[off..off + 4] {
+            b"SHDR" | b"SHEX" | b"DXIL" => return None,
+            // Serialized root signature versions 1.0, 1.1 and 1.2.
+            b"RTS0" => root |= size >= 24 && (1..=3).contains(&u32_at(b, off + 8)),
+            _ => {}
+        }
+    }
+    root.then_some(len)
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum ShaderApi {
     #[default]
@@ -298,6 +331,8 @@ struct Found {
     api: ShaderApi,
     shaders: HashMap<u64, Shader>,
     d3d12: HashMap<u64, Shader>,
+    /// Serialized root signatures (D3D12 scans): DXBC containers with only an RTS0 part.
+    root_signatures: HashMap<u64, Vec<u8>>,
     glsl: HashMap<u128, Vec<u8>>,
     spirv: HashMap<u128, Vec<u8>>,
     stats: ScanStats,
@@ -374,6 +409,7 @@ impl Found {
             self.shaders.entry(k).or_insert(v);
         }
         self.d3d12.extend(o.d3d12);
+        self.root_signatures.extend(o.root_signatures);
         self.glsl.extend(o.glsl);
         self.spirv.extend(o.spirv);
         self
@@ -622,9 +658,11 @@ impl Found {
     }
 
     fn record(&mut self, c: &Container, code: &[u8]) -> bool {
-        let api = if c.d3d11() { ShaderApi::D3d11 } else { ShaderApi::D3d12 };
+        // D3D12 also creates shader model 5.0 DXBC: a D3D12 scan keeps it with the rest.
+        let d3d11 = c.d3d11() && self.api != ShaderApi::D3d12;
+        let api = if d3d11 { ShaderApi::D3d11 } else { ShaderApi::D3d12 };
         if !self.api.includes(api) { return false; }
-        let entries = if c.d3d11() { &mut self.shaders } else { &mut self.d3d12 };
+        let entries = if d3d11 { &mut self.shaders } else { &mut self.d3d12 };
         if entries.contains_key(&c.hash) {
             return false;
         }
@@ -693,6 +731,10 @@ impl Found {
                             }
                         }
                         skip_to = p + c.len;
+                    } else if let Some(len) = root_signature_at(rest).filter(|_| self.api == ShaderApi::D3d12) {
+                        let code = &rest[..len];
+                        self.root_signatures.entry(fnv(code)).or_insert_with(|| code.to_vec());
+                        skip_to = p + len;
                     }
                     continue;
                 }
@@ -1234,14 +1276,6 @@ pub fn up_to_date_for(exe: &Path, root: &Path, api: ShaderApi) -> bool {
             .is_some_and(|record| record.key == install_key(exe, root))
 }
 
-fn has_embedded_root_signature(code: &[u8]) -> bool {
-    // Stored shaders have already passed container_at's part table checks.
-    (0..u32_at(code, 28) as usize).any(|i| {
-        let part = u32_at(code, 32 + 4 * i) as usize;
-        &code[part..part + 4] == b"RTS0" && u32_at(code, part + 4) > 0
-    })
-}
-
 pub(crate) fn lock(exe: &Path) -> io::Result<fs::File> {
     let base = scan_base(exe).ok_or_else(|| io::Error::other("invalid game path"))?;
     fs::create_dir_all(base.parent().unwrap())?;
@@ -1274,11 +1308,18 @@ pub fn scan_game_for(exe: &Path, root: &Path, api: ShaderApi) -> io::Result<Scan
     write_export(fs::File::create(&export_temp)?, &found)?;
     let stats = found.stats;
     if api == ShaderApi::D3d12 {
-        let mut compute: Vec<_> = found.d3d12.into_values()
-            .filter(|shader| shader.stage == STAGE_CS && has_embedded_root_signature(&shader.code))
+        // What tessera_warm builds into pipelines without a recording: vertex,
+        // pixel and compute shaders (the others need stages it cannot infer).
+        let mut built: Vec<_> = found.d3d12.into_values()
+            .filter(|shader| matches!(shader.stage, STAGE_VS | STAGE_PS | STAGE_CS))
             .collect();
-        compute.sort_unstable_by_key(|shader| shader.hash);
-        crate::shaders::write_base(&base, &compute)?;
+        built.sort_unstable_by_key(|shader| shader.hash);
+        crate::shaders::write_base(&base, &built)?;
+        let mut roots: Vec<_> = found.root_signatures.into_iter()
+            .map(|(hash, code)| Shader { hash, stage: STAGE_ROOT_SIGNATURE, flags: FLAG_DXBC, code })
+            .collect();
+        roots.sort_unstable_by_key(|shader| shader.hash);
+        crate::shaders::write_base(&with_suffix(&base, ".rs"), &roots)?;
     }
     if api.includes(ShaderApi::D3d11) {
         let mut shaders: Vec<_> = found.shaders.into_values().collect();
@@ -1328,6 +1369,42 @@ mod tests {
         (found, entries)
     }
 
+    fn root_signature_container() -> Vec<u8> {
+        // Version 1.1, no parameters or static samplers, no flags.
+        let payload = [2u32, 0, 24, 0, 24, 0];
+        let mut b = b"DXBC".to_vec();
+        b.extend_from_slice(&[0; 16]);
+        for v in [1u32, 32 + 4 + 8 + 24, 1, 36] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(b"RTS0");
+        b.extend_from_slice(&24u32.to_le_bytes());
+        b.extend(payload.iter().flat_map(|v| v.to_le_bytes()));
+        b
+    }
+
+    #[test]
+    fn d3d12_scans_keep_serialized_root_signatures() {
+        let root = root_signature_container();
+        assert_eq!(root_signature_at(&root), Some(root.len()));
+        let mut shader_part = root.clone();
+        shader_part[36..40].copy_from_slice(b"SHEX");
+        assert_eq!(root_signature_at(&shader_part), None);
+        let mut old_version = root.clone();
+        old_version[44] = 9;
+        assert_eq!(root_signature_at(&old_version), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let vs = signed(0x0001_0051);
+        fs::write(dir.path().join("game.bin"), [b"padding".as_slice(), &root, &vs, &root].concat()).unwrap();
+        let found = scan_paths(dir.path(), &files(dir.path()), None, None, ShaderApi::D3d12);
+        assert_eq!(found.root_signatures.len(), 1);
+        assert_eq!(found.d3d12.len(), 1);
+        // Other scans do not collect them.
+        let found = scan_paths(dir.path(), &files(dir.path()), None, None, ShaderApi::All);
+        assert!(found.root_signatures.is_empty());
+    }
+
     #[test]
     fn exports_only_the_selected_api_from_a_mixed_install() {
         let dir = tempfile::tempdir().unwrap();
@@ -1347,7 +1424,8 @@ mod tests {
 
         for (api, expected) in [
             (ShaderApi::D3d11, vec![d3d11.as_slice()]),
-            (ShaderApi::D3d12, vec![d3d12.as_slice(), &dxil]),
+            // D3D12 creates shader model 5.0 too.
+            (ShaderApi::D3d12, vec![d3d11.as_slice(), &d3d12, &dxil]),
             (ShaderApi::Vulkan, vec![spirv.as_slice()]),
             (ShaderApi::OpenGl, vec![glsl.as_slice()]),
         ] {

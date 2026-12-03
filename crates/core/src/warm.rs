@@ -6,7 +6,7 @@
 //! the game's exe name (drivers key their cache by it). Never runs while the
 //! game is running.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::windows::process::CommandExt;
@@ -81,7 +81,8 @@ fn clear_shader_files(data: &Path, key: &str) -> io::Result<usize> {
     let mut removed = 0;
     let scoped = crate::scan::ShaderApi::SELECTABLE.into_iter().flat_map(|api| {
         let prefix = format!(".scan-{}", api.slug());
-        [".key", ".zip", ".tshi", ".tshd", ".twarm", ".treplay"].map(|suffix| with_suffix(&base, &format!("{prefix}{suffix}")))
+        [".key", ".zip", ".tshi", ".tshd", ".rs.tshi", ".rs.tshd", ".twarm", ".treplay"]
+            .map(|suffix| with_suffix(&base, &format!("{prefix}{suffix}")))
     });
     for path in [
         with_suffix(&base, ".scan.key"),
@@ -140,14 +141,15 @@ pub(crate) fn settle(text: &str, seen: &mut HashMap<u64, Outcome>) -> Option<u64
     let driver = lines.next()?.strip_prefix("tessera-warm 1 driver ")?;
     // D3D12 runs append " d3d12" after the driver; the outcomes read the same.
     let driver = u64::from_str_radix(driver.split_whitespace().next()?, 16).ok()?;
-    let mut pending = None;
+    // Tried without a result: the run died there (several when the D3D12 build ran on threads).
+    let mut pending = HashSet::new();
     let mut latest = HashMap::new();
     for l in lines {
         let Some((word, h)) = l.split_once(' ') else { continue };
         let Ok(h) = u64::from_str_radix(h.trim(), 16) else { continue };
         let o = match word {
             "try" => {
-                pending = Some(h);
+                pending.insert(h);
                 continue;
             }
             "ok" => Outcome::Ok,
@@ -156,12 +158,10 @@ pub(crate) fn settle(text: &str, seen: &mut HashMap<u64, Outcome>) -> Option<u64
             "skip" => Outcome::Skipped,
             _ => continue,
         };
-        if pending == Some(h) {
-            pending = None;
-        }
+        pending.remove(&h);
         latest.insert(h, o);
     }
-    if let Some(h) = pending {
+    for h in pending {
         latest.insert(h, Outcome::Failed);
     }
     for (hash, outcome) in latest {
@@ -460,7 +460,8 @@ mod tests {
         let files = ["shaders/game-a.tshd", "shaders/game-a.tshi", "shaders/game-a.twarm",
             "shaders/game-a.scan.tshd", "shaders/game-a.scan.tshi", "shaders/game-a.scan.twarm",
             "shaders/game-a.scan.key", "shaders/game-a.scan-d3d11.key",
-            "shaders/game-a.scan-d3d12.zip", "shaders/game-a.scan-vulkan.key", "feedback/game-a.tmip"];
+            "shaders/game-a.scan-d3d12.zip", "shaders/game-a.scan-d3d12.rs.tshd", "shaders/game-a.scan-vulkan.key",
+            "feedback/game-a.tmip"];
         let other = data.join("shaders/game-b.tshd");
         fs::write(&other, b"keep").unwrap();
         for file in files {
@@ -501,6 +502,9 @@ mod tests {
         assert_eq!(parse_log(retried), WarmStats { ok: 1, ..WarmStats::default() });
         let d3d12 = "tessera-warm 1 driver 0000000000000001 d3d12\nok a\nskip b\n";
         assert_eq!(parse_log(d3d12), WarmStats { ok: 1, skipped: 1, ..WarmStats::default() });
+        // Threads: every try left without a result counts as failed.
+        let threaded = "tessera-warm 1 driver 0000000000000001 d3d12\ntry a\ntry b\ntry c\nok b\n";
+        assert_eq!(parse_log(threaded), WarmStats { ok: 1, failed: 2, ..WarmStats::default() });
         assert_eq!(parse_log("something else\nok a\n"), WarmStats::default());
     }
 }
