@@ -3,7 +3,9 @@
 // latency SDKs hold the frame start for the limiter, as NvAPI_D3D_Sleep
 // does (nvapi.cpp): AMD Anti-Lag 2 (D3D12 through amdxc64.dll, D3D11
 // through amdxx64.dll), Intel XeLL (libxell.dll) and, without those, AMD
-// FidelityFX frame generation's prepare dispatch (ffxDispatch). Vulkan's
+// FidelityFX frame generation's prepare dispatch (ffxDispatch), and the
+// simulation-start markers of Reflex (nvapi.cpp), XeLL (xellAddMarkerData)
+// and VK_NV_low_latency2 when the game sends markers without sleeping. Vulkan's
 // VK_NV_low_latency2 is in vk_present.cpp.
 #pragma once
 
