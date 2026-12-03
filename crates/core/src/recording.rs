@@ -257,9 +257,10 @@ pub fn import(exe: &Path, api: ShaderApi, path: &Path) -> io::Result<u64> {
     Ok(count)
 }
 
-/// Adds compute pipelines made from the scan's SPIR-V (`vulkan_synth`) to the
-/// Vulkan recording, creating one when there is none: modules a recording
-/// already holds are skipped, and the import keeps each record once.
+/// Adds compute and graphics pipelines made from the scan's SPIR-V
+/// (`vulkan_synth`) to the Vulkan recording, creating one when there is none:
+/// compute modules a recording already holds are skipped, and the import
+/// keeps each record once.
 /// Returns the pipelines the merged recording holds.
 pub fn add_scanned_vulkan(exe: &Path) -> io::Result<u64> {
     let export = scan::export_path_for(exe, ShaderApi::Vulkan).filter(|path| path.is_file())
@@ -296,7 +297,11 @@ pub fn add_scanned_vulkan(exe: &Path) -> io::Result<u64> {
     let mut archive = zip::ZipArchive::new(File::open(&export)?).map_err(io::Error::other)?;
     let mut out = header.clone();
     let mut module = Vec::new();
-    'modules: for i in 0..archive.len() {
+    // Vertex and fragment modules, paired once all are read.
+    let mut graphics = Vec::new();
+    let mut graphics_bytes = 0usize;
+    let mut full = false;
+    for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(io::Error::other)?;
         if !entry.name().starts_with("vulkan/") { continue; }
         module.clear();
@@ -307,13 +312,30 @@ pub fn add_scanned_vulkan(exe: &Path) -> io::Result<u64> {
             }
             let payload = if mixed { &packet[..] } else { &packet[4..] };
             // Leave room for the recording it merges into.
-            if out.len() + 4 + payload.len() > MAX_VULKAN / 2 { break 'modules; }
+            if out.len() + 4 + payload.len() > MAX_VULKAN / 2 { full = true; break; }
             out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             out.extend_from_slice(payload);
         }
+        if full { break; }
+        // Graphics packets need the mixed format (a packet kind).
+        if mixed && graphics_bytes + module.len() <= MAX_VULKAN / 2 {
+            if let Some(code) = crate::vulkan_synth::words(&module).filter(|code| {
+                crate::vulkan_synth::reflect_module(code).is_some_and(|m| m.entries.iter().any(|e| matches!(e.model, 0 | 4)))
+            }) {
+                graphics_bytes += module.len();
+                graphics.push(code);
+            }
+        }
+    }
+    if !full {
+        for packet in crate::vulkan_synth::graphics_packets(&graphics) {
+            if out.len() + 4 + packet.len() > MAX_VULKAN / 2 { break; }
+            out.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+            out.extend_from_slice(&packet);
+        }
     }
     if out.len() == header.len() {
-        return Err(io::Error::other("no compute shaders to add from the scan"));
+        return Err(io::Error::other("no shaders to add from the scan"));
     }
     fs::create_dir_all(&dir)?;
     let temporary = dir.join("scanned.tmp");

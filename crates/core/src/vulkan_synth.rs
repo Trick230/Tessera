@@ -11,7 +11,13 @@ use std::collections::BTreeMap;
 
 const MAGIC: u32 = 0x0723_0203;
 const COMPUTE_PACKET: u32 = 0;
+/// A graphics pipeline made from scanned modules (graphics_recipe.h `synth_packet`).
+const SYNTH_PACKET: u32 = 3; // 2 is the device state packet
+const STAGE_VERTEX: u32 = 0x1;
+const STAGE_FRAGMENT: u32 = 0x10;
 const STAGE_COMPUTE: u32 = 0x20;
+/// Distinct fragment interfaces paired per scan (pairing cost bound).
+const PAIR_LIMIT: usize = 1 << 16;
 /// Descriptors given to a runtime-sized array (`uniform texture2D t[]`).
 const RUNTIME_ARRAY_COUNT: u32 = 1024;
 const PARTIALLY_BOUND: u32 = 0x4;
@@ -87,13 +93,57 @@ fn string(operands: &[u32]) -> Option<String> {
     None
 }
 
+/// A user-defined input or output of an entry point: its location and
+/// scalar kind (0 float, 1 signed, 2 unsigned integer), width in bytes and
+/// component count. Arrays and matrices take one slot per location.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Slot {
+    pub location: u32,
+    pub kind: u32,
+    pub width: u32,
+    pub count: u32,
+}
+
+#[derive(Debug)]
+pub struct Entry {
+    /// SPIR-V execution model: 0 vertex, 4 fragment, 5 compute.
+    pub model: u32,
+    pub name: String,
+    pub inputs: Vec<Slot>,
+    pub outputs: Vec<Slot>,
+    /// An input or output this reflection cannot describe (a 64-bit or
+    /// 16-bit vertex attribute, a struct, a component decoration).
+    pub opaque: bool,
+}
+
+#[derive(Debug)]
+pub struct Module {
+    pub entries: Vec<Entry>,
+    pub bindings: Vec<Binding>,
+    pub push_constants: u32,
+}
+
 /// The compute entry points of a module and what each binds. Every resource
 /// variable of the module counts (before SPIR-V 1.4 entry points do not list
 /// them); a module with an unsupported resource (acceleration structures,
 /// inline uniform blocks) gives nothing.
 pub fn reflect(code: &[u32]) -> Vec<Compute> {
-    if code.len() < 5 || code[0] != MAGIC { return Vec::new(); }
-    let mut entries = Vec::new();
+    let Some(module) = reflect_module(code) else { return Vec::new() };
+    module.entries.into_iter()
+        .filter(|e| e.model == 5 && !e.name.is_empty() && e.name.len() <= ENTRY_LIMIT)
+        .map(|e| Compute { entry: e.name, bindings: module.bindings.clone(), push_constants: module.push_constants })
+        .collect()
+}
+
+/// Entry points (vertex, fragment, compute) with their interfaces, and what
+/// the module binds; None for an unusable module.
+pub fn reflect_module(code: &[u32]) -> Option<Module> {
+    if code.len() < 5 || code[0] != MAGIC { return None; }
+    let mut entries: Vec<(u32, String, Vec<u32>)> = Vec::new();
+    let mut scalars: BTreeMap<u32, (u32, u32)> = BTreeMap::new(); // id -> (kind, width)
+    let mut location = BTreeMap::new();
+    let mut builtin = std::collections::BTreeSet::new();
+    let mut component = std::collections::BTreeSet::new();
     let mut types: BTreeMap<u32, Type> = BTreeMap::new();
     let mut constants: BTreeMap<u32, u32> = BTreeMap::new();
     let mut variables = Vec::new(); // (pointer type, id, storage class)
@@ -108,22 +158,33 @@ pub fn reflect(code: &[u32]) -> Vec<Compute> {
     while at < code.len() {
         let op = code[at] & 0xffff;
         let count = (code[at] >> 16) as usize;
-        if count == 0 || at + count > code.len() { return Vec::new(); }
+        if count == 0 || at + count > code.len() { return None; }
         let o = &code[at + 1..at + count];
         match (op, o.len()) {
-            (15, 3..) if o[0] == 5 => { // OpEntryPoint GLCompute
-                if let Some(name) = string(&o[2..]) { entries.push(name); }
+            (15, 3..) if matches!(o[0], 0 | 4 | 5) => { // OpEntryPoint Vertex, Fragment, GLCompute
+                if let Some(name) = string(&o[2..]) {
+                    // The interface ids follow the name's words (nul-terminated, padded).
+                    let words = name.len() / 4 + 1;
+                    entries.push((o[0], name, o.get(2 + words..).unwrap_or(&[]).to_vec()));
+                }
             }
             (71, 3..) => match o[1] { // OpDecorate
                 34 => { set.insert(o[0], o[2]); }
                 33 => { binding.insert(o[0], o[2]); }
+                30 => { location.insert(o[0], o[2]); }
+                11 => { builtin.insert(o[0]); }
+                31 => { component.insert(o[0]); }
                 6 => { array_stride.insert(o[0], o[2]); }
                 _ => {}
             },
             (71, 2) if o[1] == 2 || o[1] == 3 => { block.insert(o[0], o[1] == 2); }
+            (72, 4..) if o[2] == 11 => { builtin.insert(o[0]); } // a block of built-ins (gl_PerVertex)
             (72, 4..) if o[2] == 35 => { offsets.insert((o[0], o[1]), o[3]); } // OpMemberDecorate Offset
             (72, 4..) if o[2] == 7 => { matrix_stride.insert((o[0], o[1]), o[3]); } // MatrixStride
-            (21, 3) | (22, 2..) => { types.insert(o[0], Type::Scalar(o[1] / 8)); } // OpTypeInt, OpTypeFloat
+            (21, 3) | (22, 2..) => { // OpTypeInt, OpTypeFloat
+                types.insert(o[0], Type::Scalar(o[1] / 8));
+                scalars.insert(o[0], (if op == 22 { 0 } else if o[2] != 0 { 1 } else { 2 }, o[1] / 8));
+            }
             (20, 1) => { types.insert(o[0], Type::Scalar(4)); } // OpTypeBool (not in blocks)
             (23, 3) => { types.insert(o[0], Type::Vector(o[1], o[2])); }
             (24, 3) => { types.insert(o[0], Type::Matrix(o[1], o[2])); }
@@ -143,7 +204,7 @@ pub fn reflect(code: &[u32]) -> Vec<Compute> {
         }
         at += count;
     }
-    if entries.is_empty() || unsupported { return Vec::new(); }
+    if entries.is_empty() || unsupported { return None; }
 
     let size = |id: u32| type_size(id, &types, &constants, &offsets, &array_stride, &matrix_stride, 0);
     let mut bindings = Vec::new();
@@ -179,21 +240,69 @@ pub fn reflect(code: &[u32]) -> Vec<Compute> {
             (Some(&Type::Image { dim: 5, sampled }), _) => if sampled == 2 { STORAGE_TEXEL_BUFFER } else { UNIFORM_TEXEL_BUFFER },
             (Some(&Type::Image { dim: 6, .. }), _) => INPUT_ATTACHMENT,
             (Some(&Type::Image { sampled, .. }), _) => if sampled == 2 { STORAGE_IMAGE } else { SAMPLED_IMAGE },
-            _ => return Vec::new(),
+            _ => return None,
         };
         bindings.push(Binding { set: s, binding: b, kind, count, runtime });
     }
     bindings.sort_unstable_by_key(|b| (b.set, b.binding));
     // Two variables on one binding (aliasing) must agree; otherwise no layout fits both.
     for pair in bindings.windows(2) {
-        if (pair[0].set, pair[0].binding) == (pair[1].set, pair[1].binding) && pair[0] != pair[1] { return Vec::new(); }
+        if (pair[0].set, pair[0].binding) == (pair[1].set, pair[1].binding) && pair[0] != pair[1] { return None; }
     }
     bindings.dedup();
-    if bindings.len() > BINDING_LIMIT || bindings.last().is_some_and(|b| b.set >= SET_LIMIT) { return Vec::new(); }
-    entries.into_iter()
-        .filter(|name| !name.is_empty() && name.len() <= ENTRY_LIMIT)
-        .map(|entry| Compute { entry, bindings: bindings.clone(), push_constants })
-        .collect()
+    if bindings.len() > BINDING_LIMIT || bindings.last().is_some_and(|b| b.set >= SET_LIMIT) { return None; }
+
+    // Each entry's user inputs and outputs (built-ins left out).
+    let slots = |pointee: u32, at: u32, out: &mut Vec<Slot>| -> bool {
+        let (mut ty, mut n) = (pointee, 1u32);
+        loop {
+            match types.get(&ty) {
+                Some(&Type::Array(element, length)) => {
+                    n = n.saturating_mul(*constants.get(&length).unwrap_or(&0));
+                    ty = element;
+                }
+                Some(&Type::Matrix(column, columns)) => {
+                    n = n.saturating_mul(columns);
+                    ty = column;
+                }
+                _ => break,
+            }
+        }
+        let (scalar, count) = match types.get(&ty) {
+            Some(&Type::Vector(component, count)) => (component, count),
+            Some(Type::Scalar(_)) => (ty, 1),
+            _ => return false,
+        };
+        let Some(&(kind, width)) = scalars.get(&scalar) else { return false };
+        if n == 0 || n > 32 { return false; }
+        // A 64-bit vector of three or four takes two locations.
+        let per = if width == 8 && count > 2 { 2 } else { 1 };
+        for i in 0..n { out.push(Slot { location: at + i * per, kind, width, count }); }
+        true
+    };
+    let entries = entries.into_iter().filter(|(_, name, _)| !name.is_empty() && name.len() <= ENTRY_LIMIT)
+        .map(|(model, name, interface)| {
+            let (mut inputs, mut outputs, mut opaque) = (Vec::new(), Vec::new(), false);
+            for &(pointer, id, class) in &variables {
+                if !matches!(class, 1 | 3) || !interface.contains(&id) || builtin.contains(&id) { continue; }
+                let Some(&Type::Pointer(pointee)) = types.get(&pointer) else { continue };
+                if let Some(Type::Struct(members)) = types.get(&pointee) {
+                    // gl_PerVertex and other built-in blocks.
+                    if members.is_empty() || builtin.contains(&pointee) { continue; }
+                    opaque = true;
+                    continue;
+                }
+                let Some(&at) = location.get(&id) else { opaque = true; continue };
+                if component.contains(&id) { opaque = true; }
+                let list = if class == 1 { &mut inputs } else { &mut outputs };
+                if !slots(pointee, at, list) { opaque = true; }
+            }
+            inputs.sort_unstable();
+            outputs.sort_unstable();
+            Entry { model, name, inputs, outputs, opaque }
+        })
+        .collect();
+    Some(Module { entries, bindings, push_constants })
 }
 
 fn type_size(
@@ -274,6 +383,235 @@ pub fn packet(code: &[u32], compute: &Compute) -> Vec<u8> {
 pub fn packets(module: &[u8]) -> Vec<Vec<u8>> {
     let Some(code) = words(module).filter(|code| code.len() <= WORD_LIMIT) else { return Vec::new() };
     reflect(&code).iter().map(|compute| packet(&code, compute)).collect()
+}
+
+// VkFormat of a vertex attribute (32-bit scalars and vectors only).
+fn attribute_format(slot: &Slot) -> Option<u32> {
+    if slot.width != 4 || !(1..=4).contains(&slot.count) { return None; }
+    // R32_UINT 98, R32_SINT 99, R32_SFLOAT 100; each component adds 3.
+    let base = match slot.kind { 0 => 100, 1 => 99, _ => 98 };
+    Some(base + 3 * (slot.count - 1))
+}
+
+// VkFormat of a colour attachment a fragment output writes: RGBA8 for float
+// outputs (the commonest colour format), 32-bit integer formats by width.
+fn target_format(slot: &Slot) -> u32 {
+    match (slot.kind, slot.count) {
+        (0, _) => 37, // R8G8B8A8_UNORM
+        (1, 1) => 99,
+        (1, 2) => 102,
+        (1, _) => 108,
+        (_, 1) => 98,
+        (_, 2) => 101,
+        _ => 107,
+    }
+}
+
+/// True when the vertex outputs feed every fragment input: same location
+/// and scalar type, at least as many components.
+fn links(outputs: &[Slot], inputs: &[Slot]) -> bool {
+    inputs.iter().all(|i| outputs.iter().any(|o| o.location == i.location && o.kind == i.kind
+        && o.width == i.width && o.count >= i.count))
+}
+
+/// The bindings of two stages in one layout: a binding both use must agree.
+fn merge_bindings(a: &[(Binding, u32)], b: &[(Binding, u32)]) -> Option<Vec<(Binding, u32)>> {
+    let mut out: Vec<(Binding, u32)> = a.to_vec();
+    for &(binding, stages) in b {
+        match out.iter_mut().find(|(x, _)| (x.set, x.binding) == (binding.set, binding.binding)) {
+            Some((x, s)) if *x == binding => *s |= stages,
+            Some(_) => return None,
+            None => out.push((binding, stages)),
+        }
+    }
+    out.sort_unstable_by_key(|(b, _)| (b.set, b.binding));
+    Some(out)
+}
+
+fn op(out: &mut Vec<u32>, code: u32, operands: &[u32]) {
+    out.push(((operands.len() as u32 + 1) << 16) | code);
+    out.extend_from_slice(operands);
+}
+
+/// A vertex shader writing zero to each of `inputs` and to the position: the
+/// feeder of a fragment shader no scanned vertex shader feeds.
+pub fn feeder(inputs: &[Slot]) -> Option<Vec<u32>> {
+    if inputs.iter().any(|s| s.width != 4 || !(1..=4).contains(&s.count)) { return None; }
+    let mut next = 1u32;
+    let mut id = || { next += 1; next - 1 };
+    let (void, function, main, label) = (id(), id(), id(), id());
+    let scalars = [id(), id(), id()]; // float, int, uint
+    let mut decl = Vec::new();
+    op(&mut decl, 19, &[void]);
+    op(&mut decl, 33, &[function, void]);
+    op(&mut decl, 22, &[scalars[0], 32]);
+    op(&mut decl, 21, &[scalars[1], 32, 1]);
+    op(&mut decl, 21, &[scalars[2], 32, 0]);
+    // (kind, count) -> (output pointer type, null value)
+    let mut types: Vec<((u32, u32), (u32, u32))> = Vec::new();
+    let mut variables = Vec::new(); // (variable, null value, location; None: the position)
+    let mut wanted = vec![(None, 0u32, 4u32)];
+    let mut seen = std::collections::BTreeSet::new();
+    for slot in inputs {
+        if seen.insert(slot.location) { wanted.push((Some(slot.location), slot.kind, slot.count)); }
+    }
+    for (location, kind, count) in wanted {
+        let (ptr, null) = match types.iter().find(|t| t.0 == (kind, count)) {
+            Some(&(_, value)) => value,
+            None => {
+                let scalar = scalars[kind.min(2) as usize];
+                let ty = if count == 1 { scalar } else {
+                    let v = id();
+                    op(&mut decl, 23, &[v, scalar, count]);
+                    v
+                };
+                let (ptr, null) = (id(), id());
+                op(&mut decl, 32, &[ptr, 3, ty]); // OpTypePointer Output
+                op(&mut decl, 46, &[ty, null]); // OpConstantNull
+                types.push(((kind, count), (ptr, null)));
+                (ptr, null)
+            }
+        };
+        let v = id();
+        op(&mut decl, 59, &[ptr, v, 3]); // OpVariable Output
+        variables.push((v, null, location));
+    }
+    let bound = id();
+    let mut code = vec![MAGIC, 0x0001_0000, 0, bound, 0];
+    op(&mut code, 17, &[1]); // OpCapability Shader
+    op(&mut code, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+    let mut entry = vec![0, main, 0x6e69_616d, 0]; // Vertex %main "main"
+    entry.extend(variables.iter().map(|v| v.0));
+    op(&mut code, 15, &entry);
+    for &(v, _, location) in &variables {
+        match location {
+            Some(at) => op(&mut code, 71, &[v, 30, at]), // Location
+            None => op(&mut code, 71, &[v, 11, 0]), // BuiltIn Position
+        }
+    }
+    code.extend_from_slice(&decl);
+    op(&mut code, 54, &[void, main, 0, function]);
+    op(&mut code, 248, &[label]);
+    for &(v, null, _) in &variables { op(&mut code, 62, &[v, null]); } // OpStore
+    op(&mut code, 253, &[]);
+    op(&mut code, 56, &[]);
+    Some(code)
+}
+
+/// A graphics packet: vertex module and entry, fragment module and entry
+/// (none: depth only), the layout as compute packets write it with stage
+/// flags, vertex attributes (location, format) and colour formats by
+/// location (0: none).
+fn graphics_packet(vertex: (&[u32], &str), fragment: Option<(&[u32], &str)>, bindings: &[(Binding, u32)],
+                   push: (u32, u32), attributes: &[(u32, u32)], targets: &[u32]) -> Vec<u8> {
+    let mut out = SYNTH_PACKET.to_le_bytes().to_vec();
+    let name = |out: &mut Vec<u8>, s: &str| {
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    };
+    put(&mut out, vertex.0);
+    name(&mut out, vertex.1);
+    put(&mut out, fragment.map_or(&[][..], |f| f.0));
+    name(&mut out, fragment.map_or("", |f| f.1));
+    let sets = bindings.last().map_or(0, |(b, _)| b.set + 1);
+    put_value(&mut out, &[sets]);
+    for set in 0..sets {
+        let in_set: Vec<_> = bindings.iter().filter(|(b, _)| b.set == set).collect();
+        put_value(&mut out, &[0]);
+        put_value(&mut out, &[in_set.len() as u32]);
+        for (b, stages) in in_set {
+            put_value(&mut out, &[b.binding, b.kind, b.count, *stages]);
+            put_value(&mut out, &[if b.runtime { PARTIALLY_BOUND } else { 0 }]);
+            put(&mut out, &[]);
+        }
+    }
+    if push.0 > 0 { put_value(&mut out, &[push.1, 0, push.0]); } else { put(&mut out, &[]); }
+    // Counted in attributes (location, format), not words.
+    out.extend_from_slice(&(attributes.len() as u32).to_le_bytes());
+    for &(location, format) in attributes { out.extend(location.to_le_bytes().into_iter().chain(format.to_le_bytes())); }
+    put(&mut out, targets);
+    out
+}
+
+struct Stage {
+    module: usize,
+    entry: usize,
+}
+
+/// Graphics pipelines from scanned modules, without a recording: each
+/// fragment shader with a vertex shader whose outputs feed its inputs (a
+/// generated one otherwise), each vertex shader no pair used alone (depth
+/// only). State is fixed: triangle lists, back-face culling, reversed-Z
+/// 32-bit depth, RGBA8 targets for float outputs, dynamic viewport and
+/// scissor.
+pub fn graphics_packets(modules: &[Vec<u32>]) -> Vec<Vec<u8>> {
+    let reflected: Vec<Option<Module>> = modules.iter().map(|code| reflect_module(code)).collect();
+    let stages = |model: u32| -> Vec<Stage> {
+        reflected.iter().enumerate().filter_map(|(m, r)| r.as_ref().map(|r| (m, r)))
+            .flat_map(|(m, r)| r.entries.iter().enumerate()
+                .filter(move |(_, e)| e.model == model && !e.opaque)
+                .map(move |(e, _)| Stage { module: m, entry: e }))
+            .collect()
+    };
+    let entry = |s: &Stage| &reflected[s.module].as_ref().unwrap().entries[s.entry];
+    let module_of = |s: &Stage| reflected[s.module].as_ref().unwrap();
+    let with = |s: &Stage, flag: u32| -> Vec<(Binding, u32)> {
+        module_of(s).bindings.iter().map(|&b| (b, flag)).collect()
+    };
+    let vertices: Vec<Stage> = stages(0).into_iter()
+        .filter(|v| entry(v).inputs.iter().all(|slot| attribute_format(slot).is_some()))
+        .collect();
+    let fragments = stages(4);
+    let mut used = vec![false; vertices.len()];
+    let mut memo: std::collections::HashMap<Vec<Slot>, Option<usize>> = std::collections::HashMap::new();
+    let mut feeders: std::collections::HashMap<Vec<Slot>, Option<Vec<u32>>> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    let attributes = |v: &Entry| -> Vec<(u32, u32)> {
+        v.inputs.iter().filter_map(|s| attribute_format(s).map(|f| (s.location, f))).collect()
+    };
+    for f in &fragments {
+        let fe = entry(f);
+        let targets = {
+            let mut t = Vec::new();
+            for slot in &fe.outputs {
+                if slot.location >= 8 { continue; }
+                if t.len() <= slot.location as usize { t.resize(slot.location as usize + 1, 0); }
+                t[slot.location as usize] = target_format(slot);
+            }
+            t
+        };
+        let fm = module_of(f);
+        let fragment = Some((&modules[f.module][..], fe.name.as_str()));
+        if memo.len() >= PAIR_LIMIT && !memo.contains_key(&fe.inputs) { continue; }
+        let found = *memo.entry(fe.inputs.clone()).or_insert_with(|| vertices.iter().position(|v| {
+            links(&entry(v).outputs, &fe.inputs) && merge_bindings(&with(v, STAGE_VERTEX), &with(f, STAGE_FRAGMENT)).is_some()
+        }));
+        if let Some(found) = found.filter(|&i| {
+            merge_bindings(&with(&vertices[i], STAGE_VERTEX), &with(f, STAGE_FRAGMENT)).is_some()
+        }) {
+            let v = &vertices[found];
+            used[found] = true;
+            let ve = entry(v);
+            let vm = module_of(v);
+            let bindings = merge_bindings(&with(v, STAGE_VERTEX), &with(f, STAGE_FRAGMENT)).unwrap();
+            let push = vm.push_constants.max(fm.push_constants);
+            let stages = (if vm.push_constants > 0 { STAGE_VERTEX } else { 0 })
+                | (if fm.push_constants > 0 { STAGE_FRAGMENT } else { 0 });
+            out.push(graphics_packet((&modules[v.module], &ve.name), fragment, &bindings, (push, stages),
+                &attributes(ve), &targets));
+        } else if let Some(code) = feeders.entry(fe.inputs.clone()).or_insert_with(|| feeder(&fe.inputs)) {
+            let push = (fm.push_constants, if fm.push_constants > 0 { STAGE_FRAGMENT } else { 0 });
+            out.push(graphics_packet((code, "main"), fragment, &with(f, STAGE_FRAGMENT), push, &[], &targets));
+        }
+    }
+    for (i, v) in vertices.iter().enumerate() {
+        if used[i] { continue; }
+        let ve = entry(v);
+        let vm = module_of(v);
+        let push = (vm.push_constants, if vm.push_constants > 0 { STAGE_VERTEX } else { 0 });
+        out.push(graphics_packet((&modules[v.module], &ve.name), None, &with(v, STAGE_VERTEX), push, &attributes(ve), &[]));
+    }
+    out
 }
 
 /// The SPIR-V words of a recorded compute packet (kind, then the recipe), to
@@ -386,6 +724,68 @@ mod tests {
         at += 16;
         assert_eq!([word(at), word(at + 4)], [0, 0]);
         assert_eq!(at + 8, p.len());
+    }
+
+    fn slot(location: u32, kind: u32, count: u32) -> Slot { Slot { location, kind, width: 4, count } }
+
+    /// A module whose fragment entry reads `slots` (the feeder with its
+    /// outputs turned into inputs; enough for reflection).
+    fn fragment(slots: &[Slot]) -> Vec<u32> {
+        let mut code = feeder(slots).unwrap();
+        let mut at = 5;
+        while at < code.len() {
+            let (opcode, count) = (code[at] & 0xffff, (code[at] >> 16) as usize);
+            match opcode {
+                15 => code[at + 1] = 4, // Fragment
+                32 if code[at + 2] == 3 => code[at + 2] = 1, // OpTypePointer Output -> Input
+                59 if code[at + 3] == 3 => code[at + 3] = 1, // OpVariable Output -> Input
+                _ => {}
+            }
+            at += count;
+        }
+        code
+    }
+
+    fn vertex_words(p: &[u8]) -> usize { u32::from_le_bytes(p[4..8].try_into().unwrap()) as usize }
+
+    fn fragment_words(p: &[u8]) -> usize {
+        let at = 8 + vertex_words(p) * 4;
+        let name = u32::from_le_bytes(p[at..at + 4].try_into().unwrap()) as usize;
+        u32::from_le_bytes(p[at + 4 + name..at + 8 + name].try_into().unwrap()) as usize
+    }
+
+    #[test]
+    fn the_feeder_writes_each_input() {
+        let slots = [slot(0, 0, 2), slot(1, 2, 1), slot(4, 1, 4)];
+        let module = reflect_module(&feeder(&slots).unwrap()).unwrap();
+        assert_eq!(module.entries.len(), 1);
+        let e = &module.entries[0];
+        assert_eq!((e.model, e.name.as_str(), e.opaque), (0, "main", false));
+        assert_eq!(e.outputs, slots);
+        assert!(e.inputs.is_empty());
+        let fs = reflect_module(&fragment(&slots)).unwrap();
+        assert_eq!((fs.entries[0].model, &fs.entries[0].inputs), (4, &slots.to_vec()));
+    }
+
+    #[test]
+    fn pairs_fragment_shaders_with_vertex_shaders_that_feed_them() {
+        let vs = feeder(&[slot(0, 0, 4), slot(1, 2, 1), slot(2, 0, 3)]).unwrap();
+        let fed = fragment(&[slot(0, 0, 2), slot(1, 2, 1)]);
+        let lonely = fragment(&[slot(7, 1, 3)]);
+        let modules = vec![vs.clone(), fed.clone(), lonely.clone()];
+        let packets = graphics_packets(&modules);
+        assert_eq!(packets.len(), 2); // the pair, the lonely one with a generated vertex shader
+        assert!(packets.iter().all(|p| u32::from_le_bytes(p[..4].try_into().unwrap()) == SYNTH_PACKET));
+        assert_eq!((vertex_words(&packets[0]), fragment_words(&packets[0])), (vs.len(), fed.len()));
+        assert_eq!(fragment_words(&packets[1]), lonely.len());
+        assert_eq!(vertex_words(&packets[1]), feeder(&[slot(7, 1, 3)]).unwrap().len());
+        // A vertex shader no pair uses is built alone, depth only.
+        let alone = graphics_packets(&[vs.clone()]);
+        assert_eq!((alone.len(), vertex_words(&alone[0]), fragment_words(&alone[0])), (1, vs.len(), 0));
+        // Mismatched types do not link.
+        assert!(!links(&[slot(0, 0, 4)], &[slot(0, 1, 4)]));
+        assert!(links(&[slot(0, 0, 4)], &[slot(0, 0, 2)]));
+        assert!(!links(&[slot(0, 0, 2)], &[slot(0, 0, 4)]));
     }
 
     #[test]
