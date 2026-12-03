@@ -19,10 +19,11 @@
 //   domain shaders: with a hull shader of the same domain whose control point
 //     and patch constant outputs link to their inputs, and a vertex shader
 //     feeding that hull shader (a generated one for DXBC otherwise), patch
-//     topology, depth only;
+//     topology, with a pixel shader their outputs feed (depth only without);
 //   mesh shaders (device with mesh shader support): alone, or with an
 //     amplification shader of the same payload size when they read one,
-//     depth only;
+//     with a pixel shader their vertex and primitive outputs feed (depth
+//     only without);
 //   compute: one pipeline each.
 // Pipelines are created on several threads (PSO creation is free-threaded and
 // the driver compiles in the calling thread). "try" lines are written before
@@ -481,6 +482,8 @@ struct MeshStream {
     Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> root;
     Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_SHADER_BYTECODE> as;
     Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
+    Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+    Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> targets;
     Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> raster;
     Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC> depth;
     Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> dsv;
@@ -504,6 +507,7 @@ struct Job {
     uint32_t shader;           // index of the shader this job settles
     int32_t partner = -1;      // pair, geometry, tessellation: vertex shader index; -2: generated feeder
     int32_t hull = -1;         // tessellation: hull shader index; mesh: amplification shader index
+    int32_t pixel = -1;        // tessellation, mesh: a pixel shader the last stage feeds; -1 depth only
 };
 
 struct Builder {
@@ -603,7 +607,8 @@ struct Builder {
             const Shader& s = shaders[i];
             signature(s.code, s.size, "ISGN", "ISG1", &inputs[i]);
             signature(s.code, s.size, "OSGN", "OSG1", &outputs[i]);
-            if (s.stage == TESSERA_STAGE_HS || s.stage == TESSERA_STAGE_DS)
+            // Patch constants (hull, domain); a mesh shader's primitive outputs.
+            if (s.stage == TESSERA_STAGE_HS || s.stage == TESSERA_STAGE_DS || s.stage == TESSERA_STAGE_MS)
                 signature(s.code, s.size, "PCSG", "PSG1", &patches[i]);
             binds[i] = bindings_of(s);
         }
@@ -628,6 +633,23 @@ struct Builder {
                                   ? -1 : partner(i, any_vertex, gs_partner_for);
             jobs.push_back({p == -1 ? Job::skip : Job::geometry, i, p});
         }
+        // The first pixel shader of the same kind a last geometry stage feeds,
+        // memoised by those outputs.
+        std::vector<uint32_t> pixel;
+        for (uint32_t i = 0; i < n; ++i)
+            if (shaders[i].stage == TESSERA_STAGE_PS) pixel.push_back(i);
+        std::unordered_map<std::string, int32_t> pixel_for;
+        auto pixel_fed = [&](uint32_t i, const std::vector<SigElem>& out) {
+            const std::string key = std::string(dxil(i) ? "L" : "B") + input_key(out);
+            if (auto it = pixel_for.find(key); it != pixel_for.end()) return it->second;
+            int32_t found = -1;
+            for (uint32_t p : pixel)
+                if (dxil(p) == dxil(i) && Warm::links(out, inputs[p])) {
+                    found = static_cast<int32_t>(p);
+                    break;
+                }
+            return pixel_for.emplace(key, found).first->second;
+        };
         // A domain shader that writes the position: the first hull shader of
         // its kind that links (same domain and control points, control point
         // and patch constant outputs covering its inputs) and has a vertex shader.
@@ -645,7 +667,7 @@ struct Builder {
                         continue;
                     const int32_t p = partner(h, any_vertex, gs_partner_for);
                     if (p == -1) continue;
-                    job = {Job::tessellation, i, p, static_cast<int32_t>(h)};
+                    job = {Job::tessellation, i, p, static_cast<int32_t>(h), pixel_fed(i, outputs[i])};
                     break;
                 }
             }
@@ -671,6 +693,11 @@ struct Builder {
                             break;
                         }
                 }
+            }
+            if (job.kind == Job::mesh) {
+                std::vector<SigElem> out = outputs[i];
+                out.insert(out.end(), patches[i].begin(), patches[i].end());
+                job.pixel = pixel_fed(i, out);
             }
             jobs.push_back(job);
         }
@@ -752,10 +779,17 @@ struct Builder {
     }
 
     // Depth only, with graphics()'s rasterizer and depth state.
-    HRESULT mesh(const Shader& ms, const Shader* as) {
+    HRESULT mesh(const Shader& ms, const Shader* as, const Shader* ps) {
         MeshStream d;
         d.ms.value = {ms.code, ms.size};
         if (as) d.as.value = {as->code, as->size};
+        if (ps) {
+            d.ps.value = {ps->code, ps->size};
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC g{};
+            targets(outputs[ps - shaders.data()], &g);
+            d.targets.value.NumRenderTargets = g.NumRenderTargets;
+            for (UINT i = 0; i < 8; ++i) d.targets.value.RTFormats[i] = g.RTVFormats[i];
+        }
         d.raster.value.FillMode = D3D12_FILL_MODE_SOLID;
         d.raster.value.CullMode = D3D12_CULL_MODE_BACK;
         d.raster.value.DepthClipEnable = TRUE;
@@ -776,12 +810,14 @@ struct Builder {
             Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
             return dev2->CreatePipelineState(&stream, IID_PPV_ARGS(&pso));
         };
-        if (!part(ms.code, ms.size, "RTS0").empty() || (as && !part(as->code, as->size, "RTS0").empty())) {
+        if (!part(ms.code, ms.size, "RTS0").empty() || (as && !part(as->code, as->size, "RTS0").empty()) ||
+            (ps && !part(ps->code, ps->size, "RTS0").empty())) {
             const HRESULT hr = create(nullptr);
             if (hr != E_INVALIDARG) return hr;
         }
         Bindings b = binds[&ms - shaders.data()];
         if (as) b = merged(b, binds[as - shaders.data()]);
+        if (ps) b = merged(b, binds[ps - shaders.data()]);
         return roots.build(dev, b, true, create);
     }
 
@@ -806,15 +842,17 @@ struct Builder {
             }
             case Job::tessellation: {
                 const Shader* hs = &shaders[job.hull];
+                const Shader* ps = job.pixel >= 0 ? &shaders[job.pixel] : nullptr;
                 if (job.partner >= 0) {
                     const Shader& v = shaders[job.partner];
-                    return graphics(job.partner, {v.code, v.size}, inputs[job.partner], nullptr, nullptr, hs, &s);
+                    return graphics(job.partner, {v.code, v.size}, inputs[job.partner], ps, nullptr, hs, &s);
                 }
                 ID3DBlob* vs = feeders.find(input_key(inputs[job.hull]))->second.Get();
-                return graphics(-1, {vs->GetBufferPointer(), vs->GetBufferSize()}, {}, nullptr, nullptr, hs, &s);
+                return graphics(-1, {vs->GetBufferPointer(), vs->GetBufferSize()}, {}, ps, nullptr, hs, &s);
             }
             case Job::mesh:
-                return mesh(s, job.hull >= 0 ? &shaders[job.hull] : nullptr);
+                return mesh(s, job.hull >= 0 ? &shaders[job.hull] : nullptr,
+                            job.pixel >= 0 ? &shaders[job.pixel] : nullptr);
             case Job::vertex:
                 return graphics(job.shader, {s.code, s.size}, inputs[job.shader], nullptr);
             case Job::compute: {
