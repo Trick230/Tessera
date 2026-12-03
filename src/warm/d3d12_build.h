@@ -159,7 +159,8 @@ bool decl_bindings(const Shader& s, Bindings* out) {
         const uint32_t token = word(at), op = token & 0x7FF;
         uint32_t len = (token >> 24) & 0x7F;
         if (op == 53 && at + 8 <= code.size()) len = word(at + 4);  // custom data
-        if (!len || at + size_t{len} * 4 > code.size()) break;
+        // A length in the next token (or a malformed one): the rest is unknown.
+        if (!len || at + size_t{len} * 4 > code.size()) return false;
         D3D12_DESCRIPTOR_RANGE_TYPE type;
         bool known = true;
         switch (op) {

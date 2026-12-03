@@ -325,7 +325,9 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
    from SPIR-V.
 1. Limiter: measure on real games (PresentMon head-to-head against RTSS, the NVIDIA limiter, Steam and
    Special K; `limiter_game_sleep` with Reflex, Anti-Lag 2, XeLL and with frame generation) before any
-   default changes. Not covered: frame generation groups not aligned to game frames.
+   default changes; the FSR 3.1 frame generation hold (at its prepare dispatch, before the frame's command
+   list is submitted, possibly on a render thread) is unmeasured. Not covered: frame generation groups not
+   aligned to game frames.
 2. U1 A/B in FF7R: base `ue_streaming` vs `ue_drs_off` vs `ue_rt_grow` (2 rounds), then `ue_pool_vram`,
    `ue_shaders_on_load`, `ue_load_limits`. Then decide whether `ue_streaming` and R1 become defaults for
    Unreal games (both measured as gains).
