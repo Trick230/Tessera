@@ -316,6 +316,103 @@ Result run_pipe(const Scenario& sc, bool sleep, int frames, uint64_t seed, const
     return {sum / lat.size(), pct(lat, 0.99), std::sqrt(sq / dev.size()), pct(dev, 0.99), misses, shorts,
             static_cast<int>(dev.size()), (last - first) * double(kFreq) / (out[last] - out[first])};
 }
+// Frame generation as the runtimes run it: the render thread hands each real
+// frame to the generator's own present thread (one frame queued at most) and
+// goes on; that thread makes fg - 1 generated frames (0.5 ms each) and
+// presents them, then the real one. So the limiter's holds block the present
+// thread, not the render thread. The game runs at cap / fg; latency counts to
+// the real frame's present; cadence is over every present.
+Result run_fg(const Scenario& sc, bool sleep, int frames, uint64_t seed, const void* chain, int fg) {
+    const int mode = tessera::limiter::kLowLatency;
+    g_rng = seed * 0x9E3779B97F4A7C15ull + 13;
+    tessera::limiter::reset();
+    g_now += 2 * kFreq;
+    const double interval_ms = 1000.0 / sc.fps;
+    const int rate = static_cast<int>(std::lround(sc.fps * 1000));
+    constexpr int64_t kNever = INT64_MAX;
+    std::vector<int64_t> input(frames), simdone(frames), take(frames), hand(frames), pick(frames, kNever),
+        shown(frames), render(frames), out;
+    out.reserve(static_cast<size_t>(frames) * fg);
+    std::vector<Kind> kind(frames);
+    double state = 0.55;
+    const int64_t t_begin = g_now;
+    int64_t free_r = t_begin, free_p = t_begin, tp_next = kNever;
+    int gF = 0, rF = 0, pF = 0, k = 0;  // next game frame, next frame to render, group being presented, its present
+    while (pF < frames) {
+        // Game thread: frame gF starts once gF - 1 is simulated and the render thread took gF - 2.
+        int64_t tg = kNever;
+        if (gF < frames && gF <= rF + 1)
+            tg = gF == 0 ? t_begin : std::max(simdone[gF - 1], gF >= 2 ? take[gF - 2] : t_begin);
+        // Render thread: takes rF once simulated, renders it, hands it over once
+        // the present thread picked the group before (one queued at most).
+        int64_t tr = kNever;
+        if (rF < gF && (rF == 0 || pick[rF - 1] != kNever)) {
+            take[rF] = std::max(free_r, simdone[rF]);
+            tr = std::max(take[rF] + render[rF], rF ? pick[rF - 1] : t_begin);
+        }
+        // Present thread: the next present of group pF once it is handed over.
+        int64_t tp = kNever;
+        if (pF < rF) {
+            if (k == 0) {
+                pick[pF] = std::max(free_p, hand[pF]);
+                tp = pick[pF] + (fg > 1 ? us(500) : 0);
+            } else {
+                tp = tp_next;
+            }
+        }
+        const int64_t t = std::min({tg, tr, tp});
+        if (t == tg) {
+            g_now = tg;
+            if (sleep) tessera::limiter::game_frame_start(rate, mode);
+            input[gF] = g_now;
+            const double w = sc.work(gF, kind[gF], state) * fg;  // simulation 40%, rendering 60%
+            simdone[gF] = g_now + static_cast<int64_t>(0.4 * w * kFreq / sc.fps);
+            render[gF] = static_cast<int64_t>(0.6 * w * kFreq / sc.fps);
+            ++gF;
+        } else if (t == tr) {
+            hand[rF] = tr;
+            free_r = tr;
+            ++rF;
+        } else {
+            g_now = tp;
+            tessera::limiter::before_present(chain, rate, mode, nullptr);
+            out.push_back(g_now);
+            g_now += us(150 + 100 * urand());
+            tessera::limiter::after_present(chain, rate, mode, nullptr);
+            if (++k == fg) {
+                shown[pF] = out.back();
+                free_p = g_now;
+                ++pF;
+                k = 0;
+            } else {
+                tp_next = g_now + (k + 1 < fg ? us(500) : 0);  // the next generated frame, or the real one
+            }
+        }
+    }
+    std::vector<double> lat, dev;
+    int misses = 0, shorts = 0;
+    const int warm = 60;
+    for (int i = warm; i < frames; ++i) {
+        const double l = (shown[i] - input[i]) * 1000.0 / kFreq;
+        const bool recovering = kind[i - 1] == kStutter || kind[i - 2] == kStutter || kind[i - 3] == kStutter;
+        if (kind[i] != kStutter) lat.push_back(l);
+        for (int j = 0; j < fg; ++j) {
+            const size_t o = static_cast<size_t>(i) * fg + j;
+            const double gap = (out[o] - out[o - 1]) * 1000.0 / kFreq;
+            if (kind[i] != kStutter) {
+                dev.push_back(std::fabs(gap - interval_ms));
+                if (gap > interval_ms * 1.1) ++misses;
+            }
+            if (recovering && gap < interval_ms * 0.9) ++shorts;
+        }
+    }
+    double sum = 0, sq = 0;
+    for (double l : lat) sum += l;
+    for (double d : dev) sq += d * d;
+    const size_t first = static_cast<size_t>(warm) * fg, last = out.size() - 1;
+    return {sum / lat.size(), pct(lat, 0.99), std::sqrt(sq / dev.size()), pct(dev, 0.99), misses, shorts,
+            static_cast<int>(dev.size()), (last - first) * double(kFreq) / (out[last] - out[first])};
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -359,14 +456,19 @@ int main(int argc, char** argv) {
                               {"pipetight60", 60, tight_work, nullptr},
                               {"fg120", 120, bench_work, nullptr},
                               {"fg240", 240, wander_work, nullptr},
-                              {"fg3x180", 180, bench_work, nullptr}};
+                              {"fg3x180", 180, bench_work, nullptr},
+                              {"fgq120", 120, bench_work, nullptr},
+                              {"fgq240", 240, wander_work, nullptr},
+                              {"fgq3x180", 180, bench_work, nullptr}};
     for (const Scenario& sc : pipes) {
-        const int fg = sc.name[0] != 'f' ? 1 : sc.name[2] == '3' ? 3 : 2;
+        const bool queued = sc.name[0] == 'f' && sc.name[2] == 'q';  // generator's own present thread
+        const int fg = sc.name[0] != 'f' ? 1 : sc.name[queued ? 3 : 2] == '3' ? 3 : 2;
         for (int v = 0; v < 2; ++v) {
             Result a{};
             int n = 0;
             for (int s = 0; s < seeds; ++s) {
-                const Result r = run_pipe(sc, v == 1, frames, s + 1, &chains[c++ % 64], fg);
+                const Result r = queued ? run_fg(sc, v == 1, frames, s + 1, &chains[c++ % 64], fg)
+                                        : run_pipe(sc, v == 1, frames, s + 1, &chains[c++ % 64], fg);
                 a.lat_mean += r.lat_mean / seeds;
                 a.lat_p99 += r.lat_p99 / seeds;
                 a.cad_rms += r.cad_rms / seeds;
