@@ -21,9 +21,18 @@ uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags);
 // With limiter_reflex, also the frame start of injected NVIDIA Reflex (even
 // without a cap).
 uint32_t pace_after_present(IDXGISwapChain* sc);
+// Vulkan swap chain facts for the vblank clock (limiter_vblank): `pending`
+// (optional) counts the chain's presents not yet on screen (-1 unknown;
+// called with `self`); `tearing`: immediate present mode.
+struct VkPacing {
+    void* self;
+    int (*pending)(void* self, const void* chain);
+    bool tearing;
+};
 // The same for a present path without DXGI (Vulkan): `chain` identifies the
 // swap chain; `gpu` is its GPU fence (used in limiter mode 1 with limiter_gpu).
-uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu = nullptr);
+uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu = nullptr,
+                                 const VkPacing* vk = nullptr);
 uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu = nullptr);
 // P1 (limiter_game_sleep): the game's own frame start on its game thread
 // (Reflex, Anti-Lag 2, XeLL, VK_NV_low_latency2): holds it for the limiter
