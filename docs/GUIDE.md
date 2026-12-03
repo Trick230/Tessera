@@ -206,6 +206,12 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
   5.8. The AES key is detected from the executable. If an Oodle-compressed build ships without a decoder,
   set `TESSERA_OODLE_DLL` to a trusted, compatible 64-bit Oodle DLL.
 - Unity: asset bundles, WebGL data archives (gzip, Brotli), APK assets, Vulkan modules (SMOL-V).
+- Godot: `.pck` packs beside the executable, embedded in it or appended to it (formats 1 to 4, Godot 3 and 4).
+  Encrypted packs and files are opened with the key found in the executable. The renderer the project
+  selects (`project.binary`: Forward+/Mobile on Vulkan or D3D12, Compatibility on OpenGL) sets the game's
+  API. Precompiled shaders exist only when the game was exported with the shader baker (Godot 4.5+,
+  `.godot/shader_cache`): their SPIR-V and DXIL are exported. Without it the game compiles from source while
+  playing, and the app says so.
 - Recompiled games: shaders embedded in the executable and disk caches, such as Unleashed Recompiled's
   Zstandard/SMOL-V libraries, Savage Wind's `SPZ1` files and Skate 3's per-user `nrhi_shaders` cache.
   For Unleashed Recompiled 1.0.3 (Windows x64),

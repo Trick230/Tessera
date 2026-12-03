@@ -33,7 +33,7 @@ Stutters come from shaders compiled the first time something appears, data loade
 | Area | State |
 | --- | --- |
 | App: library, detection, install/uninstall, session panel | Works |
-| Shader discovery and warming (Unreal, Unity, recompiled games, D3D11/D3D12/Vulkan bytecode) | Works; first-session stutter test still to do |
+| Shader discovery and warming (Unreal, Unity, Godot, recompiled games, D3D11/D3D12/Vulkan bytecode) | Works; first-session stutter test still to do |
 | D3D12 and Vulkan pipeline recording and offline replay | Works as a tool; game benefit not yet measured |
 | Frame limiter (D3D11, D3D12, Vulkan), process tweaks, frame latency (D3D11) | Works on a synthetic bench; game test still to do |
 | Unreal texture streaming profile | 47.8 / 51.5 → 59.8 FPS at a 60 cap; off by default |
