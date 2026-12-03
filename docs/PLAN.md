@@ -277,7 +277,12 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
 - Also (all off by default, simulated): GPU-completion hold when GPU-bound, fractional and automatic
   VRR caps, TPAUSE/MWAITX spin, vblank lock on fixed-refresh displays, RTSS OSD numbers, and the game
   thread's frame start held through its latency SDK (`limiter_game_sleep`: Reflex on D3D11/D3D12/Vulkan,
-  Anti-Lag 2, XeLL; without them, FSR 3.1 frame generation's prepare dispatch) with frame generation pairing (2x at 120: 41.7 -> 26.0 ms in the simulator).
+  Anti-Lag 2, XeLL; without them, FSR 3.1 frame generation's prepare dispatch) with frame generation pairing: each
+  game frame's target follows the group its presents actually land in (generator on its own present thread,
+  simulator: 2x at 120 41.7 -> 26.3 ms, 3x at 180 45.6 -> 29.4 ms). Scan line sync on fixed-refresh displays without
+  V-Sync (`limiter_vblank` with tearing presents; simulator: tear in the picture 96% -> 4.5% at 60 Hz, 1.9% at 144 Hz,
+  same latency) and injected NVIDIA Reflex low latency mode + boost for D3D11/D3D12 games without it
+  (`limiter_reflex`, unmeasured).
 - Compared by reading Special K, LatencyFleX, DXVK, gamescope, MangoHud and the AMD Anti-Lag 2 SDK
   (RTSS, NVIDIA, AMD and Intel limiters by their documentation). Tessera's edge today: p90 work
   prediction, adaptive margin, no catch-up after a stutter.
@@ -326,8 +331,9 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
 1. Limiter: measure on real games (PresentMon head-to-head against RTSS, the NVIDIA limiter, Steam and
    Special K; `limiter_game_sleep` with Reflex, Anti-Lag 2, XeLL and with frame generation) before any
    default changes; the FSR 3.1 frame generation hold (at its prepare dispatch, before the frame's command
-   list is submitted, possibly on a render thread) is unmeasured. Not covered: frame generation groups not
-   aligned to game frames.
+   list is submitted, possibly on a render thread) is unmeasured. Also unmeasured on hardware: scan line sync
+   (where the tear lands: `limiter_tearline_us`) and `limiter_reflex` (RTX 4060) against RTSS's S-Sync and
+   Reflex limiter.
 2. U1 A/B in FF7R: base `ue_streaming` vs `ue_drs_off` vs `ue_rt_grow` (2 rounds), then `ue_pool_vram`,
    `ue_shaders_on_load`, `ue_load_limits`. Then decide whether `ue_streaming` and R1 become defaults for
    Unreal games (both measured as gains).
