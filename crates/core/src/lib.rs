@@ -5,6 +5,7 @@
 pub mod anticheat;
 mod artdink;
 mod cri;
+mod godot;
 pub mod driver;
 pub mod engine;
 pub mod game;
