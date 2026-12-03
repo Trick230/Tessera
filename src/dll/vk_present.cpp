@@ -278,6 +278,7 @@ constexpr int32_t kStSemaphoreCreate = 9, kStFeatures2 = 1000059000, kStVulkan12
 constexpr int32_t kStTimelineFeatures = 1000207000, kStSemaphoreType = 1000207002, kStSemaphoreWait = 1000207004;
 constexpr int32_t kStPresentId = 1000294000, kStPresentIdFeatures = 1000294001, kStPresentWaitFeatures = 1000248000;
 constexpr int32_t kStSleepMode = 1000505000, kStSleepInfo = 1000505001, kStSwapchainLatency = 1000505007;
+constexpr int32_t kStPresentModeInfo = 1000275003;
 constexpr VkResult kTimeout = 2;
 constexpr int32_t kModeImmediate = 0, kModeFifo = 2, kModeFifoRelaxed = 3;
 constexpr uint32_t kApi11 = (1u << 22) | (1u << 12), kApi12 = (1u << 22) | (2u << 12);
@@ -389,6 +390,12 @@ struct VkSemaphoreWaitInfo {
     const uint64_t* pSemaphores;
     const uint64_t* pValues;
 };
+struct VkPresentModeInfo {  // VkSwapchainPresentModeInfoKHR
+    int32_t sType;
+    const void* pNext;
+    uint32_t swapchainCount;
+    const int32_t* pPresentModes;
+};
 struct VkPresentIdKHR {
     int32_t sType;
     const void* pNext;
@@ -418,6 +425,15 @@ using PFN_WaitForPresent = VkResult(VKAPI*)(VkHandle, VkSwapchainKHR, uint64_t, 
 
 std::atomic<uint32_t> g_inst_api{0};  // apiVersion of the last instance made, 0 unknown
 
+// limiter_vblank or limiter_reflex on (the ini read without starting the
+// session), and the layer on: creation wrappers do nothing otherwise.
+bool layer_on();
+bool wanted() {
+    tessera::config_load();
+    const tessera::Config& c = tessera::config();
+    return (c.limiter_vblank || c.limiter_reflex) && layer_on();
+}
+
 // A device given present wait or Reflex (functions straight from the driver,
 // never through the wrappers handed to the game).
 struct VkDev {
@@ -429,7 +445,9 @@ struct VkDev {
     PFN_DestroySemaphore destroy_sem = nullptr;
     uint64_t sem = 0;  // timeline signalled by vkLatencySleepNV
     std::atomic<uint64_t> sem_value{0};
-    std::atomic<bool> reflex_dead{false};  // a sleep that never signalled: Reflex off for the device
+    std::atomic<int> reflex_timeouts{0};  // sleeps in a row that did not signal in time
+    std::atomic<bool> reflex_dead{false};  // three of them: Reflex off for the device
+    bool game_ids = false;                 // present ids are the game's (it enables VK_KHR_present_id)
 };
 // A swap chain of such a device. Only its presenting thread writes the ids.
 struct VkChain {
@@ -506,10 +524,15 @@ bool vk_reflex_frame_start(VkChain* c) {
     const VkSemaphoreWaitInfo wait{kStSemaphoreWait, nullptr, 0, 1, &d->sem, &v};
     const VkResult r = d->wait_sem(d->device, &wait, 100000000ull);  // 100 ms
     if (r != kSuccess) {
-        d->reflex_dead.store(true, std::memory_order_relaxed);
-        tessera::logf("vulkan: reflex sleep did not signal (%d); reflex off for this device", r);
+        // A loading screen or a long hitch can hold one; three in a row is a
+        // driver that does not signal.
+        if (d->reflex_timeouts.fetch_add(1, std::memory_order_relaxed) + 1 >= 3) {
+            d->reflex_dead.store(true, std::memory_order_relaxed);
+            tessera::logf("vulkan: reflex sleep did not signal (%d) three times in a row; reflex off for this device", r);
+        }
         return false;
     }
+    d->reflex_timeouts.store(0, std::memory_order_relaxed);
     return true;
 }
 }  // namespace
@@ -534,11 +557,15 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
     AcquireSRWLockShared(&g_vk_lock);
     VkChain* vc = vk_chain(sc0);
     ReleaseSRWLockShared(&g_vk_lock);
-    const bool ids = vc && vc->dev->wait_present;
+    const bool ids = vc && vc->dev && vc->dev->wait_present;
     tessera::VkPacing vp{vc, nullptr, false};
     if (vc) {
-        vp.tearing = vc->mode == kModeImmediate;
-        if (ids && (vc->mode == kModeFifo || vc->mode == kModeFifoRelaxed)) vp.pending = vk_pending;
+        // VK_EXT/KHR_swapchain_maintenance1 can change the mode per present.
+        int32_t mode = vc->mode;
+        if (const auto* pm = reinterpret_cast<const VkPresentModeInfo*>(find_in(info->pNext, kStPresentModeInfo)))
+            if (pm->swapchainCount && pm->pPresentModes) mode = pm->pPresentModes[0];
+        vp.tearing = mode == kModeImmediate;
+        if (ids && (mode == kModeFifo || mode == kModeFifoRelaxed)) vp.pending = vk_pending;
     }
     ++t_depth;
     AcquireSRWLockExclusive(&g_ring_lock);
@@ -556,7 +583,7 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
         if (const auto* g = reinterpret_cast<const VkPresentIdKHR*>(find_in(info->pNext, kStPresentId))) {
             id = g->swapchainCount && g->pPresentIds ? g->pPresentIds[0] : 0;
             if (id > vc->next_id) vc->next_id = id;
-        } else if (info->swapchainCount <= 8) {
+        } else if (!vc->dev->game_ids && info->swapchainCount <= 8) {
             for (uint32_t i = 0; i < info->swapchainCount; ++i) id_list[i] = 0;
             id = id_list[0] = ++vc->next_id;
             pid = {kStPresentId, info->pNext, info->swapchainCount, id_list};
@@ -610,7 +637,11 @@ extern "C" void VKAPI Tessera_vkDestroyDevice(VkHandle device, const void* alloc
         AcquireSRWLockExclusive(&g_vk_lock);
         if (VkDev* d = vk_dev(device)) {
             for (VkChain& c : g_vk_chain)
-                if (c.dev == d) c = VkChain{};
+                if (c.dev == d) {
+                    VkSwapchainKHR cur = c.sc;
+                    g_vk_reflex_sc.compare_exchange_strong(cur, 0);
+                    c = VkChain{};
+                }
             if (d->sem && d->destroy_sem) d->destroy_sem(device, d->sem, nullptr);
             d->sem = 0;
             d->device = nullptr;
@@ -626,7 +657,7 @@ extern "C" void VKAPI Tessera_vkDestroyDevice(VkHandle device, const void* alloc
 
 extern "C" VkResult VKAPI Tessera_vkCreateInstance(const VkInstanceCreateInfo* ci, const void* alloc, VkHandle* out) {
     const auto fn = real<PFN_CreateInstance>(tessera::exports::kvkCreateInstance);
-    if (!fn) return kDeviceLost;
+    if (!fn) return -3;  // VK_ERROR_INITIALIZATION_FAILED
     const VkResult r = fn(ci, alloc, out);
     if (r == kSuccess && ci) {
         const uint32_t api = ci->pApplicationInfo ? ci->pApplicationInfo->apiVersion : 0;
@@ -638,13 +669,19 @@ extern "C" VkResult VKAPI Tessera_vkCreateInstance(const VkInstanceCreateInfo* c
 namespace {
 // What vkCreateDevice adds for one device.
 struct DevicePlan {
-    const char* ext[4];
+    const char* ext[5];
     int n_ext = 0;
+    void add(const char* name) {
+        for (int i = 0; i < n_ext; ++i)
+            if (!strcmp(ext[i], name)) return;
+        ext[n_ext++] = name;
+    }
     VkFeatureBool timeline{kStTimelineFeatures, nullptr, 1};
     VkFeatureBool present_id{kStPresentIdFeatures, nullptr, 1};
     VkFeatureBool present_wait{kStPresentWaitFeatures, nullptr, 1};
     bool add_timeline = false, add_present_id = false, add_present_wait = false;
     bool reflex = false, wait = false;
+    bool game_ids = false;  // the game enables VK_KHR_present_id itself: its ids only
 };
 
 bool plan_device(VkHandle phys, const VkDeviceCreateInfo* ci, DevicePlan& p) {
@@ -674,6 +711,11 @@ bool plan_device(VkHandle phys, const VkDeviceCreateInfo* ci, DevicePlan& p) {
         return false;
     };
     auto on = [&](const char* name) { return has_name(ci->ppEnabledExtensionNames, ci->enabledExtensionCount, name); };
+    // A device without swap chains (compute, video, a probe) presents nothing.
+    if (!on("VK_KHR_swapchain")) {
+        HeapFree(GetProcessHeap(), 0, list);
+        return false;
+    }
     const bool has_ll2 = has("VK_NV_low_latency2"), has_tl_ext = has("VK_KHR_timeline_semaphore");
     const bool has_id = has("VK_KHR_present_id"), has_wait = has("VK_KHR_present_wait");
     const bool game_ll2 = on("VK_NV_low_latency2");
@@ -689,7 +731,8 @@ bool plan_device(VkHandle phys, const VkDeviceCreateInfo* ci, DevicePlan& p) {
     HeapFree(GetProcessHeap(), 0, list);
 
     // Reflex: the extension, and timeline semaphores turned on.
-    if (cfg.limiter_reflex && has_ll2 && !game_ll2 && tl.value) {
+    // VK_NV_low_latency2 depends on VK_KHR_present_id as well.
+    if (cfg.limiter_reflex && has_ll2 && has_id && !game_ll2 && tl.value) {
         const auto* v12 = reinterpret_cast<const VkVulkan12Features*>(find_in(ci->pNext, kStVulkan12Features));
         const auto* gtl = reinterpret_cast<const VkFeatureBool*>(find_in(ci->pNext, kStTimelineFeatures));
         bool ok = true;
@@ -697,11 +740,12 @@ bool plan_device(VkHandle phys, const VkDeviceCreateInfo* ci, DevicePlan& p) {
         else if (gtl) ok = gtl->value != 0;
         else p.add_timeline = true;
         if (ok && eff < kApi12 && !on("VK_KHR_timeline_semaphore")) {
-            if (has_tl_ext) p.ext[p.n_ext++] = "VK_KHR_timeline_semaphore";
+            if (has_tl_ext) p.add("VK_KHR_timeline_semaphore");
             else ok = false;
         }
         if (ok) {
-            p.ext[p.n_ext++] = "VK_NV_low_latency2";
+            if (!on("VK_KHR_present_id")) p.add("VK_KHR_present_id");
+            p.add("VK_NV_low_latency2");
             p.reflex = true;
         } else {
             p.add_timeline = false;
@@ -709,7 +753,7 @@ bool plan_device(VkHandle phys, const VkDeviceCreateInfo* ci, DevicePlan& p) {
         }
     } else if (cfg.limiter_reflex) {
         tessera::logf(game_ll2 ? "vulkan: the game enables VK_NV_low_latency2 itself (it owns reflex)"
-                               : "vulkan: reflex not available (no VK_NV_low_latency2)");
+                               : "vulkan: reflex not available (no VK_NV_low_latency2 with VK_KHR_present_id)");
     }
     // Present wait: both extensions and both features.
     if (cfg.limiter_vblank && has_id && has_wait && id.value && wt.value) {
@@ -720,8 +764,9 @@ bool plan_device(VkHandle phys, const VkDeviceCreateInfo* ci, DevicePlan& p) {
         // extension without the feature structure has the feature off.
         const bool ok = (!gid || gid->value) && (!gwt || gwt->value) && !(id_on && !gid) && !(wait_on && !gwt);
         if (ok) {
-            if (!id_on) p.ext[p.n_ext++] = "VK_KHR_present_id";
-            if (!wait_on) p.ext[p.n_ext++] = "VK_KHR_present_wait";
+            if (!id_on) p.add("VK_KHR_present_id");
+            if (!wait_on) p.add("VK_KHR_present_wait");
+            p.game_ids = id_on;
             p.add_present_id = !gid;
             p.add_present_wait = !gwt;
             p.wait = true;
@@ -729,7 +774,7 @@ bool plan_device(VkHandle phys, const VkDeviceCreateInfo* ci, DevicePlan& p) {
             tessera::logf("vulkan: present wait left out (the game turns it off)");
         }
     } else if (cfg.limiter_vblank) {
-        tessera::logf("vulkan: present wait not available (vblank lock off; scan line sync still works)");
+        tessera::logf("vulkan: present wait not available (no vblank lock; scan line sync still works)");
     }
     return p.reflex || p.wait;
 }
@@ -753,6 +798,8 @@ void track_device(VkHandle device, const DevicePlan& p) {
         slot->sem = 0;
         slot->sem_value.store(0, std::memory_order_relaxed);
         slot->reflex_dead.store(false, std::memory_order_relaxed);
+        slot->reflex_timeouts.store(0, std::memory_order_relaxed);
+        slot->game_ids = p.game_ids;
         if (p.reflex) {
             const auto create = reinterpret_cast<PFN_CreateSemaphore>(get("vkCreateSemaphore"));
             auto wait = reinterpret_cast<PFN_WaitSemaphores>(get("vkWaitSemaphores"));
@@ -781,8 +828,7 @@ extern "C" VkResult VKAPI Tessera_vkCreateDevice(VkHandle phys, const VkDeviceCr
                                                  VkHandle* out) {
     const auto fn = real<PFN_CreateDevice>(tessera::exports::kvkCreateDevice);
     if (!fn) return kDeviceLost;
-    if (!ci || !out || !layer_on() || (!tessera::config().limiter_vblank && !tessera::config().limiter_reflex))
-        return fn(phys, ci, alloc, out);
+    if (!ci || !out || !wanted()) return fn(phys, ci, alloc, out);
     DevicePlan p;
     if (!plan_device(phys, ci, p)) return fn(phys, ci, alloc, out);
     const uint32_t n = ci->enabledExtensionCount + p.n_ext;
@@ -808,19 +854,29 @@ extern "C" VkResult VKAPI Tessera_vkCreateDevice(VkHandle phys, const VkDeviceCr
     return r;
 }
 
+// Every swap chain is recorded with limiter_vblank (its present mode tells
+// scan line sync apart), with present wait and Reflex when its device has
+// them. A swap chain the driver refuses with latency mode on is made again
+// without it.
 extern "C" VkResult VKAPI Tessera_vkCreateSwapchainKHR(VkHandle device, const VkSwapchainCreateInfoKHR* ci,
                                                        const void* alloc, VkSwapchainKHR* out) {
     const auto fn = real<PFN_CreateSwapchain>(tessera::exports::kvkCreateSwapchainKHR);
     if (!fn) return kDeviceLost;
+    if (!ci || !out || !wanted()) return fn(device, ci, alloc, out);
     AcquireSRWLockShared(&g_vk_lock);
     VkDev* d = vk_dev(device);
     ReleaseSRWLockShared(&g_vk_lock);
-    if (!d || !ci || !out) return fn(device, ci, alloc, out);
-    const bool reflex = d->set_sleep && !find_in(ci->pNext, kStSwapchainLatency);
+    if (!d && !tessera::config().limiter_vblank) return fn(device, ci, alloc, out);
+    bool reflex = d && d->set_sleep && !find_in(ci->pNext, kStSwapchainLatency);
     VkSwapchainLatencyCreateInfoNV latency{kStSwapchainLatency, ci->pNext, 1};
     VkSwapchainCreateInfoKHR mine = *ci;
     if (reflex) mine.pNext = &latency;
-    const VkResult r = fn(device, &mine, alloc, out);
+    VkResult r = fn(device, &mine, alloc, out);
+    if (r != kSuccess && reflex) {
+        tessera::logf("vulkan: swap chain refused with latency mode on (%d); made without reflex", r);
+        reflex = false;
+        r = fn(device, ci, alloc, out);
+    }
     if (r != kSuccess) return r;
     bool slept = false;
     if (reflex) {
