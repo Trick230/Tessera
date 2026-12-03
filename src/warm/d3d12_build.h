@@ -9,7 +9,7 @@
 //     (every RTS0 in its shaders and serialized root signatures found by the
 //     scan, most used first; the runtime rejects one that does not cover the
 //     shader's bindings before compiling anything), else one made from the
-//     shader's bindings (PSV0);
+//     shader's bindings (PSV0, RDEF, or the DXBC declarations when stripped);
 //   pixel shaders: paired with a game vertex shader whose outputs link to
 //     their inputs (DXBC ones get a generated vertex shader otherwise);
 //   vertex shaders not used by any pair: built alone (depth only);
@@ -137,6 +137,66 @@ bool rdef_bindings(std::span<const uint8_t> rdef, Bindings* out) {
     return true;
 }
 
+// DXBC declarations, for shaders whose reflection (RDEF) was stripped:
+// dcl_constantbuffer, dcl_sampler, dcl_resource(_raw, _structured) and
+// dcl_uav_*. Shader model 5.1 indexes them [id][lower][upper] and ends each
+// with its space; earlier models give the register alone, in space 0.
+bool decl_bindings(const Shader& s, Bindings* out) {
+    auto code = part(s.code, s.size, "SHEX");
+    if (code.empty()) code = part(s.code, s.size, "SHDR");
+    if (code.size() < 8) return false;
+    auto word = [&](size_t at) {
+        uint32_t w = 0;
+        memcpy(&w, code.data() + at, 4);
+        return w;
+    };
+    const uint32_t version = word(0);
+    const bool v51 = ((version >> 4) & 0xF) > 5 || (((version >> 4) & 0xF) == 5 && (version & 0xF) >= 1);
+    for (size_t at = 8; at + 4 <= code.size();) {
+        const uint32_t token = word(at), op = token & 0x7FF;
+        uint32_t len = (token >> 24) & 0x7F;
+        if (op == 53 && at + 8 <= code.size()) len = word(at + 4);  // custom data
+        if (!len || at + size_t{len} * 4 > code.size()) break;
+        D3D12_DESCRIPTOR_RANGE_TYPE type;
+        bool known = true;
+        switch (op) {
+            case 89: type = D3D12_DESCRIPTOR_RANGE_TYPE_CBV; break;
+            case 90: type = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER; break;
+            case 88: case 161: case 162: type = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; break;
+            case 156: case 157: case 158: type = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; break;
+            default: known = false;
+        }
+        if (known) {
+            const size_t end = at + size_t{len} * 4;
+            size_t p = at + 4;
+            for (uint32_t t = token; (t >> 31) && p < end; p += 4) t = word(p);  // extended opcode tokens
+            if (p + 4 > end) return false;
+            const uint32_t operand = word(p);
+            p += 4;
+            for (uint32_t t = operand; (t >> 31) && p < end; p += 4) t = word(p);  // extended operand tokens
+            const uint32_t dims = (operand >> 20) & 3;
+            // Every index must be an immediate 32-bit value.
+            for (uint32_t d = 0; d < dims; ++d)
+                if ((operand >> (22 + 3 * d)) & 7) return false;
+            if (p + 4ull * dims > end) return false;
+            Binding b{};
+            b.type = type;
+            if (v51) {
+                if (dims != 3 || end - 4 <= p + 8) return false;
+                b.lower = word(p + 4);
+                b.upper = word(p + 8);
+                b.space = word(end - 4);
+            } else {
+                if (!dims) return false;
+                b.lower = b.upper = word(p);
+            }
+            out->list.push_back(b);
+        }
+        at += size_t{len} * 4;
+    }
+    return true;
+}
+
 // Sorted, with overlapping or adjacent ranges of one type and space joined:
 // a root signature rejects overlapping ranges.
 void normalize(std::vector<Binding>* list) {
@@ -157,6 +217,7 @@ Bindings bindings_of(const Shader& s) {
     Bindings out;
     if (auto psv = part(s.code, s.size, "PSV0"); !psv.empty()) out.known = psv_bindings(psv, &out);
     else if (auto rdef = part(s.code, s.size, "RDEF"); !rdef.empty()) out.known = rdef_bindings(rdef, &out);
+    else out.known = decl_bindings(s, &out);
     if (auto sfi = part(s.code, s.size, "SFI0"); sfi.size() >= 8) {
         uint64_t flags = 0;
         memcpy(&flags, sfi.data(), 8);
