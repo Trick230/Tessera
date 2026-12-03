@@ -5,24 +5,440 @@
 #include "pacing.h"
 
 #include <windows.h>
+#include <d3d11_4.h>
+#include <d3d12.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cwchar>
 
 #include "config.h"
 #include "limiter.h"
 #include "log.h"
+#include "osd.h"
 
 namespace tessera {
-uint32_t pace_before_present_any(const void* chain) {
-    const int fps = config().fps_limit;
-    return fps > 0 ? limiter::before_present(chain, fps, config().limiter_mode) : 0;
+namespace {
+// GPU completion per swap chain (limiter mode 1): a fence of our own,
+// signalled on the game's queue once per frame of the paced chain, before the
+// alignment wait (D3D11 also flushes there, so the GPU starts the frame while
+// the present waits). The state lives in private data the swap chain holds:
+// its last Release (swap chain destroyed) frees the fence, so a removed or
+// recreated device is never kept alive past its swap chain.
+// {3b8e6d21-7c4f-4a95-9e0d-1f6a2c8b5e73}
+constexpr GUID kPacingGuid = {0x3b8e6d21, 0x7c4f, 0x4a95, {0x9e, 0x0d, 0x1f, 0x6a, 0x2c, 0x8b, 0x5e, 0x73}};
+
+struct ChainFence : IUnknown {
+    std::atomic<IDXGISwapChain*> sc{nullptr};  // owner; null when the slot is free
+    std::atomic<long> refs{0};
+    // Not owned: the swap chain holds its device (D3D11) or queue (D3D12).
+    ID3D11Device* dev11 = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    // Owned, made on the first submit (only for the paced chain).
+    ID3D11DeviceContext4* ctx = nullptr;
+    ID3D11Fence* f11 = nullptr;
+    ID3D12Fence* f12 = nullptr;
+    HANDLE event = nullptr;
+    uint64_t value = 0;
+    bool made = false;
+    bool unsupported = false;  // no fence: the limiter runs without GPU feedback
+    limiter::GpuFence api{};
+
+    void free_fence() {
+        if (ctx) ctx->Release();
+        if (f11) f11->Release();
+        if (f12) f12->Release();
+        if (event) CloseHandle(event);
+        ctx = nullptr;
+        f11 = nullptr;
+        f12 = nullptr;
+        event = nullptr;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        if (!out) return E_POINTER;
+        if (id != __uuidof(IUnknown)) {
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        *out = static_cast<IUnknown*>(this);
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const long n = --refs;
+        if (n == 0) {
+            free_fence();
+            sc.store(nullptr, std::memory_order_release);
+        }
+        return static_cast<ULONG>(n);
+    }
+};
+constexpr int kChains = 16;  // live swap chains with a fence; more run without GPU feedback
+ChainFence g_chains[kChains];
+SRWLOCK g_chains_lock = SRWLOCK_INIT;  // claims only; lookups are lock-free
+
+ChainFence* chain_fence(IDXGISwapChain* sc) {
+    for (ChainFence& c : g_chains)
+        if (c.sc.load(std::memory_order_acquire) == sc) return c.unsupported ? nullptr : &c;
+    return nullptr;
 }
 
-uint32_t pace_after_present_any(const void* chain) {
-    const int fps = config().fps_limit;
-    return fps > 0 ? limiter::after_present(chain, fps, config().limiter_mode) : 0;
+uint64_t completed(const ChainFence& f) {
+    return f.f11 ? f.f11->GetCompletedValue() : f.f12 ? f.f12->GetCompletedValue() : UINT64_MAX;
+}
+// A removed device reports UINT64_MAX: always done, the limiter stops holding.
+bool fence_done(void* self, uint64_t v) { return completed(*static_cast<ChainFence*>(self)) >= v; }
+bool fence_wait(void* self, uint64_t v, uint32_t timeout_ms) {
+    ChainFence& f = *static_cast<ChainFence*>(self);
+    const ULONGLONG end = GetTickCount64() + timeout_ms;
+    while (completed(f) < v) {  // the event may be left signalled by an earlier, timed out wait
+        const ULONGLONG now = GetTickCount64();
+        const HRESULT hr =
+            f.f11 ? f.f11->SetEventOnCompletion(v, f.event) : f.f12->SetEventOnCompletion(v, f.event);
+        if (now >= end || FAILED(hr) || WaitForSingleObject(f.event, static_cast<DWORD>(end - now)) != WAIT_OBJECT_0)
+            return completed(f) >= v;
+    }
+    return true;
 }
 
-uint32_t pace_before_present(IDXGISwapChain* sc) { return pace_before_present_any(sc); }
-uint32_t pace_after_present(IDXGISwapChain* sc) { return pace_after_present_any(sc); }
+// The fence of the chain, made once (D3D11 needs Windows 10 1703+).
+bool fence_make(ChainFence& f) {
+    f.made = true;
+    f.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (f.event && f.queue) {
+        ID3D12Device* d = nullptr;
+        if (SUCCEEDED(f.queue->GetDevice(IID_PPV_ARGS(&d)))) {
+            if (FAILED(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f.f12)))) f.f12 = nullptr;
+            d->Release();
+        }
+    } else if (f.event && f.dev11) {
+        ID3D11Device5* d5 = nullptr;
+        if (SUCCEEDED(f.dev11->QueryInterface(IID_PPV_ARGS(&d5)))) {
+            ID3D11DeviceContext* ctx = nullptr;
+            d5->GetImmediateContext(&ctx);
+            if (ctx && SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&f.ctx))) &&
+                FAILED(d5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&f.f11))))
+                f.f11 = nullptr;
+            if (ctx) ctx->Release();
+            d5->Release();
+        }
+    }
+    const bool ok = f.f11 || f.f12;
+    if (!ok) {
+        f.free_fence();
+        f.unsupported = true;
+    }
+    logf("limiter GPU feedback: %s", !ok ? "unavailable" : f.f12 ? "D3D12 fence" : "D3D11 fence");
+    return ok;
+}
+
+// limiter::GpuFence::submit, under the limiter's lock on the presenting thread.
+void fence_submit(void* self) {
+    ChainFence& f = *static_cast<ChainFence*>(self);
+    if (!f.made && !fence_make(f)) return;
+    if (f.unsupported) return;
+    const uint64_t v = f.value + 1;
+    const HRESULT hr = f.f12 ? f.queue->Signal(f.f12, v) : f.ctx->Signal(f.f11, v);
+    if (SUCCEEDED(hr)) {
+        f.value = v;
+        f.api.value = v;
+    }
+    if (f.ctx) f.ctx->Flush();  // the frame's commands to the GPU now, not after the wait
+}
+
+bool gpu_feedback() { return config().limiter_gpu && config().limiter_mode == limiter::kLowLatency; }
+
+// ---- The paced chain's display: refresh rate (fps_limit=auto) and vertical
+// blank clock (limiter_vblank). Looked up for the paced chain only, every
+// kDisplayCheck presents (window moved to another monitor); the display mode
+// every fifth time (refresh rate changed). The exact rate and the signal
+// timing come from the display configuration, which can take milliseconds:
+// only read when the monitor or its mode changed.
+constexpr int kDisplayCheck = 120;
+
+// gdi32's D3DKMT calls (d3dkmthk.h is not part of the plain SDK headers).
+struct KmtOpenFromHdc {
+    HDC hdc;
+    UINT adapter;
+    LUID luid;
+    UINT source;
+};
+struct KmtGetScanLine {
+    UINT adapter;
+    UINT source;
+    BOOLEAN in_vblank;
+    UINT scan_line;
+};
+struct KmtClose {
+    UINT adapter;
+};
+using PFN_KmtOpen = LONG(APIENTRY*)(KmtOpenFromHdc*);
+using PFN_KmtScanLine = LONG(APIENTRY*)(KmtGetScanLine*);
+using PFN_KmtClose = LONG(APIENTRY*)(KmtClose*);
+std::atomic<PFN_KmtScanLine> g_kmt_scan{nullptr};
+
+struct DisplayInfo {
+    HMONITOR mon = nullptr;
+    int refresh_mhz = 0;  // exact when from the display configuration, 0 unknown
+    DWORD mode_hz = 0;    // dmDisplayFrequency last read (Windows truncates 59.94 to 59)
+    int total_lines = 0, active_lines = 0;  // video signal, 0 unknown
+    UINT adapter = 0, source = 0;           // D3DKMT adapter and VidPN source, 0 none
+};
+// Published by the one thread that wins g_display_busy; readers copy a slot.
+// Four slots: a reader never sees one rewritten under it (monitor changes are rare).
+DisplayInfo g_display[4];
+std::atomic<int> g_display_at{-1};
+std::atomic<bool> g_display_busy{false};
+std::atomic<int> g_display_count{0};
+std::atomic<int> g_auto_rate{0};
+
+DWORD mode_hz(const MONITORINFOEXW& mi) {
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    return EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) ? dm.dmDisplayFrequency : 0;
+}
+
+// Refresh rate and signal timing of `mon` from the display configuration,
+// else the whole hertz of its display mode.
+void read_display(HMONITOR mon, const MONITORINFOEXW& mi, DisplayInfo& d) {
+    d.mon = mon;
+    d.mode_hz = mode_hz(mi);
+    d.refresh_mhz = d.mode_hz > 1 ? static_cast<int>(d.mode_hz) * 1000 : 0;
+    UINT32 np = 0, nm = 0;
+    DISPLAYCONFIG_PATH_INFO paths[16];
+    DISPLAYCONFIG_MODE_INFO modes[32];
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS || np > 16 || nm > 32 ||
+        QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths, &nm, modes, nullptr) != ERROR_SUCCESS)
+        return;
+    for (UINT32 i = 0; i < np; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
+        src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = sizeof(src);
+        src.header.adapterId = paths[i].sourceInfo.adapterId;
+        src.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS || wcscmp(src.viewGdiDeviceName, mi.szDevice))
+            continue;
+        DISPLAYCONFIG_RATIONAL r = paths[i].targetInfo.refreshRate;
+        const UINT32 m = paths[i].targetInfo.modeInfoIdx;
+        if (m < nm && modes[m].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+            const DISPLAYCONFIG_VIDEO_SIGNAL_INFO& v = modes[m].targetMode.targetVideoSignalInfo;
+            if (v.vSyncFreq.Numerator && v.vSyncFreq.Denominator) r = v.vSyncFreq;
+            d.total_lines = static_cast<int>(v.totalSize.cy);
+            d.active_lines = static_cast<int>(v.activeSize.cy);
+        }
+        if (r.Numerator && r.Denominator) {
+            const uint64_t mhz = static_cast<uint64_t>(r.Numerator) * 1000 / r.Denominator;
+            if (mhz >= 20000 && mhz <= 1000000) d.refresh_mhz = static_cast<int>(mhz);
+        }
+        return;
+    }
+}
+
+// The D3DKMT adapter and VidPN source of `mi`'s display, for scan line reads.
+void open_scanout(const MONITORINFOEXW& mi, DisplayInfo& d) {
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
+    const auto open = gdi ? reinterpret_cast<PFN_KmtOpen>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromHdc")) : nullptr;
+    const auto scan = gdi ? reinterpret_cast<PFN_KmtScanLine>(GetProcAddress(gdi, "D3DKMTGetScanLine")) : nullptr;
+    if (!open || !scan) return;
+    HDC dc = CreateDCW(nullptr, mi.szDevice, nullptr, nullptr);
+    if (!dc) return;
+    KmtOpenFromHdc o{};
+    o.hdc = dc;
+    if (open(&o) == 0) {
+        d.adapter = o.adapter;
+        d.source = o.source;
+        g_kmt_scan.store(scan, std::memory_order_release);
+    }
+    DeleteDC(dc);
+}
+
+void close_scanout(DisplayInfo& d) {
+    if (!d.adapter) return;
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    const auto close = gdi ? reinterpret_cast<PFN_KmtClose>(GetProcAddress(gdi, "D3DKMTCloseAdapter")) : nullptr;
+    KmtClose c{d.adapter};
+    if (close) close(&c);
+    d.adapter = 0;
+}
+
+void display_update(HWND hwnd, bool full) {
+    if (g_display_busy.exchange(true, std::memory_order_acquire)) return;
+    if (!hwnd) {  // Vulkan: the game's window when it has the focus
+        HWND fg = GetForegroundWindow();
+        DWORD pid = 0;
+        if (fg) GetWindowThreadProcessId(fg, &pid);
+        hwnd = pid == GetCurrentProcessId() ? fg : nullptr;
+    }
+    const int at = g_display_at.load(std::memory_order_relaxed);
+    const DisplayInfo* cur = at >= 0 ? &g_display[at] : nullptr;
+    HMONITOR mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY)
+                        : cur ? cur->mon : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    // Same monitor: re-read only when its mode changed (compared with the
+    // mode's own whole hertz, as Windows reports it).
+    if (mon && GetMonitorInfoW(mon, &mi) && (!cur || mon != cur->mon || (full && mode_hz(mi) != cur->mode_hz))) {
+        const int next = (at + 1) % 4;
+        DisplayInfo& d = g_display[next];
+        close_scanout(d);  // the slot written four changes ago
+        d = DisplayInfo{};
+        read_display(mon, mi, d);
+        if (config().limiter_vblank) open_scanout(mi, d);
+        g_display_at.store(next, std::memory_order_release);
+        const int64_t r = d.refresh_mhz > 0 ? d.refresh_mhz : 60000;  // unknown: 60 Hz
+        const int rate = static_cast<int>(std::max<int64_t>(20000, r - r * r / 3600000));
+        if (config().fps_auto) {
+            g_auto_rate.store(rate, std::memory_order_relaxed);
+            logf("limiter: auto cap %d.%03d fps (refresh %d.%03d Hz%s)", rate / 1000, rate % 1000,
+                 static_cast<int>(r / 1000), static_cast<int>(r % 1000), d.refresh_mhz > 0 ? "" : ", unknown");
+        }
+        if (config().limiter_vblank)
+            logf("limiter: vblank clock %s (refresh %d.%03d Hz, %d of %d lines)",
+                 d.adapter && d.total_lines > d.active_lines && d.active_lines > 0 ? "ok" : "unavailable",
+                 static_cast<int>(r / 1000), static_cast<int>(r % 1000), d.active_lines, d.total_lines);
+    } else if (!cur && config().fps_auto && !g_auto_rate.load(std::memory_order_relaxed)) {
+        // No monitor yet: cap as for 60 Hz until one is found.
+        g_auto_rate.store(59000, std::memory_order_relaxed);
+        logf("limiter: auto cap 59.000 fps (no monitor info yet)");
+    }
+    g_display_busy.store(false, std::memory_order_release);
+}
+
+// Called for every present; looks the display up only for the paced chain
+// (or before any), every kDisplayCheck presents.
+void track_display(const void* chain, HWND hwnd_or_null, IDXGISwapChain* sc) {
+    if (!config().fps_auto && !config().limiter_vblank) return;
+    const void* p = limiter::primary();
+    if (p && p != chain) return;
+    const int n = g_display_count.fetch_add(1, std::memory_order_relaxed);
+    // No display yet (monitor info failed): retry more often, not every present.
+    if (n % (g_display_at.load(std::memory_order_relaxed) >= 0 ? kDisplayCheck : 30)) return;
+    HWND hwnd = hwnd_or_null;
+    DXGI_SWAP_CHAIN_DESC d;
+    if (!hwnd && sc && SUCCEEDED(sc->GetDesc(&d))) hwnd = d.OutputWindow;
+    display_update(hwnd, n % (5 * kDisplayCheck) == 0);
+}
+
+// limiter::VblankClock over the scan line: the start of the last vertical
+// blank is now minus the lines scanned since, at total lines per refresh.
+const int64_t g_qpc_freq = [] {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return f.QuadPart;
+}();
+bool vb_sample(void*, int64_t* vblank, int64_t* period) {
+    const int at = g_display_at.load(std::memory_order_acquire);
+    const PFN_KmtScanLine scan = g_kmt_scan.load(std::memory_order_acquire);
+    if (at < 0 || !scan) return false;
+    const DisplayInfo d = g_display[at];
+    if (!d.adapter || d.refresh_mhz <= 0 || d.active_lines <= 0 || d.total_lines <= d.active_lines) return false;
+    KmtGetScanLine s{d.adapter, d.source, 0, 0};
+    if (scan(&s) != 0) return false;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    const int64_t per = g_qpc_freq * 1000 / d.refresh_mhz;
+    int64_t lines;  // since the blank started (the line after the last active one)
+    if (s.in_vblank) {
+        if (s.scan_line < static_cast<UINT>(d.active_lines)) return false;  // some drivers report 0 in the blank
+        lines = s.scan_line - d.active_lines;
+    } else {
+        if (s.scan_line >= static_cast<UINT>(d.active_lines)) return false;
+        lines = s.scan_line + (d.total_lines - d.active_lines);
+    }
+    *vblank = now.QuadPart - lines * per / d.total_lines;
+    *period = per;
+    return true;
+}
+// Presents of the DXGI chain still waiting for a blank (frame statistics:
+// flip model or full screen), -1 unknown. Only DXGI chains get this clock.
+int vb_pending(void*, const void* chain) {
+    auto* sc = static_cast<IDXGISwapChain*>(const_cast<void*>(chain));
+    UINT last = 0;
+    DXGI_FRAME_STATISTICS st{};
+    if (FAILED(sc->GetLastPresentCount(&last)) || FAILED(sc->GetFrameStatistics(&st))) return -1;
+    return last > st.PresentCount ? static_cast<int>(last - st.PresentCount) : 0;
+}
+const limiter::VblankClock g_vblank_clock{nullptr, vb_sample, vb_pending};
+
+// The cap in millihertz (0 = off).
+int cap_mhz() { return config().fps_auto ? g_auto_rate.load(std::memory_order_relaxed) : config().fps_limit_mhz; }
+}  // namespace
+
+void pace_game_frame_start() {
+    if (!config().limiter_game_sleep) return;
+    const int rate = cap_mhz();
+    if (rate > 0) limiter::game_frame_start(rate, config().limiter_mode);
+}
+
+// Vulkan: no vblank clock (no frame statistics to see a missed blank).
+uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu) {
+    track_display(chain, nullptr, nullptr);
+    const int rate = cap_mhz();
+    if (!gpu_feedback()) gpu = nullptr;
+    const uint32_t waited = rate > 0 ? limiter::before_present(chain, rate, config().limiter_mode, gpu) : 0;
+    if (rate > 0) osd_present(chain, waited);
+    return waited;
+}
+
+uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu) {
+    const int rate = cap_mhz();
+    if (!gpu_feedback()) gpu = nullptr;
+    return rate > 0 ? limiter::after_present(chain, rate, config().limiter_mode, gpu) : 0;
+}
+
+
+// D3D11/D3D12: with the swap chain's GPU fence (limiter mode 1) and, with
+// limiter_vblank, the display's vblank clock.
+uint32_t pace_before_present(IDXGISwapChain* sc) {
+    track_display(sc, nullptr, sc);
+    const int rate = cap_mhz();
+    if (rate <= 0) return 0;
+    const limiter::VblankClock* vb = nullptr;
+    if (config().limiter_vblank) {
+        limiter::set_vblank_lead(config().limiter_vblank_lead_us);
+        vb = &g_vblank_clock;
+    }
+    ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
+    const uint32_t waited = limiter::before_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr, vb);
+    osd_present(sc, waited);
+    return waited;
+}
+
+uint32_t pace_after_present(IDXGISwapChain* sc) {
+    const int rate = cap_mhz();
+    if (rate <= 0) return 0;
+    ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
+    return limiter::after_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr);
+}
+
+void pacing_track(IDXGISwapChain* sc, IUnknown* dev) {
+    if (!sc || !dev) return;
+    ID3D12CommandQueue* q = nullptr;
+    ID3D11Device* d = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&q)))) q->Release();  // kept raw: the swap chain holds it
+    else if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&d)))) d->Release();
+    if (!q && !d) return;  // D3D10 and others: no fence
+    // A new swap chain at the address of the paced one: its GPU history is not ours.
+    if (limiter::primary() == sc) limiter::reset();
+    AcquireSRWLockExclusive(&g_chains_lock);
+    bool tracked = false;  // nested creation (one factory call inside another)
+    for (const ChainFence& c : g_chains) tracked = tracked || c.sc.load(std::memory_order_acquire) == sc;
+    for (ChainFence& c : g_chains) {
+        if (tracked) break;
+        if (c.sc.load(std::memory_order_acquire) || c.refs.load()) continue;
+        c.dev11 = d;
+        c.queue = q;
+        c.value = 0;
+        c.made = c.unsupported = false;
+        c.api = {&c, 0, fence_done, fence_wait, fence_submit};
+        c.sc.store(sc, std::memory_order_release);
+        if (FAILED(sc->SetPrivateDataInterface(kPacingGuid, &c))) c.sc.store(nullptr, std::memory_order_release);
+        break;
+    }
+    ReleaseSRWLockExclusive(&g_chains_lock);
+}
 
 void pacing_on_swapchain(IDXGISwapChain* sc) {
     const int n = config().max_frame_latency;

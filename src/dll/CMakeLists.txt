@@ -29,6 +29,7 @@ set(layer_sources
   process.cpp
   pacing.cpp
   limiter.cpp
+  osd.cpp
   prediction.cpp
   memory.cpp
   mip_feedback.cpp

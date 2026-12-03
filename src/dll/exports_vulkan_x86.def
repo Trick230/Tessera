@@ -139,7 +139,7 @@ EXPORTS
     vkDestroyDescriptorPool=stub_vkDestroyDescriptorPool @137
     vkDestroyDescriptorSetLayout=stub_vkDestroyDescriptorSetLayout @138
     vkDestroyDescriptorUpdateTemplate=stub_vkDestroyDescriptorUpdateTemplate @139
-    vkDestroyDevice=stub_vkDestroyDevice @140
+    vkDestroyDevice=_Tessera_vkDestroyDevice@8 @140
     vkDestroyEvent=stub_vkDestroyEvent @141
     vkDestroyFence=stub_vkDestroyFence @142
     vkDestroyFramebuffer=stub_vkDestroyFramebuffer @143
@@ -186,8 +186,8 @@ EXPORTS
     vkGetDeviceMemoryCommitment=stub_vkGetDeviceMemoryCommitment @184
     vkGetDeviceMemoryOpaqueCaptureAddress=stub_vkGetDeviceMemoryOpaqueCaptureAddress @185
     vkGetDeviceProcAddr=_Tessera_vkGetDeviceProcAddr@8 @186
-    vkGetDeviceQueue=stub_vkGetDeviceQueue @188
-    vkGetDeviceQueue2=stub_vkGetDeviceQueue2 @187
+    vkGetDeviceQueue=_Tessera_vkGetDeviceQueue@16 @188
+    vkGetDeviceQueue2=_Tessera_vkGetDeviceQueue2@12 @187
     vkGetDisplayModeProperties2KHR=stub_vkGetDisplayModeProperties2KHR @189
     vkGetDisplayModePropertiesKHR=stub_vkGetDisplayModePropertiesKHR @190
     vkGetDisplayPlaneCapabilities2KHR=stub_vkGetDisplayPlaneCapabilities2KHR @191
