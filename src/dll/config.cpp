@@ -46,6 +46,7 @@ BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
     }
     c.limiter_mode = clamp_int(get(L"limiter_mode", 1), 0, 2);
     c.limiter_gpu = get(L"limiter_gpu", 1) != 0;
+    c.limiter_reflex = get(L"limiter_reflex", 0) != 0;
     c.limiter_vblank = get(L"limiter_vblank", 0) != 0;
     c.rtss_osd = get(L"rtss_osd", 0) != 0;
     c.limiter_game_sleep = get(L"limiter_game_sleep", 0) != 0;
@@ -85,11 +86,11 @@ void config_load() { InitOnceExecuteOnce(&g_once, load_once, nullptr, nullptr); 
 
 void config_log() {
     const Config& c = g_config;
-    logf("config: process %d priority %d residency %d fps_limit %d.%03d%s limiter_mode %d limiter_gpu %d limiter_vblank %d (lead %d us, tear line %d us) rtss_osd %d limiter_game_sleep %d max_frame_latency %d "
+    logf("config: process %d priority %d residency %d fps_limit %d.%03d%s limiter_mode %d limiter_gpu %d limiter_reflex %d limiter_vblank %d (lead %d us, tear line %d us) rtss_osd %d limiter_game_sleep %d max_frame_latency %d "
          "vram_budget_mb %d "
          "flip_model %d workset %d mip_residency %d mip_ram_mb %d mip_force_evict %d rt_recycle %d ue_cvars %d "
          "present_cpu_sets %d texture_dedup %d stream_io %d mip_prediction %d mip_streaming %d mip_feedback %d texture_quality %d",
-         c.process, c.priority, c.residency, c.fps_limit_mhz / 1000, c.fps_limit_mhz % 1000, c.fps_auto ? " (auto)" : "", c.limiter_mode, c.limiter_gpu, c.limiter_vblank, c.limiter_vblank_lead_us, c.limiter_tearline_us, c.rtss_osd, c.limiter_game_sleep, c.max_frame_latency, c.vram_budget_mb,
+         c.process, c.priority, c.residency, c.fps_limit_mhz / 1000, c.fps_limit_mhz % 1000, c.fps_auto ? " (auto)" : "", c.limiter_mode, c.limiter_gpu, c.limiter_reflex, c.limiter_vblank, c.limiter_vblank_lead_us, c.limiter_tearline_us, c.rtss_osd, c.limiter_game_sleep, c.max_frame_latency, c.vram_budget_mb,
          c.flip_model, c.workset, c.mip_residency, c.mip_ram_mb, c.mip_force_evict, c.rt_recycle, c.ue_cvars,
          c.present_cpu_sets, c.texture_dedup, c.stream_io, c.mip_prediction, c.mip_streaming, c.mip_feedback, c.texture_quality);
 }

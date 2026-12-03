@@ -12,6 +12,9 @@
 //       for the limiter (limiter_game_sleep), after the driver's own sleep;
 //       NvAPI_D3D_SetLatencyMarker's SIMULATION_START stands in for it when
 //       the game sends markers without sleeping (Reflex off in its menu).
+//       limiter_reflex: Reflex turned on for a game without it (our own calls
+//       go to NVAPI directly, never through these wrappers); a game seen
+//       calling NvAPI_D3D_SetSleepMode or NvAPI_D3D_Sleep owns it.
 #include "nvapi.h"
 
 #include <windows.h>
@@ -48,6 +51,26 @@ std::atomic<D3DSleep> g_d3d_sleep{nullptr};
 constexpr unsigned kD3DSetLatencyMarker = 0xD9984C05;
 using D3DMarker = NvStatus(__cdecl*)(void*, void*);
 std::atomic<D3DMarker> g_d3d_marker{nullptr};
+
+// NvAPI_D3D_SetSleepMode(IUnknown* device, NV_SET_SLEEP_MODE_PARAMS*).
+constexpr unsigned kD3DSetSleepMode = 0xAC1CA9E0;
+constexpr unsigned kInitialize = 0x0150E828;  // NvAPI_Initialize()
+using D3DSetSleepMode = NvStatus(__cdecl*)(void*, void*);
+using Initialize = NvStatus(__cdecl*)();
+std::atomic<D3DSetSleepMode> g_d3d_set_sleep{nullptr};  // the game's, chained
+std::atomic<bool> g_game_reflex{false};
+// NV_SET_SLEEP_MODE_PARAMS_V1.
+struct SleepModeParams {
+    uint32_t version;
+    uint8_t low_latency;
+    uint8_t boost;
+    uint32_t min_interval_us;
+    uint8_t use_markers;
+    uint8_t reserved[31];
+};
+static_assert(sizeof(SleepModeParams) == 44, "NV_SET_SLEEP_MODE_PARAMS_V1");
+// Ours, resolved straight from NVAPI (not the wrappers handed to the game).
+std::atomic<D3DSleep> g_own_sleep{nullptr};
 
 GetProc g_get_proc = nullptr;  // written once in DllMain, before the patch
 std::atomic<QueryInterface> g_qi{nullptr};
@@ -102,10 +125,16 @@ NvStatus __cdecl hk_get_memory_info_ex(void* gpu, uint64_t* info) {
 }
 
 NvStatus __cdecl hk_d3d_sleep(void* dev) {
+    g_game_reflex.store(true, std::memory_order_relaxed);
     VendorSleep call;
     const NvStatus st = g_d3d_sleep.load(std::memory_order_relaxed)(dev);
     if (call.outermost()) pace_game_frame_start();
     return st;
+}
+
+NvStatus __cdecl hk_d3d_set_sleep_mode(void* dev, void* params) {
+    if (!g_game_reflex.exchange(true, std::memory_order_relaxed)) logf("reflex: the game sets its own sleep mode");
+    return g_d3d_set_sleep.load(std::memory_order_relaxed)(dev, params);
 }
 
 NvStatus __cdecl hk_d3d_marker(void* dev, void* params) {
@@ -132,6 +161,12 @@ void* __cdecl hk_query_interface(unsigned id) {
         g_d3d_sleep.compare_exchange_strong(expected, reinterpret_cast<D3DSleep>(p));
         if (g_d3d_sleep.load(std::memory_order_relaxed) != reinterpret_cast<D3DSleep>(p)) return p;
         return reinterpret_cast<void*>(&hk_d3d_sleep);
+    }
+    if (id == kD3DSetSleepMode) {
+        D3DSetSleepMode expected = nullptr;
+        g_d3d_set_sleep.compare_exchange_strong(expected, reinterpret_cast<D3DSetSleepMode>(p));
+        if (g_d3d_set_sleep.load(std::memory_order_relaxed) != reinterpret_cast<D3DSetSleepMode>(p)) return p;
+        return reinterpret_cast<void*>(&hk_d3d_set_sleep_mode);
     }
     if (id == kD3DSetLatencyMarker) {
         D3DMarker expected = nullptr;
@@ -374,6 +409,51 @@ void nvapi_background_tick() {
     note_pending();
     ReleaseSRWLockExclusive(&g_pending_lock);
 }
+
+bool reflex_inject(IUnknown* device) {
+    if (!device || g_game_reflex.load(std::memory_order_relaxed)) return false;
+    // The game's NVAPI when it has one, else ours (the driver's DLL, loaded
+    // once and kept: NVAPI is not meant to be unloaded under a device).
+    QueryInterface qi = g_qi.load(std::memory_order_relaxed);
+    if (!qi) {
+#ifdef _WIN64
+        HMODULE m = LoadLibraryW(L"nvapi64.dll");
+#else
+        HMODULE m = LoadLibraryW(L"nvapi.dll");
+#endif
+        qi = m ? reinterpret_cast<QueryInterface>(GetProcAddress(m, "nvapi_QueryInterface")) : nullptr;
+    }
+    // NvAPI_Initialize is counted: harmless when the game already called it.
+    const auto init = qi ? reinterpret_cast<Initialize>(qi(kInitialize)) : nullptr;
+    if (!init || init() != 0) {
+        logf("reflex: not available (no NVAPI)");
+        return false;
+    }
+    const auto set = reinterpret_cast<D3DSetSleepMode>(qi(kD3DSetSleepMode));
+    const auto sleep = reinterpret_cast<D3DSleep>(qi(kD3DSleep));
+    if (!set || !sleep) {
+        logf("reflex: not available (driver without NvAPI_D3D_SetSleepMode)");
+        return false;
+    }
+    SleepModeParams p{};
+    p.version = nv_version(sizeof p, 1);
+    p.low_latency = 1;
+    p.boost = 1;
+    const NvStatus st = set(device, &p);
+    if (st != 0) {
+        logf("reflex: not available (status %d)", st);
+        return false;
+    }
+    g_own_sleep.store(sleep, std::memory_order_release);
+    logf("reflex: injected (low latency mode and boost, no interval of its own)");
+    return true;
+}
+
+void reflex_sleep(IUnknown* device) {
+    if (const D3DSleep sleep = g_own_sleep.load(std::memory_order_acquire)) sleep(device);
+}
+
+bool reflex_game_owned() { return g_game_reflex.load(std::memory_order_relaxed); }
 
 void activate_stream_imports() {
     g_stream_imports.store(true, std::memory_order_relaxed);
