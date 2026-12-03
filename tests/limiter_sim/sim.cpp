@@ -22,6 +22,11 @@
 // blank after it is ready (one per blank); the display clock runs 30 ppm off
 // the refresh rate the system reports. Mode "low-lat+vblank" passes a vblank
 // clock (as the scanline sampler does) with a 2 ms lead.
+// Tearing scenarios: V-Sync off on a fixed-refresh display; a frame flips
+// 50-150 us after its present once its GPU work is done, and its tear is in
+// the picture unless the flip falls in the vertical blank (4% of a refresh).
+// There "low-lat+vblank" is scan line sync: the clock marks presents as
+// tearing and a fence is passed (the GPU starts at the submission).
 //
 //   limiter_sim [frames] [seeds]
 #include <windows.h>
@@ -88,6 +93,7 @@ struct Scenario {
     double (*work)(int i, Kind& kind, double& state);
     double (*gpu)(int i);  // GPU work of frame i, fraction of the interval; null: none
     double refresh = 0;    // fixed-refresh display (Hz, reported), V-Sync on; 0: VRR or none
+    bool tear = false;     // ... V-Sync off instead: a frame flips once presented and done, mid-scan
 };
 
 // tests/d3d11_smoke/limiter_bench.cpp, repeated every 480 frames.
@@ -129,6 +135,7 @@ double gpu_tail_big(int) { return 0.60 + 0.08 * urand(); }
 
 // Vertical blanks of the simulated display.
 int64_t g_vb_phase = 0, g_vb_true = 0, g_vb_reported = 0;  // true period runs 30 ppm long
+constexpr double kBlank = 45.0 / 1125;  // vertical blank, share of a refresh (1080p signal timing)
 int64_t vblank_at_or_after(int64_t t) {
     const int64_t n = (t - g_vb_phase + g_vb_true - 1) / g_vb_true;
     return g_vb_phase + std::max<int64_t>(0, n) * g_vb_true;
@@ -161,6 +168,7 @@ struct Result {
     double lat_mean, lat_p99, cad_rms, cad_p99;
     int misses, shorts, n;
     double fps;
+    int tears = 0;  // tearing display: frames whose tear lies in the picture
 };
 
 double pct(std::vector<double> v, double p) {
@@ -169,11 +177,12 @@ double pct(std::vector<double> v, double p) {
 }
 
 Result run(const Scenario& sc, int mode, int frames, uint64_t seed, const void* chain) {
-    const bool use_fence = mode == 3;
+    const bool use_fence = mode == 3 || (sc.tear && mode == 4);
     const bool use_vblank = mode == 4;
     if (use_fence || use_vblank) mode = tessera::limiter::kLowLatency;
-    const tessera::limiter::VblankClock clock{nullptr, vb_sample, vb_pending};
+    const tessera::limiter::VblankClock clock{nullptr, vb_sample, vb_pending, sc.tear};
     tessera::limiter::set_vblank_lead(2000);
+    tessera::limiter::set_tearline(0);
     if (sc.refresh > 0) {
         g_vb_reported = static_cast<int64_t>(kFreq / sc.refresh);
         g_vb_true = static_cast<int64_t>(kFreq / sc.refresh * (1 + 30e-6));
@@ -194,20 +203,33 @@ Result run(const Scenario& sc, int mode, int frames, uint64_t seed, const void* 
     std::vector<Kind> kind(frames);
     double state = 0.55;
     int64_t t_start = g_now;
+    int tears = 0;
     for (int i = 0; i < frames; ++i) {
         start[i] = t_start;
         const double w = sc.work(i, kind[i], state);
         g_now += static_cast<int64_t>(w * kFreq / sc.fps);
         g_presented = i;
+        // Tearing with a fence: the GPU starts at the submission (arrival), so
+        // the limiter can wait for it before the present.
+        const bool early_gpu = sc.tear && f;
+        if (early_gpu) done[i] = std::max(g_now, i ? done[i - 1] : 0) + static_cast<int64_t>(sc.gpu(i) * interval);
         tessera::limiter::before_present(chain, rate, mode, f, use_vblank ? &clock : nullptr);
         released[i] = g_now;
-        const double g = sc.gpu ? sc.gpu(i) : 0;
-        done[i] = std::max(released[i], i ? done[i - 1] : 0) + static_cast<int64_t>(g * interval);
-        if (sc.refresh > 0)  // V-Sync: the first blank after it is ready, one frame per blank
+        if (!early_gpu) {
+            const double g = sc.gpu ? sc.gpu(i) : 0;
+            done[i] = std::max(released[i], i ? done[i - 1] : 0) + static_cast<int64_t>(g * interval);
+        }
+        if (sc.tear) {  // flips 50-150 us after the present, once the GPU is done
+            shown[i] = std::max(released[i] + us(50 + 100 * urand()), done[i]);
+            int64_t ph = (shown[i] - g_vb_phase) % g_vb_true;
+            if (ph < 0) ph += g_vb_true;
+            if (kind[i] != kStutter && i >= 60 && ph >= static_cast<int64_t>(kBlank * g_vb_true)) ++tears;
+        } else if (sc.refresh > 0) {  // V-Sync: the first blank after it is ready, one frame per blank
             shown[i] = vblank_at_or_after(std::max(done[i], i ? shown[i - 1] + 1 : 0));
-        else
+        } else {
             shown[i] = sc.gpu ? std::max(done[i], i ? shown[i - 1] + refresh_min : 0) : released[i];
-        if (i >= 3) g_now = std::max(g_now, sc.refresh > 0 ? shown[i - 3] : done[i - 3]);  // swap chain queue full
+        }
+        if (i >= 3) g_now = std::max(g_now, sc.refresh > 0 && !sc.tear ? shown[i - 3] : done[i - 3]);  // queue full
         g_now += us(150 + 100 * urand());                   // the present call itself
         tessera::limiter::after_present(chain, rate, mode, f);
         t_start = g_now;
@@ -231,7 +253,7 @@ Result run(const Scenario& sc, int mode, int frames, uint64_t seed, const void* 
     for (double d : dev) sq += d * d;
     return {sum / lat.size(), pct(lat, 0.99), std::sqrt(sq / dev.size()), pct(dev, 0.99), misses, shorts,
             static_cast<int>(dev.size()),
-            (frames - warm - 1) * double(kFreq) / (shown[frames - 1] - shown[warm])};
+            (frames - warm - 1) * double(kFreq) / (shown[frames - 1] - shown[warm]), tears};
 }
 // Two-thread engine (game thread + render thread, one frame in flight): the
 // game thread starts frame F (input) once it pushed F-1, simulates, and
@@ -425,12 +447,15 @@ int main(int argc, char** argv) {
         {"gpubound144", 144, cpu_light, gpu_slow}, {"gpunear60", 60, cpu_light, gpu_near},
         {"fix59.94c60", 60, bench_work, gpu_tail, 59.94},  {"fix59.94", 59.94, bench_work, gpu_tail, 59.94},
         {"fix144c72", 72, wander_work, gpu_tail, 144},     {"fix60tail", 60, cpu_light, gpu_tail_big, 60},
+        {"tear60", 60, bench_work, gpu_tail, 60, true},    {"tear144", 144, wander_work, gpu_tail, 144, true},
+        {"tear60tail", 60, cpu_light, gpu_tail_big, 60, true},
     };
+    // On a tearing display, "low-lat+vblank" is scan line sync (with the fence).
     const char* names[] = {"present-edge", "low-latency", "front-edge", "low-lat+gpu", "low-lat+vblank"};
     static char chains[64];
     int c = 0;
-    std::printf("%-11s %-13s %9s %8s %8s %8s %7s %6s %7s\n", "scenario", "mode", "lat mean", "lat p99",
-                "cad rms", "cad p99", "miss%", "short", "fps");
+    std::printf("%-11s %-13s %9s %8s %8s %8s %7s %6s %7s %6s\n", "scenario", "mode", "lat mean", "lat p99",
+                "cad rms", "cad p99", "miss%", "short", "fps", "tear%");
     for (const Scenario& sc : scenarios) {
         for (int mode = 0; mode < (sc.refresh > 0 ? 5 : 4); ++mode) {
             Result a{};
@@ -444,10 +469,14 @@ int main(int argc, char** argv) {
                 a.misses += r.misses;
                 a.shorts += r.shorts;
                 a.fps += r.fps / seeds;
+                a.tears += r.tears;
                 n += r.n;
             }
-            std::printf("%-11s %-13s %9.2f %8.2f %8.3f %8.3f %7.2f %6d %7.1f\n", sc.name, names[mode],
-                        a.lat_mean, a.lat_p99, a.cad_rms, a.cad_p99, 100.0 * a.misses / n, a.shorts, a.fps);
+            std::printf("%-11s %-13s %9.2f %8.2f %8.3f %8.3f %7.2f %6d %7.1f", sc.name,
+                        sc.tear && mode == 4 ? "scanline" : names[mode], a.lat_mean, a.lat_p99, a.cad_rms, a.cad_p99,
+                        100.0 * a.misses / n, a.shorts, a.fps);
+            if (sc.tear) std::printf(" %6.1f", 100.0 * a.tears / n);
+            std::printf("\n");
         }
     }
     // Two-thread engines: present-side hold only, then the game thread's own start hold.

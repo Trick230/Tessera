@@ -12,7 +12,9 @@ struct GpuFence;
 // until the next frame deadline when fps_limit is set, the swap chain is the
 // primary one. Nothing else (Reflex, driver caps, other tools) takes precedence.
 // Returns the time waited in microseconds. The timer is created once per thread.
-uint32_t pace_before_present(IDXGISwapChain* sc);
+// `sync` and `flags` are the ones the real Present gets: a present that
+// tears (scan line sync with limiter_vblank) is told apart by them.
+uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags);
 // P1: called by the outermost Present hook after the real Present. In the
 // low-latency mode, holds the start of the next frame until its predicted
 // work fits before the next deadline. Returns the time waited in microseconds.

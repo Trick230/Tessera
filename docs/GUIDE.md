@@ -115,6 +115,18 @@ focus, the primary monitor).
   blanks 0.26% -> 0.02%; with a GPU tail of 60-68% of a refresh, 26.4 -> 19.3 ms mean at the same 59.5 FPS
   (a tail of 80-88% unlocks and matches mode 1). Not used at a fraction of the refresh rate (72 on 144 Hz), where it measured worse.
   The log shows `limiter: vblank clock ok|unavailable`.
+  Without V-Sync (the game presents with sync interval 0 and the present tears: tearing allowed in a
+  borderless window, or exclusive full screen), the same clock gives scan line sync instead: each present lands
+  at a fixed point of the refresh, `limiter_tearline_us` after the vertical blank starts (default 0; negative:
+  before it, near the bottom of the picture), so the tear sits in the blank or at an edge instead of wandering
+  over the picture, with no V-Sync queue. In mode 1 with `limiter_gpu` the layer waits for the GPU to finish
+  the frame before that point (a flip happens only once the frame is done) and counts the GPU time in the
+  frame's work, so the start hold leaves room for it. A frame not done by then is presented at once (one tear
+  in the picture). Frames that do not fit a refresh (over a quarter of 32 late) end it until the timing
+  restarts. Simulator, 60 Hz, 1080p signal timing: frames with the tear in the picture 96% -> 4.5% at the
+  same latency (11.9 ms) and 0.08% missed intervals; 144 Hz: 95% -> 1.9%. Where the tear lands depends on
+  the time from the present to the flip on each system: move it with `limiter_tearline_us`. The RTSS OSD
+  shows `scan line` while it holds.
 - `limiter_game_sleep=1` (off by default; mode 1, games with a latency SDK): the game calls its SDK's frame
   start on its game thread, before it samples input: NVIDIA Reflex (`NvAPI_D3D_Sleep`, D3D11 and D3D12;
   `vkLatencySleepNV`, Vulkan), AMD Anti-Lag 2 (64-bit, D3D11 and D3D12) or Intel XeLL (`xellSleep`). A game with AMD FidelityFX frame
