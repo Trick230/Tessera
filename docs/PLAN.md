@@ -252,8 +252,11 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   scanned vertex, pixel, geometry, hull, domain, mesh, amplification and compute shader on several threads, with the game's root
   signatures (embedded or serialized in its files) or one made from the shader's bindings (declarations when reflection is stripped), pixel and geometry
   shaders paired with a linking game vertex shader, domain shaders with a linking hull shader of the same
-  domain and its vertex shader; Vulkan compute pipelines from the SPIR-V's own layout join the recording replay.
-  Verified on WARP in the smoke test; whether inferred state hits the driver cache needs a game test.
+  domain and its vertex shader, domain and mesh shaders with a pixel shader they feed when one links.
+  Vulkan: compute pipelines from the SPIR-V's own layout, and graphics pipelines pairing each fragment
+  shader with a vertex shader that feeds it (or a generated one; lone vertex shaders depth only), fixed
+  state; both join the recording replay (graphics replayed 3 of 3 on lavapipe with the validation layer).
+  D3D12 verified on WARP in the smoke test; whether inferred state hits the driver cache needs a game test.
 - Phase 3 (off by default): M3/M4/M5/M10 mip residency (tiled tier 2 only), M11 working-set meter (on),
   C3, deferred contexts, device replacement takeover, opt-in feature level 11_1 (`d3d11_prefer_11_1`).
 - Phase 4 (off by default): P4, M8 immutable dedup, I1-I3 file-range learning and prefetch with material
@@ -277,7 +280,8 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
 - Also (all off by default, simulated): GPU-completion hold when GPU-bound, fractional and automatic
   VRR caps, TPAUSE/MWAITX spin, vblank lock on fixed-refresh displays, RTSS OSD numbers, and the game
   thread's frame start held through its latency SDK (`limiter_game_sleep`: Reflex on D3D11/D3D12/Vulkan,
-  Anti-Lag 2, XeLL; without them, FSR 3.1 frame generation's prepare dispatch) with frame generation pairing (2x at 120: 41.7 -> 26.0 ms in the simulator).
+  Anti-Lag 2, XeLL; without a sleep call, their simulation-start markers; without either, FSR 3.1 frame
+  generation's prepare dispatch) with frame generation pairing (2x at 120: 41.7 -> 26.0 ms in the simulator).
 - Compared by reading Special K, LatencyFleX, DXVK, gamescope, MangoHud and the AMD Anti-Lag 2 SDK
   (RTSS, NVIDIA, AMD and Intel limiters by their documentation). Tessera's edge today: p90 work
   prediction, adaptive margin, no catch-up after a stutter.
@@ -319,12 +323,17 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   textures created in the route were all `DEFAULT` and already BC (no dedup or recompression input).
 
 **What is left (in order):**
-0. Shaders: measure the pregame D3D12 build (first-session frame times) and Vulkan scan pipelines (cache
-   hits in **Play and verify cache**); a Godot game with baked shaders and one with an encrypted pack;
-   a test for mesh pipelines (needs DXIL test shaders; the WARP test covers DXBC only), then Vulkan graphics
-   from SPIR-V.
+0. Shaders, towards a first session without compilation stutter: measure how many of a game's D3D12
+   and Vulkan pipelines the pregame build hits (first-session frame times; **Play and verify cache**), per
+   vendor, and which inferred state changes the driver's key (target and depth formats, input layout,
+   MSAA); build a few state variants only where measured to matter. Exact states from the game's files:
+   Unreal `.upipelinecache` (S2) and Unity variant collections. Still unbuilt without a recording: stream
+   output (SO declaration from the output signature), ray tracing libraries as collections, Vulkan
+   tessellation/geometry/mesh stages and specialization constants, OpenGL (GLSL) and D3D9 warm-up. A test
+   for mesh pipelines (needs DXIL test shaders); a Godot game with baked shaders and one with an encrypted
+   pack.
 1. Limiter: measure on real games (PresentMon head-to-head against RTSS, the NVIDIA limiter, Steam and
-   Special K; `limiter_game_sleep` with Reflex, Anti-Lag 2, XeLL and with frame generation) before any
+   Special K; `limiter_game_sleep` with Reflex, Anti-Lag 2, XeLL, their markers and with frame generation) before any
    default changes; the FSR 3.1 frame generation hold (at its prepare dispatch, before the frame's command
    list is submitted, possibly on a render thread) is unmeasured. Not covered: frame generation groups not
    aligned to game frames.
@@ -348,7 +357,7 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
 9. Deferred with reasons: mip-by-mip eviction (needs per-mip tile layout), LZ4 of evicted mips (decode on
    the bind would stall; needs predictive restore first), S2 `.upipelinecache` import, AGS (AMD), safe mode
    does not cover a crash in the IAT patch before the first device, Vulkan dynamic rendering / pipeline
-   libraries, Oodle per-thread scratch (measured, no gain), Reflex latency markers (frame generation pairing from
+   libraries, Oodle per-thread scratch (measured, no gain), steering the lead from Reflex latency markers (markers are used only as a frame start when the game does not sleep; frame generation pairing from
    frame starts already gives 26.0 ms at fg120 in the simulator, the lost marker version 35.9; steering the
    lead once per present group instead of per present measured worse, fg3x180 30.5 -> 45.7 ms).
 
