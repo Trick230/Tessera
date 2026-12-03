@@ -62,6 +62,9 @@ struct VblankClock {
     void* self;
     bool (*sample)(void* self, int64_t* vblank, int64_t* period);
     int (*pending)(void* self, const void* chain);
+    // This present tears (sync interval 0 with tearing allowed, or exclusive
+    // full screen): scan line sync instead of the V-Sync lock (see below).
+    bool tearing = false;
 };
 
 // A clock passed to before_present locks the present cadence (modes 0 and 1)
@@ -77,6 +80,17 @@ struct VblankClock {
 // read only inside the before_present call it is passed to.
 void set_vblank_lead(int lead_us);
 
+// Scan line sync (a clock with `tearing`): without V-Sync a present flips at
+// once, wherever the scan out is, and the tear sits there. With the cap
+// within 0.5% of the refresh rate, each present target sits at a fixed point
+// of the refresh: `tearline_us` after the start of the vertical blank
+// (negative: before it, near the bottom of the picture), so the tear stays in
+// the blank or at an edge instead of wandering over the picture. Mode 1 with
+// a fence waits for the GPU to finish the frame before that point, since the
+// flip happens only once the frame is done. A frame not done by then is
+// presented at once (one tear in the picture) and the cadence restarts.
+void set_tearline(int tearline_us);
+
 // The paced chain's state, for display (RTSS OSD); zeros while the limiter
 // is busy. Never blocks.
 struct Stats {
@@ -85,6 +99,7 @@ struct Stats {
     uint32_t margin_us;  // safety margin before the target (mode 1)
     bool gpu_bound;      // the last frame start waited for the GPU
     bool vblank_locked;  // presents locked to the display's blanks
+    bool tearline;       // ... with scan line sync (tearing presents)
 };
 Stats stats();
 

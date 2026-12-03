@@ -133,7 +133,7 @@ void osd_present(const void* chain, uint32_t waited_us) {
                      "Tessera %d.%01d cap %.1f fps | wait %.1f work %.1f margin %.1f ms%s%s",
                      s.rate_mhz / 1000, s.rate_mhz % 1000 / 100, fps,
                      g_win_frames ? g_win_wait / 1000.0 / g_win_frames : 0.0, s.work_us / 1000.0,
-                     s.margin_us / 1000.0, s.gpu_bound ? " | GPU-bound" : "", s.vblank_locked ? " | vblank" : "");
+                     s.margin_us / 1000.0, s.gpu_bound ? " | GPU-bound" : "", s.tearline ? " | scan line" : s.vblank_locked ? " | vblank" : "");
             write_text(text);
             g_win_start = now;
             g_win_frames = 0;

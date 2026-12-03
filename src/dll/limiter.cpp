@@ -166,6 +166,10 @@ SRWLOCK g_lock = SRWLOCK_INIT;
 std::atomic<bool> g_reset{false};  // applied by the next paced frame
 std::atomic<const void*> g_primary{nullptr};  // written under g_lock, read anywhere
 std::atomic<int> g_vblank_lead{0};  // microseconds, the starting lead
+std::atomic<int> g_tearline{0};     // microseconds after the blank's start (scan line sync)
+bool g_vb_tear = false;             // the last target was for a tearing present
+int g_tear_n = 0, g_tear_late = 0;  // locked tearing presents in the window, and those late
+bool g_tear_off = false;            // frames do not fit a refresh: no scan line sync
 int64_t g_vb_lead = 0;              // adaptive lead, qpc ticks (0 = from g_vblank_lead)
 int g_vb_clean = 0;                 // frames since the last drain
 bool g_vb_blind = false;            // the chain's pending presents are unknown
@@ -266,6 +270,9 @@ void clear_timing() {
     g_target = g_start = g_next_start = 0;
     g_in_frame = false;
     g_vb_locked = false;
+    g_vb_tear = false;
+    g_tear_n = g_tear_late = 0;
+    g_tear_off = false;
     g_vb_lead = 0;
     g_vb_clean = 0;
     g_vb_blind = false;
@@ -411,14 +418,18 @@ void adapt_margin(int64_t now) {
 // refresh.
 bool vblank_target(const VblankClock* vb, int64_t base, bool restart, int64_t& target) {
     int64_t vt = 0, per = 0;
-    if (!vb || g_vb_blind || g_vb_off || !vb->sample(vb->self, &vt, &per) || per <= 0) return false;
+    // Tearing: no V-Sync queue, so pending presents and GPU tails do not apply.
+    const bool tear = vb && vb->tearing;
+    if (!vb || (tear ? g_tear_off : g_vb_blind || g_vb_off) || !vb->sample(vb->self, &vt, &per) || per <= 0)
+        return false;
     g_vb_per = per;
     // Only a cap at the refresh rate: at a fraction of it (72 on 144 Hz) the
     // simulator showed more misses and latency than the plain cadence.
     if (std::abs(g_interval - per) * 200 > g_interval) return false;
     int64_t t = base + per;
     if (!g_vb_lead) g_vb_lead = us_to_qpc(g_vblank_lead.load(std::memory_order_relaxed));
-    const int64_t want = vt - g_vb_lead;
+    const int64_t want = tear ? vt + std::clamp<int64_t>(us_to_qpc(g_tearline.load(std::memory_order_relaxed)), -per / 2, per / 2)
+                              : vt - g_vb_lead;
     int64_t err = (t - want) % per;  // how far t lies after the wanted phase
     if (err < 0) err += per;
     if (err > per / 2) err -= per;  // (-per/2, per/2]
@@ -497,16 +508,28 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
         } else {
             // Once per frame: a present retried without an after_present
             // (DXGI_ERROR_WAS_STILL_DRAWING) is the same frame.
+            const bool tear = vb && vb->tearing;
             if (mode == kLowLatency && !g_in_frame) {
                 note_game_sleep_present(now);
-                if (g_start) add_work(now - g_start);
-                if (!g_gpu_bound) adapt_margin(now);  // late because of the GPU: not a prediction error
                 gpu_check_idle(gpu);
                 // The frame's work reaches the GPU before the alignment wait,
                 // not when the real present runs after it.
                 if (gpu && !g_gpu_off) gpu->submit(gpu->self);
+                // Scan line sync: the flip happens once the GPU is done, so
+                // the frame is ready when its GPU work is (waited for, at most
+                // one interval past the target), and its work counts to then:
+                // the start hold leaves room for the GPU too.
+                int64_t ready = now;
+                if (tear && g_vb_locked && g_target && gpu && !g_gpu_off && gpu->value) {
+                    const int64_t left = g_target + g_interval - now;
+                    if (left > 0 && !gpu->done(gpu->self, gpu->value))
+                        gpu->wait(gpu->self, gpu->value, static_cast<uint32_t>(left * 1000 / g_freq + 1));
+                    release = ready = qpc();
+                }
+                if (g_start) add_work(ready - g_start);
+                if (!g_gpu_bound) adapt_margin(ready);  // late because of the GPU: not a prediction error
             }
-            if (g_target && now < g_target) {
+            if (g_target && release < g_target) {
                 wait_until(g_target);
                 release = qpc();
             }
@@ -516,7 +539,7 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
             // and drained, so no lock.
             // Frame statistics only for a cap the grid can take (last period seen).
             const bool vb_fit = g_vb_per && std::abs(g_interval - g_vb_per) * 200 <= g_interval;
-            if (vb && vb_fit && g_target && release - g_target <= us_to_qpc(200)) {
+            if (vb && !tear && vb_fit && g_target && release - g_target <= us_to_qpc(200)) {
                 const int pending = vb->pending ? vb->pending(vb->self, chain) : -1;
                 g_vb_blind = pending < 0;
                 if (g_vb_locked && pending > 0) {
@@ -542,9 +565,22 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
             // the cadence does not drift. Late: restart from this present,
             // never squeezing the next interval to catch up.
             const bool on_grid = g_target && release - g_target <= us_to_qpc(200);
+            // Scan line sync needs each frame done (CPU, then GPU) within a
+            // refresh: over a quarter of 32 locked frames late, and it stops
+            // until the timing restarts (each late one tears in the picture).
+            if (tear && g_vb_locked && g_target) {
+                g_tear_late += !on_grid;
+                if (++g_tear_n == 32) {
+                    g_tear_off = g_tear_late > 8;
+                    g_tear_n = g_tear_late = 0;
+                }
+            }
             int64_t next = on_grid ? g_target + g_interval : release + g_interval;
-            const bool locked = vblank_target(vb, on_grid ? g_target : release, !on_grid || !g_vb_locked, next);
+            // Switching between tearing and V-Sync moves the wanted phase: restart.
+            const bool locked =
+                vblank_target(vb, on_grid ? g_target : release, !on_grid || !g_vb_locked || tear != g_vb_tear, next);
             g_vb_locked = locked;
+            g_vb_tear = locked && tear;
             g_target = next;
         }
         waited = qpc_to_us(release - now);
@@ -640,11 +676,14 @@ Stats stats() {
     s.margin_us = g_mode == kLowLatency ? qpc_to_us(g_margin) : 0;
     s.gpu_bound = g_gpu_bound;
     s.vblank_locked = g_vb_locked;
+    s.tearline = g_vb_locked && g_vb_tear;
     ReleaseSRWLockShared(&g_lock);
     return s;
 }
 
 void set_vblank_lead(int lead_us) { g_vblank_lead.store(lead_us, std::memory_order_relaxed); }
+
+void set_tearline(int tearline_us) { g_tearline.store(tearline_us, std::memory_order_relaxed); }
 
 const void* primary() { return g_primary.load(std::memory_order_acquire); }
 

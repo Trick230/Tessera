@@ -259,6 +259,7 @@ try {
     else {
         if ($code -ne 0) { $d12 | Write-Host; "exit $code" }
         Check "D3D12 pipeline build from a scanned store" ($code -eq 0)
+        $d12 | Select-String -SimpleMatch "warm d3d12:" | ForEach-Object { "  $_" }  # built count, mesh run or skipped
     }
 } finally { Remove-Item $ini; Remove-Item Env:TESSERA_SMOKE_CAP_MB }
 

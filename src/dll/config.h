@@ -14,6 +14,7 @@ struct Config {
     int limiter_mode = 1;       // P1: 0 wait before Present, 1 low latency, 2 wait at frame start
     bool limiter_vblank = false;  // P1 modes 0/1, cap = refresh rate: lock presents to the display's vertical blanks
     int limiter_vblank_lead_us = 2000;  // starting lead of a present before its blank (adapted at run time)
+    int limiter_tearline_us = 0;  // scan line sync (limiter_vblank, no V-Sync): present this long after the blank starts
     bool limiter_game_sleep = false;  // P1 mode 1: hold the game thread's frame start (Reflex, Anti-Lag 2, XeLL)
     bool rtss_osd = false;      // D4: limiter numbers in RTSS's on-screen display (when RTSS runs)
     bool limiter_gpu = true;    // P1 mode 1: hold frame starts on GPU completion when the GPU is the limit
