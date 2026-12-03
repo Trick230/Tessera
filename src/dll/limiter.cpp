@@ -13,12 +13,26 @@
 // latency builds up. A single long frame does not enter the work prediction;
 // a sustained heavier load does after a few frames. The margin grows on small
 // misses (prediction error) and shrinks back while frames are on time.
+//
+// GPU-bound (with a fence from the hook): when the GPU cannot keep up with the
+// cap, a CPU-side limiter alone lets frames queue in the swap chain (each one
+// waits there a full GPU frame). At the start of frame n+1 the hook waits
+// until the GPU finished frame n-1 (that instant gives the GPU frame time),
+// then holds the start until the frame's submission is predicted to reach the
+// GPU just as it finishes frame n: GPU completion + GPU frame time - predicted
+// CPU work - a margin. The margin grows when a submission finds the GPU
+// already idle (throughput lost) and shrinks back while it does not.
 #include "limiter.h"
 
 #include <windows.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#if defined(_M_X64) || defined(_M_IX86)
+#include <intrin.h>
+#define TESSERA_USER_WAIT 1  // not in the host simulator (tests/limiter_sim)
+#endif
 
 namespace tessera::limiter {
 namespace {
@@ -38,23 +52,110 @@ int64_t qpc() {
 
 thread_local HANDLE t_timer = nullptr;
 
-// Sleeps on a high-resolution waitable timer until ~0.5 ms before the
-// deadline, then spins: the timer alone is late by up to a scheduler tick.
-void wait_until(int64_t deadline) {
-    const int64_t spin = g_freq / 2000;  // 0.5 ms
-    int64_t now = qpc();
+// Timer wake-up lateness, measured on every sleep. The spin before a deadline
+// covers its high percentile, so a slow wake-up (loaded CPU, coarse timer)
+// does not make the present late, and a precise timer spins little. Only the
+// thread holding g_lock sleeps, so these need no other guard.
+constexpr int kLateWindow = 64;
+uint32_t g_late[kLateWindow];
+int g_late_n = 0, g_late_at = 0;
+std::atomic<int64_t> g_spin{0};  // 0 = not set yet; also read by the game thread (game_frame_start)
+
+void note_late(int64_t late) {
+    g_late[g_late_at] = static_cast<uint32_t>(std::clamp<int64_t>(late, 0, 0x7FFFFFFF));
+    g_late_at = (g_late_at + 1) % kLateWindow;
+    if (g_late_n < kLateWindow) ++g_late_n;
+    if (g_late_n < 16) return;
+    uint32_t copy[kLateWindow];
+    std::copy(g_late, g_late + g_late_n, copy);
+    const int at = (g_late_n * 97) / 100;  // 97th percentile: one slow wake-up in ~30 left to chance
+    std::nth_element(copy, copy + at, copy + g_late_n);
+    g_spin.store(std::clamp<int64_t>(copy[at] + g_freq / 10000, g_freq / 5000, g_freq / 250),  // +0.1 ms, 0.2..4 ms
+                 std::memory_order_relaxed);
+}
+
+// The last stretch of a wait polls the clock. Between polls the core waits
+// in a light state instead of spinning: TPAUSE (Intel, WAITPKG; C0.1, the
+// fastest wake-up) or MWAITX with C-states off (AMD), about a microsecond at a
+// time, so the overshoot stays far below the clock's resolution. It frees
+// the core's other hardware thread and draws less power than PAUSE in a
+// loop. Without either (or under a hypervisor that hides them) it is PAUSE.
+#ifdef TESSERA_USER_WAIT
+constexpr unsigned kPauseCycles = 2000;  // TSC cycles: ~0.5-1 us
+alignas(64) volatile int g_pause_line = 0;  // MWAITX needs an address to monitor; nothing writes it
+
+enum PauseKind { kPausePlain, kPauseTpause, kPauseMwaitx };
+
+__attribute__((target("waitpkg"))) void pause_tpause() { _tpause(1, __rdtsc() + kPauseCycles); }
+__attribute__((target("mwaitx"))) void pause_mwaitx() {
+    _mm_monitorx(const_cast<int*>(&g_pause_line), 0, 0);
+    _mm_mwaitx(2, 0xF0, kPauseCycles);  // ECX bit 1: timer; EAX 0xF0: no C-state
+}
+
+// A hypervisor can report WAITPKG or MONITORX and still fault on the
+// instruction (#UD): one guarded try before the first use.
+bool pause_works(PauseKind k) {
+    __try {
+        if (k == kPauseTpause) pause_tpause();
+        else pause_mwaitx();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+PauseKind pause_detect() {
+    int r[4];
+    __cpuidex(r, 0, 0);
+    PauseKind k = kPausePlain;
+    if (r[0] >= 7) {
+        __cpuidex(r, 7, 0);
+        if (r[2] & (1 << 5)) k = kPauseTpause;  // CPUID.7.0:ECX.WAITPKG
+    }
+    if (k == kPausePlain) {
+        __cpuid(r, static_cast<int>(0x80000000));
+        if (static_cast<unsigned>(r[0]) >= 0x80000001u) {
+            __cpuid(r, static_cast<int>(0x80000001));
+            if (r[2] & (1 << 29)) k = kPauseMwaitx;  // CPUID.80000001:ECX.MONITORX
+        }
+    }
+    return k != kPausePlain && pause_works(k) ? k : kPausePlain;
+}
+const PauseKind g_pause_kind = pause_detect();
+
+void cpu_pause() {
+    if (g_pause_kind == kPauseTpause) pause_tpause();
+    else if (g_pause_kind == kPauseMwaitx) pause_mwaitx();
+    else YieldProcessor();
+}
+#else
+void cpu_pause() { YieldProcessor(); }
+#endif
+
+// Sleeps on a waitable timer until the expected wake-up lateness before the
+// deadline, then spins. The high-resolution timer (Windows 10 1803+) wakes
+// within a fraction of a millisecond; without it the plain timer's lateness
+// is measured the same way and the spin grows to cover it.
+// `learn`: the caller holds g_lock and may update the lateness statistics.
+void wait_until(int64_t deadline, bool learn = true) {
+    int64_t spin = g_spin.load(std::memory_order_relaxed);
+    if (!spin) spin = g_freq / 2000;  // 0.5 ms until measured
+    const int64_t now = qpc();
     if (deadline - now > spin) {
         if (!t_timer)
             t_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                              TIMER_ALL_ACCESS);
+        if (!t_timer) t_timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
         if (t_timer) {
+            const int64_t wake = deadline - spin;
             LARGE_INTEGER due;
-            due.QuadPart = -((deadline - now - spin) * 10000000 / g_freq);  // relative, 100 ns units
-            if (SetWaitableTimer(t_timer, &due, 0, nullptr, nullptr, FALSE))
-                WaitForSingleObject(t_timer, INFINITE);
+            due.QuadPart = -((wake - now) * 10000000 / g_freq);  // relative, 100 ns units
+            if (SetWaitableTimer(t_timer, &due, 0, nullptr, nullptr, FALSE) &&
+                WaitForSingleObject(t_timer, INFINITE) == WAIT_OBJECT_0 && learn)
+                note_late(qpc() - wake);
         }
     }
-    while (qpc() < deadline) YieldProcessor();
+    while (qpc() < deadline) cpu_pause();
 }
 
 constexpr int kWindow = 32;     // frames of work history
@@ -63,9 +164,17 @@ constexpr int kHeavyRun = 3;    // consecutive long frames that count as a new l
 
 SRWLOCK g_lock = SRWLOCK_INIT;
 std::atomic<bool> g_reset{false};  // applied by the next paced frame
-const void* g_primary = nullptr;
+std::atomic<const void*> g_primary{nullptr};  // written under g_lock, read anywhere
+std::atomic<int> g_vblank_lead{0};  // microseconds, the starting lead
+int64_t g_vb_lead = 0;              // adaptive lead, qpc ticks (0 = from g_vblank_lead)
+int g_vb_clean = 0;                 // frames since the last drain
+bool g_vb_blind = false;            // the chain's pending presents are unknown
+bool g_vb_off = false;              // the GPU tail outgrew the widest lead: no lock
+int g_vb_maxed = 0;                 // consecutive drains with the lead at its widest
+bool g_vb_locked = false;           // the last target was on the vblank grid
+int64_t g_vb_per = 0;               // the display's refresh period
 int64_t g_primary_last = 0;  // last release of the primary chain
-int g_fps = 0;
+int g_rate = 0;  // millihertz
 int g_mode = -1;
 int64_t g_interval = 0;
 int64_t g_target = 0;       // next present target, 0 = none yet
@@ -78,16 +187,138 @@ int64_t g_predicted = 0;    // high percentile of g_work
 int64_t g_margin = 0;
 int g_clean = 0;            // on-time frames since the last margin change
 
+constexpr int kGpuWindow = 16;  // GPU frame times kept
+constexpr int kGpuStale = 8;    // frames the GPU keeps up before its frame times are forgotten
+constexpr int kGpuRetry = 600;  // frames before GPU feedback is tried again after timeouts
+bool g_gpu_off = false;         // fence waits kept timing out: no GPU feedback for kGpuRetry frames
+int g_gpu_off_frames = 0;
+int g_gpu_timeouts = 0;         // consecutive fence wait timeouts
+int g_gpu_free = 0;             // consecutive frame starts the GPU had kept up
+bool g_gpu_bound = false;       // the last frame start waited for the GPU
+bool g_gpu_held = false;        // and was then held for the GPU prediction
+bool g_idle_last = false;       // the last submission found the GPU idle
+bool g_idle_prev = false;       // the one before it
+uint64_t g_gpu_seen = 0;        // last fence value with a known completion time
+int64_t g_gpu_seen_at = 0;
+uint32_t g_gpu_gap[kGpuWindow];  // GPU frame times (busy GPU), qpc ticks
+int g_gpu_n = 0, g_gpu_at = 0;
+int64_t g_gpu_margin = 0;
+int g_gpu_clean = 0;
+
+// ---- Game-thread frame start (Reflex's NvAPI_D3D_Sleep, game_frame_start).
+// The render thread publishes its cadence; the game thread holds the start
+// of a frame until a lead before a free present target. The lead is the
+// time a frame needs from its start to its present (simulation, render
+// thread, pipelining), found in closed loop as LatencyFleX does: measuring
+// that time directly would include the queueing the hold is there to remove.
+// Each paced present compares its arrival with its target: early by more
+// than the margin, the lead shrinks by an eighth of the excess; late, it
+// grows by the lateness plus the margin at once.
+SRWLOCK g_sleep_lock = SRWLOCK_INIT;  // never held across a wait
+std::atomic<int64_t> g_pub_target{0}, g_pub_interval{0};
+std::atomic<int> g_pub_rate{0};
+std::atomic<int> g_sleep_quiet{1 << 20};  // presents since the last game sleep
+constexpr int kSleepActive = 30;  // presents without a game sleep before the present-side hold is back
+int64_t g_sleep_lead = 0;    // 0 = start from two intervals (no hold)
+int64_t g_sleep_last_t = 0;  // target given to the last held frame
+
+bool game_sleep_active() { return g_sleep_quiet.load(std::memory_order_relaxed) < kSleepActive; }
+
 int64_t margin_floor() { return std::min(us_to_qpc(250), g_interval / 8); }
-int64_t margin_cap() { return std::min(us_to_qpc(2000), g_interval / 4); }
+// The margin is latency paid on every frame to keep rare heavier frames on
+// the cadence. Capped at 1/16 of the interval (1.04 ms at 60 FPS): the same
+// relative cadence error at any rate; a larger cap bought little smoothness
+// for its latency (tests/limiter_sim).
+int64_t margin_cap() { return std::max(margin_floor(), std::min(us_to_qpc(2000), g_interval / 16)); }
 
 void clear_timing() {
     g_target = g_start = g_next_start = 0;
     g_in_frame = false;
+    g_vb_locked = false;
+    g_vb_lead = 0;
+    g_vb_clean = 0;
+    g_vb_blind = false;
+    g_vb_off = false;
+    g_vb_maxed = 0;
     g_work_n = g_work_at = g_heavy = 0;
     g_predicted = 0;
-    g_margin = us_to_qpc(500);
+    g_margin = std::min(us_to_qpc(500), margin_cap());
     g_clean = 0;
+    g_gpu_off = g_gpu_bound = g_gpu_held = g_idle_last = g_idle_prev = false;
+    g_gpu_off_frames = g_gpu_free = 0;
+    g_gpu_seen = 0;
+    g_gpu_seen_at = 0;
+    g_gpu_timeouts = 0;
+    g_gpu_n = g_gpu_at = 0;
+    g_gpu_margin = us_to_qpc(1000);
+    g_gpu_clean = 0;
+}
+
+int64_t gpu_frame_time() {
+    uint32_t copy[kGpuWindow];
+    std::copy(g_gpu_gap, g_gpu_gap + g_gpu_n, copy);
+    std::nth_element(copy, copy + g_gpu_n / 2, copy + g_gpu_n);
+    return copy[g_gpu_n / 2];
+}
+
+// Start of the next frame, after the present of the frame signalled
+// `gpu->value`: waits for the GPU to finish the frame before it. Returns the
+// earliest start the GPU prediction allows, 0 when the GPU is not the limit.
+int64_t gpu_start(const GpuFence* gpu) {
+    g_gpu_bound = g_gpu_held = false;
+    const bool idle_gap = g_idle_prev;  // the GPU idled before the frame below
+    g_idle_prev = g_idle_last;
+    if (g_gpu_off && ++g_gpu_off_frames >= kGpuRetry) {
+        g_gpu_off = false;  // a loading screen or a device reset is over: try again
+        g_gpu_off_frames = g_gpu_timeouts = 0;
+    }
+    if (!gpu || g_gpu_off || gpu->value < 2) return 0;
+    const uint64_t v = gpu->value - 1;
+    if (gpu->done(gpu->self, v)) {  // the GPU keeps up
+        if (++g_gpu_free >= kGpuStale) g_gpu_n = 0;  // its old frame times no longer hold
+        return 0;
+    }
+    g_gpu_free = 0;
+    if (!gpu->wait(gpu->self, v, 100)) {
+        // A very slow GPU frame (loading) or a hung device: no timing from
+        // this one; pause the feedback if it keeps happening.
+        g_gpu_off = ++g_gpu_timeouts >= 3;
+        g_gpu_seen = 0;
+        return 0;
+    }
+    g_gpu_timeouts = 0;
+    const int64_t t = qpc();
+    // A GPU frame time needs the frame before to have been waited for too
+    // (the GPU busy across both) and no idle gap in between.
+    const bool fresh = g_gpu_seen == v - 1 && !idle_gap;
+    if (fresh) {
+        g_gpu_gap[g_gpu_at] = static_cast<uint32_t>(std::min<int64_t>(t - g_gpu_seen_at, 0x7FFFFFFF));
+        g_gpu_at = (g_gpu_at + 1) % kGpuWindow;
+        if (g_gpu_n < kGpuWindow) ++g_gpu_n;
+    }
+    g_gpu_seen = v;
+    g_gpu_seen_at = t;
+    g_gpu_bound = true;
+    // The frame times are recent (forgotten after kGpuStale frames the GPU
+    // kept up); the hold never exceeds one interval.
+    if (g_gpu_n < 4 || g_work_n < kMinSamples) return 0;
+    g_gpu_held = true;
+    return t + std::min(g_interval, gpu_frame_time() - g_predicted - g_gpu_margin);
+}
+
+// At a submission: did the GPU run out of work (the hold was too long)?
+void gpu_check_idle(const GpuFence* gpu) {
+    g_idle_last = false;
+    if (!gpu || g_gpu_off || !g_gpu_held) return;
+    g_idle_last = gpu->done(gpu->self, gpu->value);
+    const int64_t cap = std::min<int64_t>(us_to_qpc(4000), gpu_frame_time() / 2);
+    if (g_idle_last) {
+        g_gpu_margin = std::min(cap, g_gpu_margin + us_to_qpc(200));
+        g_gpu_clean = 0;
+    } else if (++g_gpu_clean >= 30) {
+        g_gpu_margin = std::max(us_to_qpc(250), g_gpu_margin - us_to_qpc(50));
+        g_gpu_clean = 0;
+    }
 }
 
 void add_work(int64_t work) {
@@ -129,17 +360,63 @@ void adapt_margin(int64_t now) {
     }
 }
 
+// The present target one step after `base` on the display's vblank grid, in
+// `target`; false when no clock or the cap is not within 0.5% of the
+// refresh rate. A target that just restarted (late frame, first lock)
+// moves to the nearest aligned instant, at most half a refresh either way:
+// the display shows one frame per blank, so this keeps the late frame's
+// successor on the next free blank instead of skipping one. Otherwise the
+// phase is corrected a quarter of its error per frame, at most 1/32 of a
+// refresh.
+bool vblank_target(const VblankClock* vb, int64_t base, bool restart, int64_t& target) {
+    int64_t vt = 0, per = 0;
+    if (!vb || g_vb_blind || g_vb_off || !vb->sample(vb->self, &vt, &per) || per <= 0) return false;
+    g_vb_per = per;
+    // Only a cap at the refresh rate: at a fraction of it (72 on 144 Hz) the
+    // simulator showed more misses and latency than the plain cadence.
+    if (std::abs(g_interval - per) * 200 > g_interval) return false;
+    int64_t t = base + per;
+    if (!g_vb_lead) g_vb_lead = us_to_qpc(g_vblank_lead.load(std::memory_order_relaxed));
+    const int64_t want = vt - g_vb_lead;
+    int64_t err = (t - want) % per;  // how far t lies after the wanted phase
+    if (err < 0) err += per;
+    if (err > per / 2) err -= per;  // (-per/2, per/2]
+    t -= restart ? err : std::clamp(err / 4, -per / 32, per / 32);
+    target = t;
+    return true;
+}
+
+// A present of the paced chain arriving at `now` (g_lock held): steers the
+// game thread's lead (see above). A stutter (later than half an interval)
+// says nothing about the lead.
+void note_game_sleep_present(int64_t now) {
+    // Count only up to the threshold (a game that never sleeps would overflow).
+    const int quiet = g_sleep_quiet.load(std::memory_order_relaxed);
+    if (quiet >= kSleepActive) return;
+    g_sleep_quiet.store(quiet + 1, std::memory_order_relaxed);  // a game_frame_start reset in between is lost: harmless
+    if (!g_target) return;
+    const int64_t slack = g_target - now;  // > 0: early
+    AcquireSRWLockExclusive(&g_sleep_lock);
+    if (g_sleep_lead) {
+        if (slack < 0 && -slack < g_interval / 2) g_sleep_lead += -slack + g_margin;
+        else if (slack > g_margin) g_sleep_lead -= (slack - g_margin) / 8;
+        g_sleep_lead = std::clamp(g_sleep_lead, us_to_qpc(500), 4 * g_interval);
+    }
+    ReleaseSRWLockExclusive(&g_sleep_lock);
+}
+
 // The caller holds g_lock. False when `chain` is not the one to pace.
-bool select(const void* chain, int fps, int mode, int64_t now) {
-    if (g_primary != chain) {
-        if (g_primary && now - g_primary_last < g_freq) return false;
-        g_primary = chain;
+bool select(const void* chain, int rate, int mode, int64_t now) {
+    const void* primary = g_primary.load(std::memory_order_relaxed);
+    if (primary != chain) {
+        if (primary && now - g_primary_last < g_freq) return false;
+        g_primary.store(chain, std::memory_order_release);
         clear_timing();
     }
-    if (fps != g_fps || mode != g_mode) {
-        g_fps = fps;
+    if (rate != g_rate || mode != g_mode) {
+        g_rate = rate;
         g_mode = mode;
-        g_interval = g_freq / fps;
+        g_interval = g_freq * 1000 / rate;
         clear_timing();
     }
     if (g_reset.exchange(false, std::memory_order_acquire)) clear_timing();
@@ -147,48 +424,95 @@ bool select(const void* chain, int fps, int mode, int64_t now) {
 }
 }  // namespace
 
-uint32_t before_present(const void* chain, int fps, int mode) {
-    if (fps <= 0 || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
+uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* gpu, const VblankClock* vb) {
+    if (rate <= 0 || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
     const int64_t now = qpc();
     uint32_t waited = 0;
-    if (select(chain, fps, mode, now)) {
+    if (select(chain, rate, mode, now)) {
         int64_t release = now;
         if (mode == kFrameStart) {
             // Cadence is held at the start of the frame; present when done.
         } else {
-            if (mode == kLowLatency) {
+            // Once per frame: a present retried without an after_present
+            // (DXGI_ERROR_WAS_STILL_DRAWING) is the same frame.
+            if (mode == kLowLatency && !g_in_frame) {
+                note_game_sleep_present(now);
                 if (g_start) add_work(now - g_start);
-                adapt_margin(now);
+                if (!g_gpu_bound) adapt_margin(now);  // late because of the GPU: not a prediction error
+                gpu_check_idle(gpu);
+                // The frame's work reaches the GPU before the alignment wait,
+                // not when the real present runs after it.
+                if (gpu && !g_gpu_off) gpu->submit(gpu->self);
             }
             if (g_target && now < g_target) {
                 wait_until(g_target);
                 release = qpc();
             }
+            // On the vblank grid, the previous frame should be on screen by
+            // now; still pending: the queue is a refresh behind, drain it.
+            // Unknown (no frame statistics): a missed blank could not be seen
+            // and drained, so no lock.
+            // Frame statistics only for a cap the grid can take (last period seen).
+            const bool vb_fit = g_vb_per && std::abs(g_interval - g_vb_per) * 200 <= g_interval;
+            if (vb && vb_fit && g_target && release - g_target <= us_to_qpc(200)) {
+                const int pending = vb->pending ? vb->pending(vb->self, chain) : -1;
+                g_vb_blind = pending < 0;
+                if (g_vb_locked && pending > 0) {
+                    // The lead did not cover the GPU's tail after the present:
+                    // widen it; narrow it back while no frame misses. Still
+                    // draining at the widest lead: the tail is longer than
+                    // the grid can absorb, and every drain repeats a frame,
+                    // so stop locking to the grid.
+                    const int64_t widest = g_vb_per * 3 / 4;
+                    g_vb_maxed = g_vb_lead >= widest ? g_vb_maxed + 1 : 0;
+                    if (g_vb_maxed >= 3) g_vb_off = true;
+                    g_vb_lead = std::min(g_vb_lead + us_to_qpc(500), widest);
+                    g_vb_clean = 0;
+                    g_target += g_vb_per;
+                    wait_until(g_target);
+                    release = qpc();
+                } else if (g_vb_locked && ++g_vb_clean >= 120) {
+                    g_vb_lead = std::max(us_to_qpc(500), g_vb_lead - us_to_qpc(100));
+                    g_vb_clean = 0;
+                }
+            }
             // On the grid (early or within the spin overshoot): keep it, so
             // the cadence does not drift. Late: restart from this present,
             // never squeezing the next interval to catch up.
-            g_target = g_target && release - g_target <= us_to_qpc(200) ? g_target + g_interval
-                                                                         : release + g_interval;
+            const bool on_grid = g_target && release - g_target <= us_to_qpc(200);
+            int64_t next = on_grid ? g_target + g_interval : release + g_interval;
+            const bool locked = vblank_target(vb, on_grid ? g_target : release, !on_grid || !g_vb_locked, next);
+            g_vb_locked = locked;
+            g_target = next;
         }
         waited = qpc_to_us(release - now);
         g_primary_last = release;
         g_in_frame = true;
+        if (mode == kLowLatency) {  // for game_frame_start
+            g_pub_interval.store(g_vb_locked && g_vb_per ? g_vb_per : g_interval, std::memory_order_relaxed);
+            g_pub_rate.store(g_rate, std::memory_order_relaxed);
+            g_pub_target.store(g_target, std::memory_order_release);
+        }
     }
     ReleaseSRWLockExclusive(&g_lock);
     return waited;
 }
 
-uint32_t after_present(const void* chain, int fps, int mode) {
-    if (fps <= 0 || mode == kPresentEdge || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
+uint32_t after_present(const void* chain, int rate, int mode, const GpuFence* gpu) {
+    if (rate <= 0 || mode == kPresentEdge || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
     uint32_t waited = 0;
-    if (chain == g_primary && g_in_frame && fps == g_fps && mode == g_mode) {
+    if (chain == g_primary.load(std::memory_order_relaxed) && g_in_frame && mode == g_mode) {
         g_in_frame = false;
         const int64_t now = qpc();
         int64_t start = now;
-        if (mode == kLowLatency) {
+        if (mode == kLowLatency && game_sleep_active()) {
+            // The game holds its frame start itself (game_frame_start).
+        } else if (mode == kLowLatency) {
             predict();
-            const int64_t at = g_target - g_predicted - g_margin;
-            if (g_target && now < at) {
+            int64_t at = g_target ? g_target - g_predicted - g_margin : 0;
+            at = std::max(at, gpu_start(gpu));  // may wait for the GPU
+            start = qpc();
+            if (at && start < at) {
                 wait_until(at);
                 start = qpc();
             }
@@ -206,6 +530,47 @@ uint32_t after_present(const void* chain, int fps, int mode) {
     ReleaseSRWLockExclusive(&g_lock);
     return waited;
 }
+
+uint32_t game_frame_start(int rate, int mode) {
+    if (rate <= 0 || mode != kLowLatency) return 0;
+    const int64_t now = qpc();
+    int64_t at = 0;
+    AcquireSRWLockExclusive(&g_sleep_lock);
+    g_sleep_quiet.store(0, std::memory_order_relaxed);
+    const int64_t t0 = g_pub_target.load(std::memory_order_acquire);
+    const int64_t iv = g_pub_interval.load(std::memory_order_relaxed);
+    if (t0 && iv > 0 && g_pub_rate.load(std::memory_order_relaxed) == rate) {
+        if (!g_sleep_lead) g_sleep_lead = 2 * iv;
+        const int64_t lead = g_sleep_lead;
+        // The next free target: after the one given to the frame before
+        // (frames in flight keep theirs), and late enough to be reachable.
+        int64_t t = t0;
+        if (g_sleep_last_t && g_sleep_last_t - t0 < 4 * iv && g_sleep_last_t + iv > t)
+            t += (g_sleep_last_t + iv - t + iv / 2) / iv * iv;
+        if (now + lead > t) t += (now + lead - t + iv - 1) / iv * iv;
+        g_sleep_last_t = t;
+        at = std::min(t - lead, now + iv);  // never more than one interval
+    }
+    ReleaseSRWLockExclusive(&g_sleep_lock);
+    if (at > now) wait_until(at, false);
+    return qpc_to_us(qpc() - now);
+}
+
+Stats stats() {
+    Stats s{};
+    if (!TryAcquireSRWLockShared(&g_lock)) return s;
+    s.rate_mhz = g_rate;
+    s.work_us = g_mode == kLowLatency ? qpc_to_us(g_predicted) : 0;
+    s.margin_us = g_mode == kLowLatency ? qpc_to_us(g_margin) : 0;
+    s.gpu_bound = g_gpu_bound;
+    s.vblank_locked = g_vb_locked;
+    ReleaseSRWLockShared(&g_lock);
+    return s;
+}
+
+void set_vblank_lead(int lead_us) { g_vblank_lead.store(lead_us, std::memory_order_relaxed); }
+
+const void* primary() { return g_primary.load(std::memory_order_acquire); }
 
 void reset() { g_reset.store(true, std::memory_order_release); }
 }  // namespace tessera::limiter
