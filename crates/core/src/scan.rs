@@ -1125,7 +1125,14 @@ fn scan_paths(dir: &Path, paths: &[PathBuf], key: Option<&PakKey>,
     let other_exes = std::sync::OnceLock::new();
     let find_godot_key = |path: &Path, pack: &[u8], start: usize| {
         let is_exe = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-        let own = if is_exe(path) { path.to_path_buf() } else { path.with_extension("exe") };
+        // `game.pck` and `game.exe.pck` belong to `game.exe`.
+        let own = if is_exe(path) {
+            path.to_path_buf()
+        } else if is_exe(&path.with_extension("")) {
+            path.with_extension("")
+        } else {
+            path.with_extension("exe")
+        };
         crate::godot::cached_key(&own, pack, start).or_else(|| *other_exes.get_or_init(|| {
             paths.iter().filter(|p| is_exe(p) && **p != own)
                 .find_map(|exe| crate::godot::cached_key(exe, pack, start))

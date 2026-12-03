@@ -18,7 +18,9 @@ namespace tessera {
 namespace {
 thread_local int t_vendor_depth = 0;
 
-// ---- AMD Anti-Lag 2. Both SDK headers call UpdateAntiLagState(nullptr) once
+#ifdef _WIN64
+// ---- AMD Anti-Lag 2, 64-bit only: the methods are thiscall on x86, which
+// a STDMETHODCALLTYPE hook would mismatch. Both SDK headers call UpdateAntiLagState(nullptr) once
 // a frame, before input is sampled, to insert the driver's delay; a non-null
 // argument sets the mode or marks frame generation frames. The method is the
 // fourth slot in both interfaces (D3D12: IUnknown's three; D3D11: AddRef,
@@ -52,7 +54,6 @@ HRESULT __cdecl hk_amd_create12(IUnknown* outer, REFIID riid, void** out) {
     return hr;
 }
 
-#ifdef _WIN64
 // D3D11 (64-bit only in the SDK): AmdDxExtCreate11(nullptr, out) with *out
 // preset to the Anti-Lag request identifier.
 constexpr uint64_t kAntiLagRequest11 = 0xbf380ebc5ab4d0a6ull;
@@ -94,14 +95,14 @@ bool latency_import_wanted(const char* name) { return name[0] == 'x' && std::str
 void* latency_import_hook(const char* name, void* p) {
     if (!p) return nullptr;
     switch (name[0]) {
+#ifdef _WIN64
         case 'A':
             if (std::strcmp(name, "AmdExtD3DCreateInterface") == 0)
                 return chain(g_amd_create12, p, reinterpret_cast<void*>(&hk_amd_create12), name);
-#ifdef _WIN64
             if (std::strcmp(name, "AmdDxExtCreate11") == 0)
                 return chain(g_amd_create11, p, reinterpret_cast<void*>(&hk_amd_create11), name);
-#endif
             return nullptr;
+#endif
         case 'x':
             if (latency_import_wanted(name)) return chain(g_xell_sleep, p, reinterpret_cast<void*>(&hk_xell_sleep), name);
             return nullptr;

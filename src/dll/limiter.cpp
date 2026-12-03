@@ -226,7 +226,8 @@ int64_t g_sleep_last_t = 0;  // target given to the last held frame
 // the real one), so a game frame start owns M present targets, not one. M is
 // the number of paced presents per game frame start, counted over windows of
 // kFgWindow starts and accepted only when within kFgSlack of a whole multiple
-// (a stutter or a menu without generation leaves it unchanged).
+// (a stutter leaves it unchanged; a menu without generation brings it back
+// to 1 at the next window).
 constexpr int kFgWindow = 32, kFgSlack = 4, kFgMax = 4;
 std::atomic<uint32_t> g_fg_presents{0};  // paced presents, ever (wraps)
 std::atomic<int> g_fg_mult{1};
@@ -263,6 +264,12 @@ void clear_timing() {
     g_gpu_n = g_gpu_at = 0;
     g_gpu_margin = us_to_qpc(1000);
     g_gpu_clean = 0;
+    // Frame generation is counted again (g_lock, then g_sleep_lock).
+    AcquireSRWLockExclusive(&g_sleep_lock);
+    g_fg_mult.store(1, std::memory_order_relaxed);
+    g_fg_starts = 0;
+    g_fg_base = g_fg_presents.load(std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&g_sleep_lock);
 }
 
 int64_t gpu_frame_time() {

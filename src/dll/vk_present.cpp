@@ -300,6 +300,8 @@ extern "C" void VKAPI Tessera_vkGetDeviceQueue2(VkHandle device, const void* inf
     if (queue) queue_record(device, *queue);
 }
 
+static void forget_sleep_device(VkHandle device);
+
 // Frees our fences and forgets the device's queues before the device goes.
 // The game has waited for its queues to go idle, which covers our submits.
 extern "C" void VKAPI Tessera_vkDestroyDevice(VkHandle device, const void* allocator) {
@@ -312,6 +314,7 @@ extern "C" void VKAPI Tessera_vkDestroyDevice(VkHandle device, const void* alloc
         for (QueueOwner& q : g_queues)
             if (q.device == device) q = {};
         ReleaseSRWLockExclusive(&g_queue_lock);
+        forget_sleep_device(device);
     }
     const auto fn = real<PFN_DestroyDevice>(tessera::exports::kvkDestroyDevice);
     if (fn) fn(device, allocator);
@@ -323,17 +326,20 @@ extern "C" void VKAPI Tessera_vkDestroyDevice(VkHandle device, const void* alloc
 // when the frame may start (the game waits on it). The limiter's hold
 // (limiter_game_sleep) runs before the call, so the driver's own delay counts
 // from the held start. Real pointers per device, first come; a device beyond
-// the table keeps the real function.
+// the table keeps the real function. An instance-level lookup gives the
+// loader's trampoline, which dispatches on the device itself.
 using PFN_LatencySleep = VkResult(VKAPI*)(VkHandle, VkSwapchainKHR, const void*);
 constexpr int kSleepDevices = 8;
 static std::atomic<VkHandle> g_sleep_dev[kSleepDevices];  // published after g_sleep_fn
 static PFN_LatencySleep g_sleep_fn[kSleepDevices];
 static SRWLOCK g_sleep_lock = SRWLOCK_INIT;  // serialises lookups that add a device
+static std::atomic<PFN_LatencySleep> g_sleep_trampoline{nullptr};
 
 static VkResult VKAPI Tessera_vkLatencySleepNV(VkHandle device, VkSwapchainKHR swapchain, const void* info) {
     PFN_LatencySleep fn = nullptr;
     for (int i = 0; i < kSleepDevices && !fn; ++i)
         if (g_sleep_dev[i].load(std::memory_order_acquire) == device) fn = g_sleep_fn[i];
+    if (!fn) fn = g_sleep_trampoline.load(std::memory_order_acquire);
     if (!fn) return kDeviceLost;  // never handed out for this device
     tessera::VendorSleep call;
     if (call.outermost()) tessera::pace_game_frame_start();
@@ -344,21 +350,32 @@ static PFN_vkVoidFunction latency_sleep(VkHandle device, PFN_vkVoidFunction p) {
     const auto real_fn = reinterpret_cast<PFN_LatencySleep>(p);
     PFN_vkVoidFunction out = p;
     AcquireSRWLockExclusive(&g_sleep_lock);
+    int free_slot = -1;
+    bool known = false;
     for (int i = 0; i < kSleepDevices; ++i) {
         const VkHandle d = g_sleep_dev[i].load(std::memory_order_relaxed);
         if (d == device) {  // looked up again: the same function, or not ours to wrap
             if (g_sleep_fn[i] == real_fn) out = reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkLatencySleepNV);
+            known = true;
             break;
         }
-        if (!d) {
-            g_sleep_fn[i] = real_fn;
-            g_sleep_dev[i].store(device, std::memory_order_release);
-            out = reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkLatencySleepNV);
-            break;
-        }
+        if (!d && free_slot < 0) free_slot = i;  // slots freed by destroyed devices leave gaps
+    }
+    if (!known && free_slot >= 0) {
+        g_sleep_fn[free_slot] = real_fn;
+        g_sleep_dev[free_slot].store(device, std::memory_order_release);
+        out = reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkLatencySleepNV);
     }
     ReleaseSRWLockExclusive(&g_sleep_lock);
     return out;
+}
+
+// A destroyed device's slot is freed: a later device may get its handle.
+static void forget_sleep_device(VkHandle device) {
+    AcquireSRWLockExclusive(&g_sleep_lock);
+    for (auto& d : g_sleep_dev)
+        if (d.load(std::memory_order_relaxed) == device) d.store(nullptr, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_sleep_lock);
 }
 
 PFN_vkVoidFunction own_device_function(const char* name, PFN_vkVoidFunction p) {
@@ -389,5 +406,14 @@ extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetInstanceProcAddr(VkHandle insta
         return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetInstanceProcAddr);
     if (!strcmp(name, "vkGetDeviceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetDeviceProcAddr);
     if (!strcmp(name, "vkQueuePresentKHR")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkQueuePresentKHR);
+    if (!strcmp(name, "vkLatencySleepNV")) {
+        PFN_LatencySleep expected = nullptr;
+        const auto real_fn = reinterpret_cast<PFN_LatencySleep>(p);
+        // The first trampoline is kept; another one (a second loader) stays unwrapped.
+        if (!g_sleep_trampoline.compare_exchange_strong(expected, real_fn, std::memory_order_acq_rel) &&
+            expected != real_fn)
+            return p;
+        return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkLatencySleepNV);
+    }
     return own_device_function(name, p);
 }
