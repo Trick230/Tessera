@@ -18,6 +18,8 @@ uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags);
 // P1: called by the outermost Present hook after the real Present. In the
 // low-latency mode, holds the start of the next frame until its predicted
 // work fits before the next deadline. Returns the time waited in microseconds.
+// With limiter_reflex, also the frame start of injected NVIDIA Reflex (even
+// without a cap).
 uint32_t pace_after_present(IDXGISwapChain* sc);
 // The same for a present path without DXGI (Vulkan): `chain` identifies the
 // swap chain; `gpu` is its GPU fence (used in limiter mode 1 with limiter_gpu).
