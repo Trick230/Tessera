@@ -124,10 +124,11 @@ pub(crate) fn open(data: &[u8], start: usize, key: Option<&Key>) -> Option<Opene
     } else {
         data.get(dir + 4..)?
     };
-    let entries = directory(listing, count, format, file_base, data.len() as u64)
-        // Godot 3 packs appended to an executable may count from the pack's start.
-        .or_else(|| (format == 1 && s > 0).then(|| directory(listing, count, format, s as u64, data.len() as u64)).flatten())?;
-    Some(Opened::Pack(Pack { format, engine, sparse: flags & SPARSE_BUNDLE != 0, entries }))
+    let sparse = flags & SPARSE_BUNDLE != 0;
+    // Sparse bundles keep their files outside the pack: no bounds to check.
+    let file_len = if sparse { u64::MAX } else { data.len() as u64 };
+    let entries = directory(listing, count, format, file_base, file_len)?;
+    Some(Opened::Pack(Pack { format, engine, sparse, entries }))
 }
 
 fn directory(b: &[u8], count: u32, format: u32, base: u64, file_len: u64) -> Option<Vec<Entry>> {
@@ -245,14 +246,15 @@ fn probe_block(data: &[u8], start: usize) -> Option<(&[u8], bool)> {
         return Some((data.get(dir + 4..)?, true));
     }
     let Some(Opened::Pack(pack)) = open(data, start, None) else { return None };
-    let entry = pack.entries.iter().filter(|e| e.encrypted).min_by_key(|e| e.size)?;
+    // A block shorter than its 40-byte header plus one AES block proves nothing.
+    let entry = pack.entries.iter().filter(|e| e.encrypted && e.size >= 56).min_by_key(|e| e.size)?;
     let at = usize::try_from(entry.offset).ok()?;
     Some((data.get(at..at.checked_add(usize::try_from(entry.size).ok()?)?)?, false))
 }
 
 pub(crate) fn search_key(bytes: &[u8], probe: &[u8], directory: bool) -> Option<Key> {
     let iv: [u8; 16] = probe.get(24..40)?.try_into().ok()?;
-    let first: [u8; 16] = probe.get(40..56)?.try_into().ok()?;
+    let first: [u8; 16] = if directory { probe.get(40..56)?.try_into().ok()? } else { [0; 16] };
     let mut seen = 0usize;
     for window in bytes.windows(32) {
         if !high_entropy(window) { continue; }
@@ -287,11 +289,16 @@ fn high_entropy(w: &[u8]) -> bool {
     distinct >= 20
 }
 
-/// The pack a Godot executable loads first: `<exe stem>.pck` beside it, else
-/// the one embedded in the executable.
-fn main_pack(exe: &std::path::Path) -> Option<std::path::PathBuf> {
-    let pck = exe.with_extension("pck");
-    if pck.is_file() { Some(pck) } else { Some(exe.to_path_buf()) }
+/// The pack a Godot executable loads, in the engine's order: the one embedded
+/// in the executable, else `<exe stem>.pck` beside it, else `<exe name>.pck`.
+fn main_pack(exe: &std::path::Path) -> Option<(std::path::PathBuf, memmap2::Mmap, usize)> {
+    let mut appended = exe.as_os_str().to_owned();
+    appended.push(".pck");
+    [exe.to_path_buf(), exe.with_extension("pck"), appended.into()].into_iter().find_map(|path| {
+        let data = map(&path)?;
+        let start = pack_start(&data)?;
+        Some((path, data, start))
+    })
 }
 
 fn map(path: &std::path::Path) -> Option<memmap2::Mmap> {
@@ -302,20 +309,19 @@ fn map(path: &std::path::Path) -> Option<memmap2::Mmap> {
 
 /// True when `exe` is a Godot game: a pack beside it or inside it.
 pub(crate) fn is_game(exe: &std::path::Path) -> bool {
-    main_pack(exe).and_then(|p| map(&p)).is_some_and(|data| pack_start(&data).is_some())
+    main_pack(exe).is_some()
 }
 
 /// The graphics API the game's project settings select. None when the pack
 /// or its settings cannot be read.
 pub(crate) fn graphics_apis(exe: &std::path::Path) -> Option<crate::pe::ApiSet> {
     use crate::pe::ApiSet;
-    let data = map(&main_pack(exe)?)?;
-    let start = pack_start(&data)?;
+    let (_, data, start) = main_pack(exe)?;
     let mut key = None;
     let pack = match open(&data, start, None)? {
         Opened::Pack(pack) => pack,
         Opened::NeedsKey => {
-            key = find_key(&map(exe)?, &data, start);
+            key = cached_key(exe, &data, start);
             match open(&data, start, key.as_ref())? {
                 Opened::Pack(pack) => pack,
                 Opened::NeedsKey => return None,
@@ -325,7 +331,7 @@ pub(crate) fn graphics_apis(exe: &std::path::Path) -> Option<crate::pe::ApiSet> 
     let settings = match pack.find("project.binary") {
         Some(entry) => {
             if entry.encrypted && key.is_none() {
-                key = find_key(&map(exe)?, &data, start);
+                key = cached_key(exe, &data, start);
             }
             pack.read(&data, entry, key.as_ref())?.into_owned()
         }
@@ -334,8 +340,31 @@ pub(crate) fn graphics_apis(exe: &std::path::Path) -> Option<crate::pe::ApiSet> 
     Some(ApiSet(match renderer(pack.engine, &settings) {
         Renderer::Vulkan => ApiSet::VULKAN,
         Renderer::D3d12 => ApiSet::D3D12,
-        Renderer::OpenGl => ApiSet::OPENGL,
+        Renderer::OpenGl { angle: false } => ApiSet::OPENGL,
+        // ANGLE draws OpenGL through Direct3D 11.
+        Renderer::OpenGl { angle: true } => ApiSet::OPENGL | ApiSet::D3D11,
     }))
+}
+
+/// The key of `exe` for the pack in `pack` at `start`, searched once per
+/// executable build (path, size and modification time) and process.
+pub(crate) fn cached_key(exe: &std::path::Path, pack: &[u8], start: usize) -> Option<Key> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Id = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+    static KEYS: OnceLock<Mutex<HashMap<Id, Option<Key>>>> = OnceLock::new();
+    let meta = std::fs::metadata(exe).ok()?;
+    let id = (exe.to_path_buf(), meta.len(), meta.modified().ok());
+    let keys = KEYS.get_or_init(Default::default);
+    if let Some(key) = keys.lock().ok()?.get(&id) {
+        return *key;
+    }
+    let key = map(exe).and_then(|exe_data| find_key(&exe_data, pack, start));
+    // A miss is only remembered when the search could have found it.
+    if key.is_some() || probe_block(pack, start).is_some() {
+        keys.lock().ok()?.insert(id, key);
+    }
+    key
 }
 
 /// The renderer the project selects (project.binary, ECFG format).
@@ -343,16 +372,22 @@ pub(crate) fn graphics_apis(exe: &std::path::Path) -> Option<crate::pe::ApiSet> 
 pub(crate) enum Renderer {
     Vulkan,
     D3d12,
-    OpenGl,
+    /// Compatibility renderer; `angle` when it may run on ANGLE (Direct3D 11).
+    OpenGl { angle: bool },
 }
 
 pub(crate) fn renderer(engine: (u32, u32), settings: &[u8]) -> Renderer {
     if engine.0 < 4 {
-        return Renderer::OpenGl; // GLES3/GLES2
+        return Renderer::OpenGl { angle: false }; // GLES3/GLES2
     }
     let method = setting(settings, "rendering/renderer/rendering_method");
     if method.as_deref() == Some("gl_compatibility") {
-        return Renderer::OpenGl;
+        let driver = setting(settings, "rendering/gl_compatibility/driver.windows")
+            .or_else(|| setting(settings, "rendering/gl_compatibility/driver"));
+        // Godot 4.3+ falls back to ANGLE on GPUs without OpenGL 3.3 unless told not to.
+        let fallback = bool_setting(settings, "rendering/gl_compatibility/fallback_to_angle")
+            .unwrap_or(engine >= (4, 3));
+        return Renderer::OpenGl { angle: driver.as_deref() == Some("opengl3_angle") || fallback };
     }
     let driver = setting(settings, "rendering/rendering_device/driver.windows")
         .or_else(|| setting(settings, "rendering/rendering_device/driver"));
@@ -364,6 +399,22 @@ pub(crate) fn renderer(engine: (u32, u32), settings: &[u8]) -> Renderer {
 
 /// A string project setting from project.binary.
 fn setting(b: &[u8], name: &str) -> Option<String> {
+    let value = raw_setting(b, name)?;
+    // Variant: type 4 (STRING) in the low byte, then a length-prefixed UTF-8 string.
+    if u32_at(value, 0)? & 0xFF != 4 { return None; }
+    let slen = u32_at(value, 4)? as usize;
+    std::str::from_utf8(value.get(8..8 + slen)?).ok().map(str::to_string)
+}
+
+/// A boolean project setting (Variant type 1, then a 32-bit value).
+fn bool_setting(b: &[u8], name: &str) -> Option<bool> {
+    let value = raw_setting(b, name)?;
+    if u32_at(value, 0)? & 0xFF != 1 { return None; }
+    Some(u32_at(value, 4)? != 0)
+}
+
+/// A project setting's encoded Variant.
+fn raw_setting<'a>(b: &'a [u8], name: &str) -> Option<&'a [u8]> {
     if !b.starts_with(b"ECFG") { return None; }
     let count = u32_at(b, 4)?;
     let mut at = 8usize;
@@ -375,11 +426,9 @@ fn setting(b: &[u8], name: &str) -> Option<String> {
         let value = b.get(at + 4..at + 4 + vlen)?;
         at += 4 + vlen;
         let key_end = key.iter().position(|&c| c == 0).unwrap_or(key.len());
-        if &key[..key_end] != name.as_bytes() { continue; }
-        // Variant: type 4 (STRING) in the low byte, then a length-prefixed UTF-8 string.
-        if u32_at(value, 0)? & 0xFF != 4 { return None; }
-        let slen = u32_at(value, 4)? as usize;
-        return std::str::from_utf8(value.get(8..8 + slen)?).ok().map(str::to_string);
+        if &key[..key_end] == name.as_bytes() {
+            return Some(value);
+        }
     }
     None
 }
@@ -462,7 +511,7 @@ fn shader_at(b: &[u8], at: usize, code: Code, out: &mut Vec<u8>) -> Option<usize
     let compressed = u32_at(b, at + 4)? as usize;
     let flags = u32_at(b, at + 8)?;
     let size = u32_at(b, at + 12)? as usize;
-    if stage > 8 || compressed < 16 || flags & !(FLAG_ZSTD | FLAG_SMOLV) != 0 || size > MAX_DECODED {
+    if stage > 9 || compressed < 16 || flags & !(FLAG_ZSTD | FLAG_SMOLV) != 0 || size > MAX_DECODED {
         return None;
     }
     let payload = b.get(at + 16..(at + 16).checked_add(compressed)?)?;
@@ -498,13 +547,24 @@ pub(crate) fn md5_digest(data: &[u8]) -> [u8; 16] {
         4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
         6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
-    let k: [u32; 64] = std::array::from_fn(|i| ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32);
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
     let mut h: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 { msg.push(0); }
-    msg.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_le_bytes());
-    for block in msg.chunks_exact(64) {
+    // Whole blocks straight from the input, then the padded tail (one or two blocks).
+    let whole = data.len() & !63;
+    let mut tail = data[whole..].to_vec();
+    tail.push(0x80);
+    while tail.len() % 64 != 56 { tail.push(0); }
+    tail.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_le_bytes());
+    for block in data[..whole].chunks_exact(64).chain(tail.chunks_exact(64)) {
         let m: [u32; 16] = std::array::from_fn(|i| u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap()));
         let [mut a, mut b, mut c, mut d] = h;
         for i in 0..64 {
@@ -514,7 +574,7 @@ pub(crate) fn md5_digest(data: &[u8]) -> [u8; 16] {
                 2 => (b ^ c ^ d, (3 * i + 5) % 16),
                 _ => (c ^ (b | !d), (7 * i) % 16),
             };
-            let f = f.wrapping_add(a).wrapping_add(k[i]).wrapping_add(m[g]);
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
             a = d;
             d = c;
             c = b;
@@ -651,6 +711,9 @@ pub(crate) mod tests {
         assert_eq!(hex(md5_digest(b"")), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(hex(md5_digest(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(hex(md5_digest(&[b'a'; 1000])), "cabe45dcc9ae5b66ba86600cca6b8ba8");
+        // A whole last block, and a tail that pads into a second block.
+        assert_eq!(hex(md5_digest(&[b'a'; 64])), "014842d480b571495a4a0363793f7367");
+        assert_eq!(hex(md5_digest(&[b'a'; 120])), "5f61c0ccad4cac44c75ff505e1f1e537");
     }
 
     #[test]
@@ -723,8 +786,12 @@ pub(crate) mod tests {
         assert_eq!(renderer((4, 3), &binary(&[])), Renderer::Vulkan);
         assert_eq!(renderer((4, 3), &binary(&[("rendering/rendering_device/driver.windows", "d3d12")])), Renderer::D3d12);
         assert_eq!(renderer((4, 3), &binary(&[("application/config/name", "x"),
-            ("rendering/renderer/rendering_method", "gl_compatibility")])), Renderer::OpenGl);
-        assert_eq!(renderer((3, 5), &binary(&[])), Renderer::OpenGl);
+            ("rendering/renderer/rendering_method", "gl_compatibility")])), Renderer::OpenGl { angle: true });
+        assert_eq!(renderer((4, 2), &binary(&[("rendering/renderer/rendering_method", "gl_compatibility")])),
+            Renderer::OpenGl { angle: false });
+        assert_eq!(renderer((4, 2), &binary(&[("rendering/renderer/rendering_method", "gl_compatibility"),
+            ("rendering/gl_compatibility/driver.windows", "opengl3_angle")])), Renderer::OpenGl { angle: true });
+        assert_eq!(renderer((3, 5), &binary(&[])), Renderer::OpenGl { angle: false });
     }
 
     #[test]
