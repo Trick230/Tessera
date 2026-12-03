@@ -114,6 +114,7 @@ struct Context {
         std::vector<VkPhysicalDevice> physical_devices(count);
         if (count_devices(instance, &count, physical_devices.data()) != VK_SUCCESS) return false;
         VkPhysicalDevice physical{};
+        bool ambiguous = false;
         for (const auto found : physical_devices) {
             VkPhysicalDeviceProperties props{};
             properties(found, &props);
@@ -121,13 +122,21 @@ struct Context {
                 || (props.vendorID == header.vendor && props.deviceID == header.device
                     && std::memcmp(props.pipelineCacheUUID, header.cache_uuid, VK_UUID_SIZE) == 0))) {
                 if (automatic && physical) {
-                    fprintf(stderr, "cannot select the Unleashed graphics adapter automatically on this system\n");
-                    return false;
+                    // A discrete GPU wins over an integrated one (hybrid laptops); two of a kind are ambiguous.
+                    const bool discrete = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+                    const bool held = selected.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+                    if (discrete == held) ambiguous = true;
+                    if (!discrete || held) continue;
+                    ambiguous = false;
                 }
                 physical = found;
                 selected = props;
                 if (!automatic) break;
             }
+        }
+        if (ambiguous) {
+            fprintf(stderr, "cannot select the graphics adapter automatically on this system\n");
+            return false;
         }
         if (!physical) {
             fprintf(stderr, "the recorded Vulkan device and driver cache UUID are unavailable\n");
@@ -175,7 +184,14 @@ struct Context {
         // Features such as robustness change driver codegen and cache keys: replay the game's own set.
         if (recorded && create_recorded(physical, make_device, queue, *recorded)) descriptor_indexing = true;
         else if (recorded) fprintf(stderr, "the recorded Vulkan device state was rejected; replaying with all features\n");
-        const auto seed = read_checkpoint(checkpoint, header);
+        // A recording without a device (made from the shader scan) takes the selected one's identity.
+        Header identity = header;
+        if (automatic) {
+            identity.vendor = selected.vendorID;
+            identity.device = selected.deviceID;
+            std::memcpy(identity.cache_uuid, selected.pipelineCacheUUID, VK_UUID_SIZE);
+        }
+        const auto seed = read_checkpoint(checkpoint, identity);
         const VkPipelineCacheCreateInfo cache_info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0,
             seed.size(), seed.empty() ? nullptr : seed.data()};
         return (device || make_device(physical, &info, nullptr, &device) == VK_SUCCESS)
@@ -424,7 +440,10 @@ int run(const wchar_t* recording, const wchar_t* output, const wchar_t* checkpoi
         }
         if (_fseeki64(file, sizeof(header), SEEK_SET)) return 1;
     }
-    if (!context.initialize(header, checkpoint, has_device ? &recorded : nullptr)) {
+    // Recordings made from the shader scan name no device: any GPU of the system replays them.
+    static constexpr uint8_t no_uuid[VK_UUID_SIZE]{};
+    const bool any_device = !header.vendor && !header.device && !std::memcmp(header.cache_uuid, no_uuid, VK_UUID_SIZE);
+    if (!context.initialize(header, checkpoint, has_device ? &recorded : nullptr, any_device)) {
         fprintf(stderr, "cannot create a compatible Vulkan device or pipeline cache\n");
         return 1;
     }

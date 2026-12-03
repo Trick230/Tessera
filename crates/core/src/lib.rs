@@ -28,6 +28,7 @@ pub mod shader_check;
 pub mod shaders;
 pub mod streams;
 pub mod uecvars;
+pub mod vulkan_synth;
 mod unity;
 pub mod unleashed;
 pub mod warm;
