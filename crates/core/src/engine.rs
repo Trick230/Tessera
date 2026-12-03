@@ -8,6 +8,7 @@ pub enum Engine {
     Unreal { io_store: bool },
     Unity,
     ReEngine,
+    Godot,
     Unknown,
 }
 
@@ -18,6 +19,7 @@ impl Engine {
             Engine::Unreal { io_store: false } => "Unreal",
             Engine::Unity => "Unity",
             Engine::ReEngine => "RE Engine",
+            Engine::Godot => "Godot",
             Engine::Unknown => "Unknown",
         }
     }
@@ -33,7 +35,18 @@ pub fn detect(root: &Path) -> Engine {
     if root.join("re_chunk_000.pak").is_file() {
         return Engine::ReEngine;
     }
+    if is_godot(root) {
+        return Engine::Godot;
+    }
     Engine::Unknown
+}
+
+/// A top-level executable with a Godot pack beside it or inside it.
+fn is_godot(root: &Path) -> bool {
+    let Ok(files) = std::fs::read_dir(root) else { return false };
+    files.flatten().map(|f| f.path()).any(|p| {
+        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) && crate::godot::is_game(&p)
+    })
 }
 
 /// `<Project>/Content/Paks/*.utoc` means UE 4.26+ IoStore containers.

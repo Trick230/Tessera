@@ -592,6 +592,22 @@ fn shader_state(
                 format!("{} of {} objects read", count(decoded), count(c.unity_shader_objects)),
                 Vec::new(), if failed > 0 { WARN } else { OK }));
         }
+        if c.godot_packs > 0 {
+            let (value, detail, tone) = if c.godot_shader_caches > 0 {
+                let mut value = format!("{} baked shader stages", count(c.godot_shaders));
+                if c.godot_shaders_failed > 0 {
+                    value.push_str(&format!(", {} for other platforms or unreadable", count(c.godot_shaders_failed)));
+                }
+                (value, "Precompiled by the game's export (shader baker).", OK)
+            } else {
+                ("None baked".to_string(),
+                 "The game compiles its shaders from source while playing; only a pipeline recording can prepare them.", NEUTRAL)
+            };
+            rows.push(line("Godot shaders", value, vec![detail.to_string()], tone));
+            if c.godot_locked > 0 {
+                d.push(format!("{} encrypted Godot pack entries could not be opened.", count(c.godot_locked)));
+            }
+        }
         if c.unreal_libraries_unreadable > 0 {
             rows.push(line("Unreal shader libraries", format!("{} unreadable", count(c.unreal_libraries_unreadable)), Vec::new(), WARN));
         }

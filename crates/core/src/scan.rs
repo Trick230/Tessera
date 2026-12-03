@@ -72,6 +72,13 @@ pub struct ScanStats {
     pub unreal_shaders_dxbc: u64,
     pub unreal_shaders_dxil: u64,
     pub unreal_shaders_spirv: u64,
+    /// Godot packs, packs or entries left encrypted (no key found), shader
+    /// baker caches and the shader stages decoded from them.
+    pub godot_packs: u64,
+    pub godot_locked: u64,
+    pub godot_shader_caches: u64,
+    pub godot_shaders: u64,
+    pub godot_shaders_failed: u64,
 }
 
 impl ScanStats {
@@ -102,6 +109,11 @@ impl ScanStats {
         self.unreal_shaders_dxbc += o.unreal_shaders_dxbc;
         self.unreal_shaders_dxil += o.unreal_shaders_dxil;
         self.unreal_shaders_spirv += o.unreal_shaders_spirv;
+        self.godot_packs += o.godot_packs;
+        self.godot_locked += o.godot_locked;
+        self.godot_shader_caches += o.godot_shader_caches;
+        self.godot_shaders += o.godot_shaders;
+        self.godot_shaders_failed += o.godot_shaders_failed;
     }
 }
 
@@ -576,6 +588,48 @@ impl Found {
         self.search(bytes, 0);
     }
 
+    /// A Godot pack in `data` (a .pck or an executable): baker shader caches
+    /// are decoded exactly; encrypted entries are decrypted with the key
+    /// found in the game executable and searched like loose files.
+    fn search_godot(&mut self, data: &[u8], key: impl Fn(&[u8], usize) -> Option<crate::godot::Key>) {
+        use crate::godot::{self, Opened};
+        let Some(start) = godot::pack_start(data) else { return };
+        let mut opened = godot::open(data, start, None);
+        let needs_key = match &opened {
+            Some(Opened::NeedsKey) => true,
+            Some(Opened::Pack(pack)) => pack.has_encrypted(),
+            None => return,
+        };
+        self.stats.godot_packs += 1;
+        let key = if needs_key { key(data, start) } else { None };
+        if key.is_some() && opened == Some(Opened::NeedsKey) {
+            opened = godot::open(data, start, key.as_ref());
+        }
+        let Some(Opened::Pack(pack)) = opened else {
+            self.stats.godot_locked += 1;
+            return;
+        };
+        for entry in &pack.entries {
+            let Some(bytes) = pack.read(data, entry, key.as_ref()) else {
+                self.stats.godot_locked += u64::from(entry.encrypted);
+                continue;
+            };
+            let baked = godot::shader_cache(&bytes, |kind, code| match kind {
+                godot::Code::Spirv => { self.record_spirv(code); }
+                godot::Code::Dxil => {
+                    if let Some(c) = container_at(code) { self.record(&c, &code[..c.len]); }
+                }
+            });
+            if let Some(baked) = baked {
+                self.stats.godot_shader_caches += 1;
+                self.stats.godot_shaders += baked.shaders;
+                self.stats.godot_shaders_failed += baked.failed;
+            } else if entry.encrypted {
+                self.search(&bytes, 0);
+            }
+        }
+    }
+
     fn search_unity(&mut self, bytes: &[u8]) -> bool {
         let decode_spirv = self.api.includes(ShaderApi::Vulkan);
         if [b"UnityFS\0".as_slice(), b"UnityWeb\0", b"UnityRaw\0"].iter().any(|s| bytes.starts_with(s)) {
@@ -922,7 +976,8 @@ fn counted_spirv(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 fn scan_file(path: &Path, oodle: Option<Oodle>, key: Option<&PakKey>, api: ShaderApi,
-             read_group: impl FnMut(&[u8], &mut Vec<u8>) -> Option<()>) -> Found {
+             read_group: impl FnMut(&[u8], &mut Vec<u8>) -> Option<()>,
+             godot_key: impl Fn(&[u8], usize) -> Option<crate::godot::Key>) -> Found {
     let mut f = Found { oodle, api, ..Found::default() };
     let Ok(file) = fs::File::open(path) else { return f };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -959,6 +1014,9 @@ fn scan_file(path: &Path, oodle: Option<Oodle>, key: Option<&PakKey>, api: Shade
         || f.search_compressed_unity_web(path, &map);
     if (!pak.opened || pak.unreadable > 0) && !apk && !unity {
         f.search(&map, 0);
+    }
+    if map.starts_with(b"GDPC") || extension.eq_ignore_ascii_case("exe") {
+        f.search_godot(&map, godot_key);
     }
     if map.starts_with(b"PK\x03\x04") {
         f.search_zip(&map);
@@ -1012,11 +1070,23 @@ fn scan_paths(dir: &Path, paths: &[PathBuf], key: Option<&PakKey>,
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(SCAN_THREADS);
     let catalog = std::sync::OnceLock::new();
     let archive_key = |p: &Path| detected.and_then(|keys| keys.for_archive(p)).or(key);
+    // One Godot key per game, from the first executable that opens a locked pack.
+    let godot_key = std::sync::OnceLock::new();
+    let find_godot_key = |pack: &[u8], start: usize| *godot_key.get_or_init(|| {
+        paths.iter()
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+            .find_map(|exe| {
+                let file = fs::File::open(exe).ok()?;
+                // SAFETY: read-only map, as in scan_file.
+                let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+                crate::godot::find_key(&map, pack, start)
+            })
+    });
     let scan = || paths.par_iter().map(|p| {
         scan_file(p, oodle, archive_key(p), api, |id, out| {
             catalog.get_or_init(|| crate::unreal_io::Catalog::new(paths, archive_key))
                 .read_group(id, p, oodle, out)
-        })
+        }, find_godot_key)
     }).reduce(Found::default, Found::merge);
     let mut found = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
         Ok(pool) => pool.install(scan),
@@ -1191,6 +1261,11 @@ pub struct ScanRecord {
     pub unreal_shaders_dxbc: Option<u64>,
     pub unreal_shaders_dxil: Option<u64>,
     pub unreal_shaders_spirv: Option<u64>,
+    pub godot_packs: Option<u64>,
+    pub godot_locked: Option<u64>,
+    pub godot_shader_caches: Option<u64>,
+    pub godot_shaders: Option<u64>,
+    pub godot_shaders_failed: Option<u64>,
 }
 
 pub fn record_at(base: &Path) -> Option<ScanRecord> {
@@ -1212,6 +1287,9 @@ pub fn record_at(base: &Path) -> Option<ScanRecord> {
         unreal_shaders_dxbc: value("unreal_shaders_dxbc "),
         unreal_shaders_dxil: value("unreal_shaders_dxil "),
         unreal_shaders_spirv: value("unreal_shaders_spirv "),
+        godot_packs: value("godot_packs "), godot_locked: value("godot_locked "),
+        godot_shader_caches: value("godot_shader_caches "), godot_shaders: value("godot_shaders "),
+        godot_shaders_failed: value("godot_shaders_failed "),
     })
 }
 
@@ -1294,13 +1372,15 @@ pub fn scan_game_for(exe: &Path, root: &Path, api: ShaderApi) -> io::Result<Scan
     fs::rename(export_temp, export)?;
     let key_temp = with_suffix(&base, ".key.tmp");
     fs::write(&key_temp, format!(
-        "{key}\ninvalid {}\nunsupported {}\nunreal_packages {}\nunreadable_unreal_packages {}\nlocked_unreal_paks {}\nauto_key_archives {}\nglsl {}\nspirv {}\ndxil {}\ncpk_entries {}\ndcx_entries {}\nzip_entries {}\napk_entries {}\nunity_entries {}\nunreadable_unity_entries {}\nunity_shader_objects {}\nunreadable_unity_shader_objects {}\nunreal_libraries_unreadable {}\nunreal_shaders_expected {}\nunreal_shaders_decoded {}\nunreal_shaders_dxbc {}\nunreal_shaders_dxil {}\nunreal_shaders_spirv {}\n",
+        "{key}\ninvalid {}\nunsupported {}\nunreal_packages {}\nunreadable_unreal_packages {}\nlocked_unreal_paks {}\nauto_key_archives {}\nglsl {}\nspirv {}\ndxil {}\ncpk_entries {}\ndcx_entries {}\nzip_entries {}\napk_entries {}\nunity_entries {}\nunreadable_unity_entries {}\nunity_shader_objects {}\nunreadable_unity_shader_objects {}\nunreal_libraries_unreadable {}\nunreal_shaders_expected {}\nunreal_shaders_decoded {}\nunreal_shaders_dxbc {}\nunreal_shaders_dxil {}\nunreal_shaders_spirv {}\ngodot_packs {}\ngodot_locked {}\ngodot_shader_caches {}\ngodot_shaders {}\ngodot_shaders_failed {}\n",
         stats.invalid, stats.skipped, stats.unreal_packages, stats.unreadable_unreal_packages, stats.locked_unreal_paks,
         detected.count(), stats.glsl, stats.spirv, stats.dxil, stats.cpk_entries, stats.dcx_entries, stats.zip_entries, stats.apk_entries,
         stats.unity_entries, stats.unreadable_unity_entries,
         stats.unity_shader_objects, stats.unreadable_unity_shader_objects,
         stats.unreal_libraries_unreadable, stats.unreal_shaders_expected, stats.unreal_shaders_decoded,
-        stats.unreal_shaders_dxbc, stats.unreal_shaders_dxil, stats.unreal_shaders_spirv
+        stats.unreal_shaders_dxbc, stats.unreal_shaders_dxil, stats.unreal_shaders_spirv,
+        stats.godot_packs, stats.godot_locked, stats.godot_shader_caches, stats.godot_shaders,
+        stats.godot_shaders_failed
     ))?;
     fs::rename(key_temp, key_path(&base))?;
     Ok(stats)
@@ -1326,6 +1406,33 @@ mod tests {
             (entry.name().to_owned(), bytes)
         }).collect();
         (found, entries)
+    }
+
+    #[test]
+    fn decodes_godot_baked_shader_caches_and_counts_locked_entries() {
+        use crate::godot::tests::{baked_cache, pack, test_key};
+        let dir = tempfile::tempdir().unwrap();
+        let spirv: Vec<u8> = spirv_compute_fixture().into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut dxil = container(0x0006_0060, 9);
+        dxil[36..40].copy_from_slice(b"DXIL");
+        let vulkan = baked_cache(0x4356_5053, &[spirv.clone()], true);
+        let d3d12 = baked_cache(0x4344_3344, &[dxil.clone()], true);
+        let key = test_key();
+        let pck = pack(&[
+            (".godot/shader_cache/A/x.vulkan.cache", &vulkan, false),
+            (".godot/shader_cache/A/x.d3d12.cache", &d3d12, false),
+            ("secret.gd", b"extends Node\n", true),
+        ], Some(&key), false);
+        fs::write(dir.path().join("game.pck"), pck).unwrap();
+        let (found, entries) = exported(dir.path());
+        assert_eq!(found.stats.godot_packs, 1);
+        assert_eq!(found.stats.godot_shader_caches, 2);
+        assert_eq!(found.stats.godot_shaders, 2);
+        assert_eq!(found.stats.godot_shaders_failed, 0);
+        // No executable holds the key: the encrypted entry stays unread.
+        assert_eq!(found.stats.godot_locked, 1);
+        assert!(entries.values().any(|bytes| *bytes == spirv));
+        assert!(entries.values().any(|bytes| *bytes == dxil));
     }
 
     #[test]
@@ -1832,8 +1939,8 @@ mod tests {
         let key_path = dir.path().join("test.key");
         fs::write(&key_path, "07".repeat(32)).unwrap();
         let key = PakKey::from_file(&key_path).unwrap();
-        assert_eq!(scan_file(&package_path, None, None, ShaderApi::All, |_, _| None).stats.locked_unreal_paks, 1);
-        let f = scan_file(&package_path, None, Some(&key), ShaderApi::All, |_, _| None);
+        assert_eq!(scan_file(&package_path, None, None, ShaderApi::All, |_, _| None, |_, _| None).stats.locked_unreal_paks, 1);
+        let f = scan_file(&package_path, None, Some(&key), ShaderApi::All, |_, _| None, |_, _| None);
         assert_eq!((f.stats.unreal_packages, f.stats.locked_unreal_paks, f.stats.unreadable_unreal_packages), (1, 0, 0));
         assert_eq!(f.shaders[&hash_of(&shader)].code, shader);
     }
