@@ -243,14 +243,15 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
 - Phase 1: M1 (DXGI + NVAPI budget/description hooks, also before the first device), M2 (off by default),
   P1, P2 (off by default), P3, P5, P6, S7, basic D2, optional slow D3D11 context call records.
 - Phase 2: S1 across engines (Unreal PAK, IoStore incl. encrypted blocks, shader libraries up to UE 5.8,
-  AES key from the executable; Unity bundles, WebGL archives, APK, SMOL-V; recompiled games' embedded
-  shaders and disk caches), bytecode exported per API. S5 `tessera_warm.exe` (watchdog that never kills,
+  AES key from the executable; Unity bundles, WebGL archives, APK, SMOL-V; Godot 3/4 packs, embedded or
+  appended, encrypted ones with the key from the executable, renderer from the project settings, shader
+  baker caches; recompiled games' embedded shaders and disk caches), bytecode exported per API. S5 `tessera_warm.exe` (watchdog that never kills,
   incremental warm-up, geometry shaders, pixel shaders paired with compatible game vertex shaders), S6,
   coverage meter, NVIDIA cache status and per-game cache clearing.
 - Pregame pipelines without a recording (2026-12-03, unmeasured on a real GPU): D3D12 builds every
-  scanned vertex, pixel and compute shader on several threads, with the game's root signatures (embedded
-  or serialized in its files) or one made from the shader's bindings, pixel shaders paired with a linking
-  game vertex shader; Vulkan compute pipelines from the SPIR-V's own layout join the recording replay.
+  scanned vertex, pixel, geometry and compute shader on several threads, with the game's root signatures (embedded
+  or serialized in its files) or one made from the shader's bindings, pixel and geometry shaders paired
+  with a linking game vertex shader; Vulkan compute pipelines from the SPIR-V's own layout join the recording replay.
   Verified on WARP in the smoke test; whether inferred state hits the driver cache needs a game test.
 - Phase 3 (off by default): M3/M4/M5/M10 mip residency (tiled tier 2 only), M11 working-set meter (on),
   C3, deferred contexts, device replacement takeover, opt-in feature level 11_1 (`d3d11_prefer_11_1`).
@@ -272,6 +273,10 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   limiter, P5/P6 and session recording only (not the phase 6 layer; no M1). Vulkan-only games: built as
   `vulkan-1.dll` (`tessera_vulkan.dll`), wraps `vkQueuePresentKHR`; limiter, P5 and session recording.
   Same bench numbers on all three APIs (mean ~10.9 ms, p99 16.4 ms, 0 misses).
+- Also (all off by default, simulated): GPU-completion hold when GPU-bound, fractional and automatic
+  VRR caps, TPAUSE/MWAITX spin, vblank lock on fixed-refresh displays, RTSS OSD numbers, and the game
+  thread's frame start held through its latency SDK (`limiter_game_sleep`: Reflex on D3D11/D3D12/Vulkan,
+  Anti-Lag 2, XeLL) with frame generation pairing (2x at 120: 41.7 -> 26.0 ms in the simulator).
 - Compared by reading Special K, LatencyFleX, DXVK, gamescope, MangoHud and the AMD Anti-Lag 2 SDK
   (RTSS, NVIDIA, AMD and Intel limiters by their documentation). Tessera's edge today: p90 work
   prediction, adaptive margin, no catch-up after a stutter.
@@ -314,14 +319,12 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
 
 **What is left (in order):**
 0. Shaders: measure the pregame D3D12 build (first-session frame times) and Vulkan scan pipelines (cache
-   hits in **Play and verify cache**); then hull/domain/geometry/mesh stages, Vulkan graphics from SPIR-V,
-   stripped DXBC bindings (`dcl_*`), Godot encrypted PCKs and engine detection (lost work, to redo).
-1. Limiter, next step to pick: (a) GPU completion feedback in the prediction (fence based, like
-   LatencyFleX) so the queue does not fill when GPU-bound; (b) vblank anchoring on fixed-refresh displays;
-   (c) PresentMon head-to-head against RTSS, the NVIDIA limiter, Steam and Special K. Further ideas:
-   D3D11 `Flush` before the mode-1 alignment wait, a GPU-bound synthetic bench, fractional and automatic
-   VRR caps (`fps_limit` is an integer today), sleeping on the game thread via Reflex/Anti-Lag 2/XeLL
-   markers, `MWAITX`/`TPAUSE` spin, frame generation pairing.
+   hits in **Play and verify cache**); a Godot game with baked shaders and one with an encrypted pack;
+   then hull/domain/mesh stages, Vulkan graphics from SPIR-V, stripped DXBC bindings (`dcl_*`).
+1. Limiter: measure on real games (PresentMon head-to-head against RTSS, the NVIDIA limiter, Steam and
+   Special K; `limiter_game_sleep` with Reflex, Anti-Lag 2, XeLL and with frame generation) before any
+   default changes. Not covered: frame generation groups not aligned to game frames, Reflex latency
+   markers, the FSR 3.1 frame generation DLL.
 2. U1 A/B in FF7R: base `ue_streaming` vs `ue_drs_off` vs `ue_rt_grow` (2 rounds), then `ue_pool_vram`,
    `ue_shaders_on_load`, `ue_load_limits`. Then decide whether `ue_streaming` and R1 become defaults for
    Unreal games (both measured as gains).
