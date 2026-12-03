@@ -27,6 +27,7 @@ enum TesseraShaderStage {
     TESSERA_STAGE_PS = 4,
     TESSERA_STAGE_CS = 5,
     TESSERA_STAGE_GS_SO = 6,  // geometry shader with stream output (needs the SO declaration)
+    TESSERA_STAGE_ROOT_SIGNATURE = 7,  // <scan base>.rs.tshd: serialized root signature found by a D3D12 scan
 };
 
 // Bits in TesseraShaderEntry.flags and in `d` of SHADER session records.

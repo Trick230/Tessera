@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// D3D12 offline pipeline build from scanned bytecode (S3, S4), included by
+// main.cpp inside its anonymous namespace (uses Shader, signature, Log).
+//
+// Without a recording there is no pipeline description, so each shader is
+// built into a valid pipeline that is as close to the game's as the files
+// allow:
+//   root signature: the shader's own (RTS0), else the game's root signatures
+//     (every RTS0 in its shaders and serialized root signatures found by the
+//     scan, most used first; the runtime rejects one that does not cover the
+//     shader's bindings before compiling anything), else one made from the
+//     shader's bindings (PSV0);
+//   pixel shaders: paired with a game vertex shader whose outputs link to
+//     their inputs (DXBC ones get a generated vertex shader otherwise);
+//   vertex shaders not used by any pair: built alone (depth only);
+//   compute: one pipeline each.
+// Pipelines are created on several threads (PSO creation is free-threaded and
+// the driver compiles in the calling thread). "try" lines are written before
+// each creation, so a crash marks only the pipelines in flight as failed.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <tuple>
+
+namespace d3d12_build {
+
+// DXBC part payload by FourCC, empty when missing.
+std::span<const uint8_t> part(const uint8_t* b, size_t n, const char* fourcc) {
+    if (n < 32 || memcmp(b, "DXBC", 4) != 0) return {};
+    uint32_t parts = 0;
+    memcpy(&parts, b + 28, 4);
+    if (parts > 64 || 32 + 4ull * parts > n) return {};
+    for (uint32_t i = 0; i < parts; ++i) {
+        uint32_t off = 0, size = 0;
+        memcpy(&off, b + 32 + 4 * i, 4);
+        if (off + 8ull > n) return {};
+        memcpy(&size, b + off + 4, 4);
+        if (memcmp(b + off, fourcc, 4) != 0) continue;
+        if (off + 8ull + size > n) return {};
+        return {b + off + 8, size};
+    }
+    return {};
+}
+
+struct Binding {
+    D3D12_DESCRIPTOR_RANGE_TYPE type;
+    uint32_t space, lower, upper;  // upper inclusive; UINT32_MAX: unbounded
+    bool operator<(const Binding& o) const {
+        return std::tie(type, space, lower, upper) < std::tie(o.type, o.space, o.lower, o.upper);
+    }
+    bool operator==(const Binding& o) const = default;
+};
+
+// What a shader binds: PSV0 resources (DXIL) or RDEF bind points (DXBC 5.1),
+// plus the descriptor-heap indexing bits from SFI0 (shader model 6.6).
+struct Bindings {
+    std::vector<Binding> list;
+    bool resource_heap = false, sampler_heap = false, known = false;
+};
+
+// PSVResourceType: 1 sampler, 2 CBV, 3-5 SRV, 6-9 UAV.
+bool range_type(uint32_t psv, D3D12_DESCRIPTOR_RANGE_TYPE* out) {
+    if (psv == 1) *out = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+    else if (psv == 2) *out = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+    else if (psv >= 3 && psv <= 5) *out = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    else if (psv >= 6 && psv <= 9) *out = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    else return false;
+    return true;
+}
+
+bool psv_bindings(std::span<const uint8_t> psv, Bindings* out) {
+    // u32 runtime info size, runtime info, u32 resource count, then (when
+    // nonzero) u32 bind info size and the bind infos (type, space, lower, upper, ...).
+    uint32_t info = 0, count = 0, stride = 0;
+    if (psv.size() < 4) return false;
+    memcpy(&info, psv.data(), 4);
+    size_t at = 4ull + info;
+    if (at + 4 > psv.size()) return false;
+    memcpy(&count, psv.data() + at, 4);
+    at += 4;
+    if (count) {
+        if (at + 4 > psv.size()) return false;
+        memcpy(&stride, psv.data() + at, 4);
+        at += 4;
+        if (stride < 16 || at + uint64_t{stride} * count > psv.size()) return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t f[4];
+        memcpy(f, psv.data() + at + size_t{stride} * i, sizeof f);
+        Binding b{};
+        if (!range_type(f[0], &b.type)) continue;
+        b.space = f[1];
+        b.lower = f[2];
+        b.upper = f[3] < f[2] ? UINT32_MAX : f[3];  // unbounded arrays
+        out->list.push_back(b);
+    }
+    return true;
+}
+
+// RDEF resource bindings of DXBC shader model 5.1 (space in the 5.1 layout).
+bool rdef_bindings(std::span<const uint8_t> rdef, Bindings* out) {
+    // Header: cb count, cb offset, binding count, binding offset, ... Binding
+    // entries (5.1: 40 bytes): name, type, return type, dimension, samples,
+    // bind point, bind count, flags, space, id.
+    if (rdef.size() < 28) return false;
+    uint32_t h[7];
+    memcpy(h, rdef.data(), sizeof h);
+    const uint32_t count = h[2], offset = h[3], version = h[4];
+    const bool v51 = (version & 0xFFFF) >= 0x0501;
+    const size_t stride = v51 ? 40 : 32;
+    if (offset + uint64_t{stride} * count > rdef.size()) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t f[10]{};
+        memcpy(f, rdef.data() + offset + stride * i, stride);
+        Binding b{};
+        // D3D_SHADER_INPUT_TYPE: 0 cbuffer, 1 tbuffer, 2 texture, 3 sampler,
+        // 4 uav typed, 5 structured, 6 uav rw structured, 7 byte address,
+        // 8 uav rw byte address, 9 append, 10 consume, 11 rw structured with counter.
+        switch (f[1]) {
+            case 0: b.type = D3D12_DESCRIPTOR_RANGE_TYPE_CBV; break;
+            case 1: case 2: case 5: case 7: b.type = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; break;
+            case 3: b.type = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER; break;
+            case 4: case 6: case 8: case 9: case 10: case 11: b.type = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; break;
+            default: continue;
+        }
+        b.lower = f[5];
+        // Bind count 0 or ~0: unbounded array.
+        b.upper = f[6] == 0 || f[6] == UINT32_MAX ? UINT32_MAX : f[5] + f[6] - 1;
+        b.space = v51 ? f[8] : 0;
+        out->list.push_back(b);
+    }
+    return true;
+}
+
+// Sorted, with overlapping or adjacent ranges of one type and space joined:
+// a root signature rejects overlapping ranges.
+void normalize(std::vector<Binding>* list) {
+    std::sort(list->begin(), list->end());
+    std::vector<Binding> out;
+    for (const Binding& b : *list) {
+        if (!out.empty() && out.back().type == b.type && out.back().space == b.space &&
+            (out.back().upper == UINT32_MAX || b.lower <= out.back().upper + 1)) {
+            out.back().upper = std::max(out.back().upper, b.upper);
+            continue;
+        }
+        out.push_back(b);
+    }
+    *list = std::move(out);
+}
+
+Bindings bindings_of(const Shader& s) {
+    Bindings out;
+    if (auto psv = part(s.code, s.size, "PSV0"); !psv.empty()) out.known = psv_bindings(psv, &out);
+    else if (auto rdef = part(s.code, s.size, "RDEF"); !rdef.empty()) out.known = rdef_bindings(rdef, &out);
+    if (auto sfi = part(s.code, s.size, "SFI0"); sfi.size() >= 8) {
+        uint64_t flags = 0;
+        memcpy(&flags, sfi.data(), 8);
+        out.resource_heap = flags & 0x2000000;  // D3D_SHADER_REQUIRES_RESOURCE_DESCRIPTOR_HEAP_INDEXING
+        out.sampler_heap = flags & 0x4000000;   // ..._SAMPLER_DESCRIPTOR_HEAP_INDEXING
+    }
+    normalize(&out.list);
+    return out;
+}
+
+// Root signature 1.1 covering `b`: one table for CBV/SRV/UAV and one for
+// samplers; an unbounded range gets a table of its own (it must come last).
+Microsoft::WRL::ComPtr<ID3DBlob> synthesize(const Bindings& b, bool graphics) {
+    std::vector<D3D12_DESCRIPTOR_RANGE1> views, samplers, unbounded;
+    for (const Binding& x : b.list) {
+        D3D12_DESCRIPTOR_RANGE1 r{};
+        r.RangeType = x.type;
+        r.NumDescriptors = x.upper == UINT32_MAX ? UINT_MAX : x.upper - x.lower + 1;
+        r.BaseShaderRegister = x.lower;
+        r.RegisterSpace = x.space;
+        r.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+        r.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        if (x.upper == UINT32_MAX) unbounded.push_back(r);
+        else (x.type == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER ? samplers : views).push_back(r);
+    }
+    std::vector<D3D12_ROOT_PARAMETER1> params;
+    auto table = [&](const D3D12_DESCRIPTOR_RANGE1* ranges, size_t n) {
+        D3D12_ROOT_PARAMETER1 p{};
+        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p.DescriptorTable = {static_cast<UINT>(n), ranges};
+        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params.push_back(p);
+    };
+    if (!views.empty()) table(views.data(), views.size());
+    if (!samplers.empty()) table(samplers.data(), samplers.size());
+    for (const auto& r : unbounded) table(&r, 1);
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
+    desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    desc.Desc_1_1.NumParameters = static_cast<UINT>(params.size());
+    desc.Desc_1_1.pParameters = params.data();
+    D3D12_ROOT_SIGNATURE_FLAGS flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    if (graphics) flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    if (b.resource_heap) flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    if (b.sampler_heap) flags |= D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    desc.Desc_1_1.Flags = flags;
+    Microsoft::WRL::ComPtr<ID3DBlob> blob, errors;
+    if (FAILED(D3D12SerializeVersionedRootSignature(&desc, &blob, &errors))) return nullptr;
+    return blob;
+}
+
+Bindings merged(const Bindings& a, const Bindings& b) {
+    Bindings out = a;
+    out.list.insert(out.list.end(), b.list.begin(), b.list.end());
+    normalize(&out.list);
+    out.resource_heap |= b.resource_heap;
+    out.sampler_heap |= b.sampler_heap;
+    out.known = a.known && b.known;
+    return out;
+}
+
+uint64_t fnv(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+
+uint64_t key_of(const Bindings& b, bool graphics) {
+    uint64_t h = fnv(&graphics, 1);
+    const uint8_t heaps[2] = {b.resource_heap, b.sampler_heap};
+    h = fnv(heaps, 2, h);
+    for (const Binding& x : b.list) h = fnv(&x, sizeof x, h);
+    return h;
+}
+
+// The game's root signatures, most used first.
+struct RootPool {
+    struct Entry {
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+        uint32_t uses = 0;
+    };
+    std::vector<Entry> list;
+    std::mutex lock;
+    std::unordered_map<uint64_t, int> remembered;  // bindings key -> list index that worked (-1: synthesized)
+    std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D12RootSignature>> made;  // bindings key -> synthesized
+
+    static constexpr size_t max_roots = 256;
+
+    void collect(ID3D12Device* dev, const std::vector<Shader>& shaders, const std::vector<Shader>& serialized) {
+        std::unordered_map<uint64_t, std::pair<std::span<const uint8_t>, uint32_t>> seen;
+        auto add = [&](std::span<const uint8_t> blob, uint32_t weight) {
+            if (blob.size() < 4) return;
+            auto [it, fresh] = seen.try_emplace(fnv(blob.data(), blob.size()), blob, 0);
+            it->second.second += weight;
+        };
+        for (const Shader& s : shaders) add(part(s.code, s.size, "RTS0"), 1);
+        // A serialized root signature is a DXBC container with an RTS0 part,
+        // or the RTS0 payload itself.
+        for (const Shader& s : serialized) {
+            auto rts = part(s.code, s.size, "RTS0");
+            add(rts.empty() ? std::span<const uint8_t>(s.code, s.size) : rts, 1);
+        }
+        std::vector<std::pair<std::span<const uint8_t>, uint32_t>> order;
+        for (auto& [_, v] : seen) order.push_back(v);
+        std::stable_sort(order.begin(), order.end(), [](auto& a, auto& b) { return a.second > b.second; });
+        for (auto& [blob, uses] : order) {
+            if (list.size() == max_roots) break;
+            Entry e;
+            if (SUCCEEDED(dev->CreateRootSignature(0, blob.data(), blob.size(), IID_PPV_ARGS(&e.root)))) {
+                e.uses = uses;
+                list.push_back(std::move(e));
+            }
+        }
+    }
+
+    // Tries `create` with the remembered root signature for these bindings,
+    // then every game root signature, then a synthesized one. E_INVALIDARG
+    // (bindings not covered) is a cheap validation failure: try the next.
+    template<class Create>
+    HRESULT build(ID3D12Device* dev, const Bindings& b, bool graphics, Create&& create) {
+        const uint64_t key = key_of(b, graphics);
+        int first = -2;
+        {
+            std::lock_guard<std::mutex> g(lock);
+            if (auto it = remembered.find(key); it != remembered.end()) first = it->second;
+        }
+        auto remember = [&](int index) {
+            std::lock_guard<std::mutex> g(lock);
+            remembered[key] = index;
+        };
+        HRESULT hr = E_INVALIDARG;
+        if (first >= 0 && SUCCEEDED(hr = create(list[first].root.Get()))) return hr;
+        if (first != -1) {
+            for (size_t i = 0; i < list.size(); ++i) {
+                if (static_cast<int>(i) == first) continue;
+                hr = create(list[i].root.Get());
+                if (SUCCEEDED(hr)) {
+                    remember(static_cast<int>(i));
+                    return hr;
+                }
+                if (hr != E_INVALIDARG) return hr;
+            }
+        }
+        if (!b.known) return hr;
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+        {
+            std::lock_guard<std::mutex> g(lock);
+            if (auto it = made.find(key); it != made.end()) root = it->second;
+        }
+        if (!root) {
+            auto blob = synthesize(b, graphics);
+            if (!blob || FAILED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                         IID_PPV_ARGS(&root))))
+                return hr;
+            std::lock_guard<std::mutex> g(lock);
+            made.emplace(key, root);
+        }
+        hr = create(root.Get());
+        if (SUCCEEDED(hr)) remember(-1);
+        return hr;
+    }
+};
+
+bool is_target(const SigElem& e) { return e.sv == 64; }  // D3D_NAME_TARGET
+
+// Render target formats from what the pixel shader writes: RGBA8 for float
+// targets (the commonest colour format), 32-bit integer formats by width.
+void targets(const std::vector<SigElem>& outputs, D3D12_GRAPHICS_PIPELINE_STATE_DESC* d) {
+    for (const SigElem& e : outputs) {
+        if (!is_target(e) || e.reg >= 8) continue;
+        const int n = std::max(1, components(e.mask));
+        d->RTVFormats[e.reg] = e.type == 3 ? DXGI_FORMAT_R8G8B8A8_UNORM : format(e.type, n);
+        d->NumRenderTargets = std::max<UINT>(d->NumRenderTargets, e.reg + 1);
+    }
+}
+
+struct Job {
+    enum Kind : uint8_t { pair, vertex, compute, skip } kind;
+    uint32_t shader;           // index of the shader this job settles
+    int32_t partner = -1;      // pair: vertex shader index; -2: generated feeder
+};
+
+struct Builder {
+    ID3D12Device* dev;
+    const std::vector<Shader>& shaders;
+    RootPool roots;
+    std::vector<std::vector<SigElem>> inputs, outputs;
+    std::vector<Bindings> binds;
+    std::unordered_map<std::string, Microsoft::WRL::ComPtr<ID3DBlob>> feeders;  // PS input key -> DXBC VS
+
+    Builder(ID3D12Device* d, const std::vector<Shader>& s) : dev(d), shaders(s) {}
+
+    bool dxil(uint32_t i) const { return shaders[i].flags & TESSERA_SHADER_DXIL; }
+    bool positions(uint32_t i) const {
+        for (const SigElem& e : outputs[i]) if (e.sv == 1) return true;
+        return false;
+    }
+
+    static std::string input_key(const std::vector<SigElem>& in) {
+        std::string k;
+        char line[96];
+        for (const SigElem& e : in) {
+            snprintf(line, sizeof line, "%s/%u/%u/%u/%u/%u;", e.name.c_str(), e.index, e.sv, e.type, e.reg, e.mask & 0xF);
+            k += line;
+        }
+        return k;
+    }
+
+    // A DXBC 5.1 vertex shader writing what this DXBC pixel shader reads
+    // (DXIL pipelines cannot mix in DXBC stages, and no DXIL compiler ships with Windows).
+    ID3DBlob* feeder(const std::vector<SigElem>& in) {
+        const std::string key = input_key(in);
+        if (auto it = feeders.find(key); it != feeders.end()) return it->second.Get();
+        std::string body = "struct O {\n", sets;
+        bool has_pos = false;
+        for (size_t i = 0; i < in.size(); ++i) {
+            const SigElem& e = in[i];
+            if (system_generated(e.sv)) continue;
+            const int n = components(e.mask);
+            if (!n) continue;
+            const bool pos = e.sv == 1;
+            has_pos |= pos;
+            char line[160];
+            snprintf(line, sizeof line, "  %s%s v%zu : %s%u;\n", pos ? "float" : hlsl_type(e.type),
+                     pos ? "4" : n > 1 ? std::to_string(n).c_str() : "", i, e.name.c_str(), e.index);
+            body += line;
+            snprintf(line, sizeof line, "  o.v%zu = 0;\n", i);
+            sets += line;
+        }
+        if (!has_pos) {
+            body += "  float4 pos_ : SV_Position;\n";
+            sets += "  o.pos_ = 0;\n";
+        }
+        const std::string src = body + "};\nO main() {\n  O o;\n" + sets + "  return o;\n}\n";
+        Microsoft::WRL::ComPtr<ID3DBlob> blob;
+        if (FAILED(D3DCompile(src.data(), src.size(), "feeder", nullptr, nullptr, "main", "vs_5_1", 0, 0, &blob,
+                              nullptr)))
+            blob = nullptr;
+        else {
+            std::vector<SigElem> out;
+            const auto* b = static_cast<const uint8_t*>(blob->GetBufferPointer());
+            if (!signature(b, blob->GetBufferSize(), "OSGN", "OSG1", &out) || !Warm::links(out, in)) blob = nullptr;
+        }
+        return feeders.emplace(key, blob).first->second.Get();
+    }
+
+    // Reflection, then the job list: pixel shaders first (each pairs with a
+    // linking vertex shader, which it then settles too), then vertex shaders,
+    // compute last. Signature keys keep the pairing search linear
+    // in distinct pixel shader inputs, not pixel x vertex shaders.
+    std::vector<Job> plan(const std::vector<Shader>& serialized) {
+        const size_t n = shaders.size();
+        inputs.resize(n);
+        outputs.resize(n);
+        binds.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            const Shader& s = shaders[i];
+            signature(s.code, s.size, "ISGN", "ISG1", &inputs[i]);
+            signature(s.code, s.size, "OSGN", "OSG1", &outputs[i]);
+            binds[i] = bindings_of(s);
+        }
+        roots.collect(dev, shaders, serialized);
+        std::vector<uint32_t> vertex;
+        for (uint32_t i = 0; i < n; ++i)
+            if (shaders[i].stage == TESSERA_STAGE_VS && positions(i)) vertex.push_back(i);
+        std::unordered_map<std::string, int32_t> partner_for;
+        std::vector<Job> jobs;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (shaders[i].stage != TESSERA_STAGE_PS) continue;
+            const std::string key = std::string(dxil(i) ? "L" : "B") + input_key(inputs[i]);
+            auto it = partner_for.find(key);
+            if (it == partner_for.end()) {
+                int32_t found = -1;
+                for (uint32_t v : vertex)
+                    if (dxil(v) == dxil(i) && Warm::links(outputs[v], inputs[i])) {
+                        found = static_cast<int32_t>(v);
+                        break;
+                    }
+                if (found < 0 && !dxil(i) && feeder(inputs[i])) found = -2;
+                it = partner_for.emplace(key, found).first;
+            }
+            jobs.push_back({it->second == -1 ? Job::skip : Job::pair, i, it->second});
+        }
+        for (uint32_t v = 0; v < n; ++v) {
+            const uint16_t stage = shaders[v].stage;
+            if (stage == TESSERA_STAGE_VS) {
+                // Built alone only if no pair settled it first (pairs are queued
+                // earlier). Without SV_Position it feeds tessellation or a geometry shader.
+                jobs.push_back({positions(v) ? Job::vertex : Job::skip, v});
+            } else if (stage == TESSERA_STAGE_CS) {
+                jobs.push_back({Job::compute, v});
+            } else if (stage != TESSERA_STAGE_PS) {
+                jobs.push_back({Job::skip, v});  // hull, domain, geometry, mesh, libraries
+            }
+        }
+        return jobs;
+    }
+
+    HRESULT graphics(int32_t vs_index, const D3D12_SHADER_BYTECODE& vs, const std::vector<SigElem>& vs_in,
+                     const Shader* ps) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.VS = vs;
+        if (ps) d.PS = {ps->code, ps->size};
+        D3D12_INPUT_ELEMENT_DESC elements[32];
+        UINT count = 0;
+        for (const SigElem& x : vs_in) {
+            if (x.sv != 0 || count == 32 || !components(x.mask)) continue;
+            elements[count++] = {x.name.c_str(), x.index, format(x.type, components(x.mask)), 0,
+                                 D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
+        }
+        d.InputLayout = {elements, count};
+        // The runtime's defaults (CD3DX12): enums are validated even when the stage is off.
+        const D3D12_RENDER_TARGET_BLEND_DESC blend{FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+            D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
+        for (auto& target : d.BlendState.RenderTarget) target = blend;
+        const D3D12_DEPTH_STENCILOP_DESC stencil{D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+                                                 D3D12_COMPARISON_FUNC_ALWAYS};
+        d.DepthStencilState.StencilReadMask = d.DepthStencilState.StencilWriteMask = 0xFF;
+        d.DepthStencilState.FrontFace = d.DepthStencilState.BackFace = stencil;
+        d.SampleMask = UINT_MAX;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.DepthStencilState.DepthEnable = TRUE;
+        d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;  // reversed Z, as most current engines
+        d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.SampleDesc.Count = 1;
+        if (ps) {
+            const auto& out = outputs[ps - shaders.data()];
+            targets(out, &d);
+        }
+        const bool own = !part(static_cast<const uint8_t*>(vs.pShaderBytecode), vs.BytecodeLength, "RTS0").empty() ||
+                         (ps && !part(ps->code, ps->size, "RTS0").empty());
+        auto create = [&](ID3D12RootSignature* root) {
+            d.pRootSignature = root;
+            Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+            return dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
+        };
+        // An embedded root signature is the game's exact one.
+        if (own && SUCCEEDED(create(nullptr))) return S_OK;
+        Bindings b = vs_index >= 0 ? binds[vs_index] : Bindings{{}, false, false, true};
+        if (ps) b = merged(b, binds[ps - shaders.data()]);
+        return roots.build(dev, b, true, create);
+    }
+
+    HRESULT run(const Job& job) {
+        const Shader& s = shaders[job.shader];
+        switch (job.kind) {
+            case Job::pair: {
+                if (job.partner >= 0) {
+                    const Shader& v = shaders[job.partner];
+                    return graphics(job.partner, {v.code, v.size}, inputs[job.partner], &s);
+                }
+                ID3DBlob* vs = feeders.find(input_key(inputs[job.shader]))->second.Get();
+                return graphics(-1, {vs->GetBufferPointer(), vs->GetBufferSize()}, {}, &s);
+            }
+            case Job::vertex:
+                return graphics(job.shader, {s.code, s.size}, inputs[job.shader], nullptr);
+            case Job::compute: {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+                d.CS = {s.code, s.size};
+                auto create = [&](ID3D12RootSignature* root) {
+                    d.pRootSignature = root;
+                    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+                    return dev->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));
+                };
+                if (!part(s.code, s.size, "RTS0").empty() && SUCCEEDED(create(nullptr))) return S_OK;
+                return roots.build(dev, binds[job.shader], false, create);
+            }
+            default:
+                return S_FALSE;
+        }
+    }
+};
+
+}  // namespace d3d12_build
+
+// Builds every stored shader into a D3D12 pipeline on `threads` threads,
+// logging per shader like the D3D11 warm-up. Exit codes as run().
+int build_d3d12(WarmD3d12& w, const std::wstring& base, const std::vector<Shader>& shaders, bool retry,
+                bool progress, const wchar_t* log_extension, unsigned threads) {
+    using namespace d3d12_build;
+    std::vector<uint8_t> rs_store, rs_index;
+    std::vector<Shader> serialized;
+    if (read_file(base + L".rs.tshd", &rs_store) && read_file(base + L".rs.tshi", &rs_index))
+        serialized = load_store(rs_store, rs_index);
+    Log log;
+    if (!open_log(base + log_extension, nullptr, w.driver(), " d3d12", retry, {}, &log)) {
+        fprintf(stderr, "cannot write the warm-up log\n");
+        return 1;
+    }
+    const ULONGLONG t0 = GetTickCount64();
+    Builder builder(w.dev.Get(), shaders);
+    std::vector<Job> jobs = builder.plan(serialized);
+    // Jobs whose shader (and, for a pair, vertex shader) are settled are left out.
+    std::erase_if(jobs, [&](const Job& j) {
+        return log.done.count(shaders[j.shader].hash) &&
+               (j.partner < 0 || log.done.count(shaders[j.partner].hash));
+    });
+    std::mutex log_lock;
+    std::atomic<size_t> next{0}, processed{0};
+    std::atomic<bool> removed{false};
+    std::atomic<uint32_t> now_ok{0}, now_failed{0}, now_skipped{0};
+    size_t settled = 0;
+    for (const Shader& s : shaders) settled += log.done.count(s.hash);
+    ULONGLONG last_progress = 0;
+    auto report = [&](bool force) {
+        const ULONGLONG now = GetTickCount64();
+        if (!progress || (!force && now - last_progress < 200)) return;
+        printf("tessera-progress %zu %zu\n", std::min(settled + processed.load(), shaders.size()), shaders.size());
+        fflush(stdout);
+        last_progress = now;
+    };
+    report(true);
+    auto settle = [&](uint64_t hash, const char* word) {
+        if (!log.done.insert(hash).second) return;
+        log.line(word, hash);
+        ++processed;
+        ++*(word[0] == 'f' ? &now_failed : word[0] == 's' ? &now_skipped : &now_ok);
+    };
+    auto worker = [&] {
+        while (!removed) {
+            const size_t i = next++;
+            if (i >= jobs.size()) return;
+            const Job& job = jobs[i];
+            const uint64_t hash = shaders[job.shader].hash;
+            if (job.kind == Job::skip) {
+                std::lock_guard<std::mutex> g(log_lock);
+                settle(hash, "skip");
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> g(log_lock);
+                if (log.done.count(hash) && (job.partner < 0 || log.done.count(shaders[job.partner].hash))) continue;
+                log.line("try", hash);
+            }
+            const HRESULT hr = builder.run(job);
+            if (w.removed()) {
+                removed = true;
+                return;
+            }
+            std::lock_guard<std::mutex> g(log_lock);
+            if (FAILED(hr))
+                fprintf(stderr, "D3D12 pipeline %016llx stage %u: 0x%08lx\n", static_cast<unsigned long long>(hash),
+                        static_cast<unsigned>(shaders[job.shader].stage), static_cast<unsigned long>(hr));
+            settle(hash, SUCCEEDED(hr) ? "ok" : "fail");
+            if (SUCCEEDED(hr) && job.partner >= 0) settle(shaders[job.partner].hash, "ok");
+            report(false);
+        }
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(worker);
+    worker();
+    for (auto& t : pool) t.join();
+    if (removed) {
+        fprintf(stderr, "device removed; relaunch to continue\n");
+        fclose(log.f);
+        return 2;
+    }
+    report(true);
+    fclose(log.f);
+    printf("stored %zu, compiled now %u, failed now %u, skipped now %u, total ok %u failed %u, %u threads, %llu ms\n",
+           shaders.size(), now_ok.load(), now_failed.load(), now_skipped.load(), log.ok + now_ok.load(),
+           log.failed + now_failed.load(), threads, GetTickCount64() - t0);
+    return 0;
+}

@@ -21,6 +21,8 @@ pub const STAGE_GS: u16 = 3;
 pub const STAGE_PS: u16 = 4;
 pub const STAGE_CS: u16 = 5;
 pub const STAGE_GS_SO: u16 = 6;
+/// Root signature store entries (`<scan base>.rs.tshd`): serialized root signatures found by a D3D12 scan.
+pub const STAGE_ROOT_SIGNATURE: u16 = 7;
 
 pub const FLAG_DXBC: u16 = 0x1;
 pub const FLAG_DXIL: u16 = 0x2;

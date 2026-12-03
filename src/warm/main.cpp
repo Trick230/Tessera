@@ -5,6 +5,11 @@
 // while the game is not running.
 //
 //   <game exe name> <store base path>     base path without .tshd/.tshi
+//   <game exe name> <base> <peer> <--retry-failed|""> <--progress|""> --d3d12 [--warp] [--threads N]
+//
+// D3D12: the scanned vertex, pixel and compute shaders are built into
+// pipelines on several threads (d3d12_build.h), with the game's root
+// signatures from <base>.rs.tshd and the shaders' own when found.
 //
 // D3D11: each shader is created, then used in a draw (or dispatch) whose count
 // comes from an indirect buffer of zeros: the driver must build the pipeline
@@ -181,10 +186,11 @@ struct Log {
 
 using Outcomes = std::unordered_map<uint64_t, char>;
 
-Outcomes outcomes(const std::vector<uint8_t>& old, uint64_t* pending) {
+// `pending`: hashes tried without a result (several when the D3D12 build ran on threads).
+Outcomes outcomes(const std::vector<uint8_t>& old, std::unordered_set<uint64_t>* pending) {
     const std::string text(old.begin(), old.end());
     Outcomes result;
-    *pending = 0;
+    pending->clear();
     size_t at = 0;
     while (at < text.size()) {
         size_t end = text.find('\n', at);
@@ -193,13 +199,13 @@ Outcomes outcomes(const std::vector<uint8_t>& old, uint64_t* pending) {
         at = end + 1;
         unsigned long long hash = 0;
         if (sscanf_s(line.c_str(), "try %llx", &hash) == 1) {
-            *pending = hash;
+            pending->insert(hash);
             continue;
         }
         if (sscanf_s(line.c_str(), "ok %llx", &hash) == 1 || sscanf_s(line.c_str(), "made %llx", &hash) == 1 ||
             sscanf_s(line.c_str(), "fail %llx", &hash) == 1 || sscanf_s(line.c_str(), "skip %llx", &hash) == 1) {
             result[hash] = line[0];
-            if (*pending == hash) *pending = 0;
+            pending->erase(hash);
         }
     }
     return result;
@@ -219,7 +225,7 @@ bool open_log(const std::wstring& path, const wchar_t* peer, unsigned long long 
     snprintf(head, sizeof head, "tessera-warm 1 driver %016llx%s", driver, api);
     std::vector<uint8_t> old;
     if (read_matching_log(path, head, old)) {
-        uint64_t pending;
+        std::unordered_set<uint64_t> pending;
         for (const auto& [hash, status] : outcomes(old, &pending)) {
             if ((status == 'f' && retry) || (status == 'm' && retry_created.count(hash))) continue;
             log->done.insert(hash);
@@ -228,18 +234,19 @@ bool open_log(const std::wstring& path, const wchar_t* peer, unsigned long long 
         log->f = _wfopen(path.c_str(), L"ab");
         // A line cut short (power loss) must not swallow the next one.
         if (log->f && !old.empty() && old.back() != '\n') fputc('\n', log->f);
-        if (log->f && pending) {  // the last run died on this one
-            log->line("fail", pending);
-            if (log->done.insert(pending).second) ++log->failed;
+        for (const uint64_t hash : pending) {  // the last run died on these
+            if (!log->f) break;
+            log->line("fail", hash);
+            if (log->done.insert(hash).second) ++log->failed;
         }
     } else {
         log->f = _wfopen(path.c_str(), L"wb");
         if (log->f) fprintf(log->f, "%s\n", head);
     }
     if (peer && *peer && read_matching_log(std::wstring(peer) + L".twarm", head, old)) {
-        uint64_t pending;
+        std::unordered_set<uint64_t> pending;
         for (const auto& [hash, status] : outcomes(old, &pending))
-            if (hash != pending && (status == 'o' || (status == 'm' && !retry_created.count(hash))))
+            if (!pending.count(hash) && (status == 'o' || (status == 'm' && !retry_created.count(hash))))
                 log->done.insert(hash);
     }
     return log->f != nullptr;
@@ -635,22 +642,10 @@ struct WarmD3d12 {
         return static_cast<unsigned long long>(umd.QuadPart);
     }
 
-    const char* warm(const Shader& shader) const {
-        if (shader.stage != TESSERA_STAGE_CS) return "skip";
-        // A null pRootSignature uses the exact signature embedded in the
-        // shader. The scan only adds compute shaders that carry one.
-        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-        desc.CS = {shader.code, shader.size};
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
-        const HRESULT hr = dev->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline));
-        if (FAILED(hr)) fprintf(stderr, "D3D12 compute pipeline %016llx: 0x%08lx\n",
-                               static_cast<unsigned long long>(shader.hash), static_cast<unsigned long>(hr));
-        return SUCCEEDED(hr) ? "ok" : "fail";
-    }
-
     bool removed() const { return dev->GetDeviceRemovedReason() != S_OK; }
-    void finish() const {}
 };
+
+#include "d3d12_build.h"
 
 template<typename T>
 bool take_capture(std::span<const uint8_t>& data, T& object) {
@@ -967,8 +962,7 @@ int run(Device& w, const std::wstring& base, const std::vector<Shader>& shaders,
             if (shader.stage == TESSERA_STAGE_GS || shader.stage == TESSERA_STAGE_GS_SO)
                 geometry.insert(shader.hash);
     }
-    constexpr const char* api = std::is_same_v<Device, WarmD3d12> ? " d3d12" : "";
-    if (!open_log(base + log_extension, peer, w.driver(), api, retry, geometry, &log)) {
+    if (!open_log(base + log_extension, peer, w.driver(), "", retry, geometry, &log)) {
         fprintf(stderr, "cannot write the warm-up log\n");
         return 1;
     }
@@ -1041,13 +1035,20 @@ int wmain(int argc, wchar_t** argv) {
     const bool retry = argc > 3 && wcscmp(argv[3], L"--retry-failed") == 0;
     const bool progress = argc > 4 && wcscmp(argv[4], L"--progress") == 0;
     if (argc > 5 && wcscmp(argv[5], L"--d3d12") == 0) {
-        const bool warp = argc > 6 && wcscmp(argv[6], L"--warp") == 0;
+        bool warp = false;
+        // Half the hardware threads: the driver compiles on the calling thread
+        // and each compile holds its own memory.
+        unsigned threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+        for (int i = 6; i < argc; ++i) {
+            if (wcscmp(argv[i], L"--warp") == 0) warp = true;
+            else if (wcscmp(argv[i], L"--threads") == 0 && i + 1 < argc) threads = std::clamp(_wtoi(argv[++i]), 1, 64);
+        }
         WarmD3d12 device;
         if (!device.init(warp)) {
             fprintf(stderr, "no D3D12 device\n");
             return 1;
         }
-        return run(device, base, shaders, nullptr, retry, progress, warp ? L".warp.twarm" : L".twarm");
+        return build_d3d12(device, base, shaders, retry, progress, warp ? L".warp.twarm" : L".twarm", threads);
     }
     Warm device;
     const bool warp = argc > 5 && wcscmp(argv[5], L"--d3d11-warp") == 0;
