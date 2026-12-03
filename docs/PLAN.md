@@ -229,7 +229,7 @@ garbage collection, game logic spikes, DRM, the CPU side of traversal.
 Test games: a VRAM-heavy D3D11 game (phases 0–5) — FF7 Remake forced to D3D11 with `-dx11` so far;
 FF7 Remake (D3D12) in phase 6.
 
-### Status (2026-11-27)
+### Status (2026-12-03)
 
 Phases 0-5 were built side by side in D3D11 (the author asked to start the optimizations before the
 phase 0 gate was formally closed), with pipeline recording for D3D12 and Vulkan added after. Everything
@@ -247,6 +247,11 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   shaders and disk caches), bytecode exported per API. S5 `tessera_warm.exe` (watchdog that never kills,
   incremental warm-up, geometry shaders, pixel shaders paired with compatible game vertex shaders), S6,
   coverage meter, NVIDIA cache status and per-game cache clearing.
+- Pregame pipelines without a recording (2026-12-03, unmeasured on a real GPU): D3D12 builds every
+  scanned vertex, pixel and compute shader on several threads, with the game's root signatures (embedded
+  or serialized in its files) or one made from the shader's bindings, pixel shaders paired with a linking
+  game vertex shader; Vulkan compute pipelines from the SPIR-V's own layout join the recording replay.
+  Verified on WARP in the smoke test; whether inferred state hits the driver cache needs a game test.
 - Phase 3 (off by default): M3/M4/M5/M10 mip residency (tiled tier 2 only), M11 working-set meter (on),
   C3, deferred contexts, device replacement takeover, opt-in feature level 11_1 (`d3d11_prefer_11_1`).
 - Phase 4 (off by default): P4, M8 immutable dedup, I1-I3 file-range learning and prefetch with material
@@ -308,6 +313,9 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   textures created in the route were all `DEFAULT` and already BC (no dedup or recompression input).
 
 **What is left (in order):**
+0. Shaders: measure the pregame D3D12 build (first-session frame times) and Vulkan scan pipelines (cache
+   hits in **Play and verify cache**); then hull/domain/geometry/mesh stages, Vulkan graphics from SPIR-V,
+   stripped DXBC bindings (`dcl_*`), Godot encrypted PCKs and engine detection (lost work, to redo).
 1. Limiter, next step to pick: (a) GPU completion feedback in the prediction (fence based, like
    LatencyFleX) so the queue does not fill when GPU-bound; (b) vblank anchoring on fixed-refresh displays;
    (c) PresentMon head-to-head against RTSS, the NVIDIA limiter, Steam and Special K. Further ideas:
