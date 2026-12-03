@@ -20,7 +20,7 @@ use rayon::prelude::*;
 use crate::oodle::{self, Oodle};
 use crate::unreal_pak::{self, PakKey};
 use crate::unreal_shader::{self, Payload};
-use crate::shaders::{Shader, FLAG_DXBC, FLAG_DXIL, STAGE_CS, STAGE_DS, STAGE_GS, STAGE_HS, STAGE_PS, STAGE_ROOT_SIGNATURE,
+use crate::shaders::{Shader, FLAG_DXBC, FLAG_DXIL, STAGE_AS, STAGE_CS, STAGE_DS, STAGE_GS, STAGE_HS, STAGE_MS, STAGE_PS, STAGE_ROOT_SIGNATURE,
     STAGE_VS};
 
 /// Largest decompressed stream searched; bigger ones are cut (their start is still searched).
@@ -262,7 +262,9 @@ pub fn container_at(b: &[u8]) -> Option<Container> {
         3 => STAGE_HS,
         4 => STAGE_DS,
         5 => STAGE_CS,
-        _ if dxil => u16::MAX, // discover libraries, mesh and ray tracing without warming them as D3D11
+        13 if dxil => STAGE_MS,
+        14 if dxil => STAGE_AS,
+        _ if dxil => u16::MAX, // discover libraries and ray tracing without warming them
         _ => return None,
     };
     let (major, minor) = (((token >> 4) & 0xF) as u8, (token & 0xF) as u8);
@@ -1255,7 +1257,7 @@ fn install_key(exe: &Path, root: &Path) -> String {
         len.hash(&mut key);
         modified.hash(&mut key);
     }
-    format!("tessera-scan 24 {:016x}", key.finish())
+    format!("tessera-scan 25 {:016x}", key.finish())
 }
 
 fn external_oodle() -> Option<PathBuf> {
@@ -1401,10 +1403,10 @@ pub fn scan_game_for(exe: &Path, root: &Path, api: ShaderApi) -> io::Result<Scan
     let stats = found.stats;
     if api == ShaderApi::D3d12 {
         // What tessera_warm builds into pipelines without a recording: vertex,
-        // pixel, geometry, hull, domain and compute shaders (mesh shaders and
-        // libraries need stages it cannot infer).
+        // pixel, geometry, hull, domain, mesh, amplification and compute
+        // shaders (libraries and ray tracing need a recording).
         let mut built: Vec<_> = found.d3d12.into_values()
-            .filter(|shader| matches!(shader.stage, STAGE_VS | STAGE_PS | STAGE_GS | STAGE_HS | STAGE_DS | STAGE_CS))
+            .filter(|shader| matches!(shader.stage, STAGE_VS | STAGE_PS | STAGE_GS | STAGE_HS | STAGE_DS | STAGE_CS | STAGE_MS | STAGE_AS))
             .collect();
         built.sort_unstable_by_key(|shader| shader.hash);
         crate::shaders::write_base(&base, &built)?;

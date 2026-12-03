@@ -20,6 +20,9 @@
 //     and patch constant outputs link to their inputs, and a vertex shader
 //     feeding that hull shader (a generated one for DXBC otherwise), patch
 //     topology, depth only;
+//   mesh shaders (device with mesh shader support): alone, or with an
+//     amplification shader of the same payload size when they read one,
+//     depth only;
 //   compute: one pipeline each.
 // Pipelines are created on several threads (PSO creation is free-threaded and
 // the driver compiles in the calling thread). "try" lines are written before
@@ -449,6 +452,41 @@ Tess tess_of(const Shader& s) {
     return t;
 }
 
+// Mesh and amplification shaders (DXIL runtime info): payload size (MSInfo:
+// after two u32s; ASInfo: first) and the mesh output topology (PSVRuntimeInfo1
+// MS1, byte 27 of the runtime info: 1 lines, 2 triangles).
+uint32_t payload_of(const Shader& s) {
+    uint32_t size = 0;
+    psv_field(s, s.stage == TESSERA_STAGE_MS ? 8 : 0, &size);
+    return size;
+}
+
+D3D12_PRIMITIVE_TOPOLOGY_TYPE mesh_topology(const Shader& s) {
+    const auto psv = part(s.code, s.size, "PSV0");
+    uint32_t info = 0;
+    if (psv.size() >= 4) memcpy(&info, psv.data(), 4);
+    return info >= 28 && psv.size() >= 32 && psv[4 + 27] == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+                                                                 : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+}
+
+// A pipeline state stream subobject (pointer-aligned, as the runtime walks them).
+template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE T, class V>
+struct alignas(void*) Sub {
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = T;
+    V value{};
+};
+
+struct MeshStream {
+    Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> root;
+    Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_SHADER_BYTECODE> as;
+    Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
+    Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> raster;
+    Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC> depth;
+    Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> dsv;
+    Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, UINT> mask;
+    Sub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE> topology;
+};
+
 // Render target formats from what the pixel shader writes: RGBA8 for float
 // targets (the commonest colour format), 32-bit integer formats by width.
 void targets(const std::vector<SigElem>& outputs, D3D12_GRAPHICS_PIPELINE_STATE_DESC* d) {
@@ -461,14 +499,15 @@ void targets(const std::vector<SigElem>& outputs, D3D12_GRAPHICS_PIPELINE_STATE_
 }
 
 struct Job {
-    enum Kind : uint8_t { pair, vertex, geometry, tessellation, compute, skip } kind;
+    enum Kind : uint8_t { pair, vertex, geometry, tessellation, mesh, compute, skip } kind;
     uint32_t shader;           // index of the shader this job settles
     int32_t partner = -1;      // pair, geometry, tessellation: vertex shader index; -2: generated feeder
-    int32_t hull = -1;         // tessellation: hull shader index
+    int32_t hull = -1;         // tessellation: hull shader index; mesh: amplification shader index
 };
 
 struct Builder {
     ID3D12Device* dev;
+    Microsoft::WRL::ComPtr<ID3D12Device2> dev2;  // set when the device runs mesh shaders
     const std::vector<Shader>& shaders;
     RootPool roots;
     std::vector<std::vector<SigElem>> inputs, outputs, patches;  // patches: patch constants (HS out, DS in)
@@ -611,6 +650,29 @@ struct Builder {
             }
             jobs.push_back(job);
         }
+        // Mesh shaders: alone when they read no payload, else with the first
+        // amplification shader writing one of that size.
+        D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7{};
+        if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof options7)) &&
+            options7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)
+            dev->QueryInterface(IID_PPV_ARGS(&dev2));
+        for (uint32_t i = 0; i < n; ++i) {
+            if (shaders[i].stage != TESSERA_STAGE_MS) continue;
+            Job job{Job::skip, i};
+            if (dev2 && dxil(i)) {
+                const uint32_t payload = payload_of(shaders[i]);
+                job.kind = Job::mesh;
+                if (payload) {
+                    job.kind = Job::skip;
+                    for (uint32_t a = 0; a < n; ++a)
+                        if (shaders[a].stage == TESSERA_STAGE_AS && payload_of(shaders[a]) == payload) {
+                            job = {Job::mesh, i, -1, static_cast<int32_t>(a)};
+                            break;
+                        }
+                }
+            }
+            jobs.push_back(job);
+        }
         for (uint32_t v = 0; v < n; ++v) {
             const uint16_t stage = shaders[v].stage;
             if (stage == TESSERA_STAGE_VS) {
@@ -619,10 +681,11 @@ struct Builder {
                 jobs.push_back({positions(v) ? Job::vertex : Job::skip, v});
             } else if (stage == TESSERA_STAGE_CS) {
                 jobs.push_back({Job::compute, v});
-            } else if (stage == TESSERA_STAGE_HS) {
-                jobs.push_back({Job::skip, v});  // unless a domain shader's job built it
-            } else if (stage != TESSERA_STAGE_PS && stage != TESSERA_STAGE_GS && stage != TESSERA_STAGE_DS) {
-                jobs.push_back({Job::skip, v});  // mesh, libraries
+            } else if (stage == TESSERA_STAGE_HS || stage == TESSERA_STAGE_AS) {
+                jobs.push_back({Job::skip, v});  // unless a domain or mesh shader's job built it
+            } else if (stage != TESSERA_STAGE_PS && stage != TESSERA_STAGE_GS && stage != TESSERA_STAGE_DS &&
+                       stage != TESSERA_STAGE_MS) {
+                jobs.push_back({Job::skip, v});  // libraries
             }
         }
         return jobs;
@@ -687,6 +750,40 @@ struct Builder {
         return roots.build(dev, b, true, create);
     }
 
+    // Depth only, with graphics()'s rasterizer and depth state.
+    HRESULT mesh(const Shader& ms, const Shader* as) {
+        MeshStream d;
+        d.ms.value = {ms.code, ms.size};
+        if (as) d.as.value = {as->code, as->size};
+        d.raster.value.FillMode = D3D12_FILL_MODE_SOLID;
+        d.raster.value.CullMode = D3D12_CULL_MODE_BACK;
+        d.raster.value.DepthClipEnable = TRUE;
+        const D3D12_DEPTH_STENCILOP_DESC stencil{D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+                                                 D3D12_COMPARISON_FUNC_ALWAYS};
+        auto& ds = d.depth.value;
+        ds.DepthEnable = TRUE;
+        ds.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        ds.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        ds.StencilReadMask = ds.StencilWriteMask = 0xFF;
+        ds.FrontFace = ds.BackFace = stencil;
+        d.dsv.value = DXGI_FORMAT_D32_FLOAT;
+        d.mask.value = UINT_MAX;
+        d.topology.value = mesh_topology(ms);
+        auto create = [&](ID3D12RootSignature* root) {
+            d.root.value = root;
+            const D3D12_PIPELINE_STATE_STREAM_DESC stream{sizeof d, &d};
+            Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+            return dev2->CreatePipelineState(&stream, IID_PPV_ARGS(&pso));
+        };
+        if (!part(ms.code, ms.size, "RTS0").empty() || (as && !part(as->code, as->size, "RTS0").empty())) {
+            const HRESULT hr = create(nullptr);
+            if (hr != E_INVALIDARG) return hr;
+        }
+        Bindings b = binds[&ms - shaders.data()];
+        if (as) b = merged(b, binds[as - shaders.data()]);
+        return roots.build(dev, b, true, create);
+    }
+
     HRESULT run(const Job& job) {
         const Shader& s = shaders[job.shader];
         switch (job.kind) {
@@ -715,6 +812,8 @@ struct Builder {
                 ID3DBlob* vs = feeders.find(input_key(inputs[job.hull]))->second.Get();
                 return graphics(-1, {vs->GetBufferPointer(), vs->GetBufferSize()}, {}, nullptr, nullptr, hs, &s);
             }
+            case Job::mesh:
+                return mesh(s, job.hull >= 0 ? &shaders[job.hull] : nullptr);
             case Job::vertex:
                 return graphics(job.shader, {s.code, s.size}, inputs[job.shader], nullptr);
             case Job::compute: {

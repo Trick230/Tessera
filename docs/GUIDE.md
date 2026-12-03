@@ -233,7 +233,7 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
 
 - D3D11: every shader is created and used in a draw or dispatch that draws nothing (`tessera_warm.exe`,
   copied under the game's executable name because the driver cache is keyed by it).
-- D3D12: vertex, pixel, geometry, hull, domain and compute shaders (DXIL and DXBC) are built into pipelines on several threads
+- D3D12: vertex, pixel, geometry, hull, domain, mesh, amplification and compute shaders (DXIL and DXBC) are built into pipelines on several threads
   (`--threads N`, default half the hardware threads, at most 8). The root signature is the shader's own,
   else one of the game's (embedded in its shaders or serialized in its files; the runtime rejects one that
   does not cover the shader), else one made from the shader's bindings (its reflection, or its declarations when the reflection was
@@ -243,8 +243,9 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
   built with a game vertex shader that feeds its inputs (or a generated one), the topology of its input
   primitive and depth only. A domain shader that writes the position is built with a hull shader of the
   same domain and control point count whose outputs and patch constants feed it, the vertex shader (or a
-  generated one) feeding that hull shader, patch topology and depth only. Mesh, stream output and ray
-  tracing shaders need a recording.
+  generated one) feeding that hull shader, patch topology and depth only. On a GPU with mesh shaders, a
+  mesh shader is built alone or, when it reads a payload, with an amplification shader writing one of the
+  same size, depth only. Stream output, library and ray tracing shaders need a recording.
 - Vulkan: compute shaders become pipelines whose descriptor and push constant layout is read from the
   SPIR-V itself; they join the pipeline recording (or start one) and are replayed into the prepared cache.
   Graphics pipelines need a recording.
