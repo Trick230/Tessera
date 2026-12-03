@@ -18,6 +18,7 @@ struct Config {
     bool limiter_game_sleep = false;  // P1 mode 1: hold the game thread's frame start (Reflex, Anti-Lag 2, XeLL)
     bool rtss_osd = false;      // D4: limiter numbers in RTSS's on-screen display (when RTSS runs)
     bool limiter_gpu = true;    // P1 mode 1: hold frame starts on GPU completion when the GPU is the limit
+    bool limiter_reflex = false;  // P1: NVIDIA Reflex low latency mode + boost for D3D11/D3D12 games without it
     int max_frame_latency = 0;  // P3: DXGI maximum frame latency, 0 = leave the game's
     bool d3d11_call_diagnostics = false;
     int vram_budget_mb = 0;     // M1: highest VRAM budget reported to the game, 0 = the real one
