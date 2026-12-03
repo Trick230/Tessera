@@ -599,13 +599,17 @@ fn shader_state(
                     value.push_str(&format!(", {} for other platforms or unreadable", count(c.godot_shaders_failed)));
                 }
                 (value, "Precompiled by the game's export (shader baker).", OK)
+            } else if c.godot_locked > 0 {
+                // Baked caches may sit in what could not be decrypted.
+                ("Unknown".to_string(),
+                 "Part of the game's packs is encrypted with a key that was not found.", WARN)
             } else {
                 ("None baked".to_string(),
                  "The game compiles its shaders from source while playing; only a pipeline recording can prepare them.", NEUTRAL)
             };
             rows.push(line("Godot shaders", value, vec![detail.to_string()], tone));
             if c.godot_locked > 0 {
-                d.push(format!("{} encrypted Godot pack entries could not be opened.", count(c.godot_locked)));
+                d.push(format!("{} encrypted Godot packs or pack entries could not be opened.", count(c.godot_locked)));
             }
         }
         if c.unreal_libraries_unreadable > 0 {
