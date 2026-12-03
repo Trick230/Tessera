@@ -115,16 +115,19 @@ focus, the primary monitor).
   blanks 0.26% -> 0.02%; with a GPU tail of 60-68% of a refresh, 26.4 -> 19.3 ms mean at the same 59.5 FPS
   (a tail of 80-88% unlocks and matches mode 1). Not used at a fraction of the refresh rate (72 on 144 Hz), where it measured worse.
   The log shows `limiter: vblank clock ok|unavailable`.
-- `limiter_game_sleep=1` (off by default; mode 1, D3D11 and D3D12 games with NVIDIA Reflex): the game calls
-  `NvAPI_D3D_Sleep` at the start of each frame on its game thread, before it samples input. The layer holds
+- `limiter_game_sleep=1` (off by default; mode 1, games with a latency SDK): the game calls its SDK's frame
+  start on its game thread, before it samples input: NVIDIA Reflex (`NvAPI_D3D_Sleep`, D3D11 and D3D12;
+  `vkLatencySleepNV`, Vulkan), AMD Anti-Lag 2 (D3D11 64-bit and D3D12) or Intel XeLL (`xellSleep`). The layer holds
   the frame there (after the driver's own sleep) until a lead before the next free present target, instead
   of after the present. The lead (frame start to present: simulation, render thread, frames in flight) is
   found in closed loop, as LatencyFleX does: an early present shrinks it by an eighth of the excess over the
   margin, a late one grows it by the lateness plus the margin. While a game calls it, the start hold after
   the present is off; 30 presents without a call bring it back. Simulator, engine with a game and a render
   thread (one frame in flight): latency 40.3 -> 17.3 ms mean (p99 59 -> 25.5) at 60 FPS, 16.9 -> 7.5 ms at
-  144 FPS (missed intervals 0.34% -> 0.69%), same frame rate. Vulkan (`VK_NV_low_latency2`), AMD Anti-Lag 2
-  and Intel XeLL markers are not used yet.
+  144 FPS (missed intervals 0.34% -> 0.69%), same frame rate. The vendor's own delay runs first (Vulkan: the
+  hold comes before `vkLatencySleepNV`, whose delay the game waits for afterwards); when one SDK calls
+  another, only the outermost call holds. The log shows `low latency: <entry point> found` and, for
+  Anti-Lag 2, `... frame start hooked`.
 - `rtss_osd=1` (off by default): while RivaTuner Statistics Server runs, the limiter's numbers appear in its
   on-screen display, twice a second: cap, frame rate, mean wait, predicted work, margin, and whether the GPU
   is the limit or presents are locked to vertical blanks. It uses one OSD slot of RTSS's public shared memory
@@ -208,8 +211,8 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
 - Unity: asset bundles, WebGL data archives (gzip, Brotli), APK assets, Vulkan modules (SMOL-V).
 - Godot: `.pck` packs beside the executable, embedded in it or appended to it (formats 1 to 4, Godot 3 and 4).
   Encrypted packs and files are opened with the key found in the executable. The renderer the project
-  selects (`project.binary`: Forward+/Mobile on Vulkan or D3D12, Compatibility on OpenGL) sets the game's
-  API. Precompiled shaders exist only when the game was exported with the shader baker (Godot 4.5+,
+  selects (`project.binary`: Forward+/Mobile on Vulkan or D3D12, Compatibility on OpenGL, or Direct3D 11
+  through ANGLE when the project allows its fallback) sets the game's API. Precompiled shaders exist only when the game was exported with the shader baker (Godot 4.5+,
   `.godot/shader_cache`): their SPIR-V and DXIL are exported. Without it the game compiles from source while
   playing, and the app says so.
 - Recompiled games: shaders embedded in the executable and disk caches, such as Unleashed Recompiled's
