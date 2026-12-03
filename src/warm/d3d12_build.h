@@ -648,11 +648,9 @@ int build_d3d12(WarmD3d12& w, const std::wstring& base, const std::vector<Shader
             if (i >= jobs.size()) return;
             const Job& job = jobs[i];
             const uint64_t hash = shaders[job.shader].hash;
-            if (job.kind == Job::skip) {
-                std::lock_guard<std::mutex> g(log_lock);
-                settle(hash, "skip");
-                continue;
-            }
+            // Skips settle after the join: a vertex shader skipped alone may
+            // still be built (and settled "ok") by a geometry shader's job.
+            if (job.kind == Job::skip) continue;
             {
                 std::lock_guard<std::mutex> g(log_lock);
                 if (log.done.count(hash)) continue;
@@ -676,6 +674,11 @@ int build_d3d12(WarmD3d12& w, const std::wstring& base, const std::vector<Shader
     for (unsigned t = 1; t < threads; ++t) pool.emplace_back(worker);
     worker();
     for (auto& t : pool) t.join();
+    if (!removed) {
+        std::lock_guard<std::mutex> g(log_lock);
+        for (const Job& job : jobs)
+            if (job.kind == Job::skip) settle(shaders[job.shader].hash, "skip");
+    }
     if (removed) {
         fprintf(stderr, "device removed; relaunch to continue\n");
         fclose(log.f);
