@@ -25,7 +25,8 @@ const PARTIALLY_BOUND: u32 = 0x4;
 const SET_LIMIT: u32 = 32;
 const BINDING_LIMIT: usize = 4096;
 const ENTRY_LIMIT: usize = 256;
-const WORD_LIMIT: usize = 4 * 1024 * 1024;
+pub const WORD_LIMIT: usize = 4 * 1024 * 1024;
+pub const PACKET_LIMIT: usize = 32 * 1024 * 1024;
 
 // VkDescriptorType
 const SAMPLER: u32 = 0;
@@ -414,6 +415,14 @@ fn links(outputs: &[Slot], inputs: &[Slot]) -> bool {
         && o.width == i.width && o.count >= i.count))
 }
 
+/// merge_bindings within compute_recipe.h's limit of bindings per set.
+fn merged(a: &[(Binding, u32)], b: &[(Binding, u32)]) -> Option<Vec<(Binding, u32)>> {
+    let out = merge_bindings(a, b)?;
+    let mut per_set = std::collections::HashMap::<u32, usize>::new();
+    for (binding, _) in &out { *per_set.entry(binding.set).or_default() += 1; }
+    per_set.values().all(|&n| n <= BINDING_LIMIT).then_some(out)
+}
+
 /// The bindings of two stages in one layout: a binding both use must agree.
 fn merge_bindings(a: &[(Binding, u32)], b: &[(Binding, u32)]) -> Option<Vec<(Binding, u32)>> {
     let mut out: Vec<(Binding, u32)> = a.to_vec();
@@ -543,8 +552,10 @@ struct Stage {
 /// generated one otherwise), each vertex shader no pair used alone (depth
 /// only). State is fixed: triangle lists, back-face culling, reversed-Z
 /// 32-bit depth, RGBA8 targets for float outputs, dynamic viewport and
-/// scissor.
-pub fn graphics_packets(modules: &[Vec<u32>]) -> Vec<Vec<u8>> {
+/// scissor. Packets go to `emit` one at a time; it returns false to stop.
+/// Fragment shaders reading input attachments are left out (the replay's
+/// subpass has none).
+pub fn graphics_packets(modules: &[Vec<u32>], mut emit: impl FnMut(Vec<u8>) -> bool) {
     let reflected: Vec<Option<Module>> = modules.iter().map(|code| reflect_module(code)).collect();
     let stages = |model: u32| -> Vec<Stage> {
         reflected.iter().enumerate().filter_map(|(m, r)| r.as_ref().map(|r| (m, r)))
@@ -555,17 +566,24 @@ pub fn graphics_packets(modules: &[Vec<u32>]) -> Vec<Vec<u8>> {
     };
     let entry = |s: &Stage| &reflected[s.module].as_ref().unwrap().entries[s.entry];
     let module_of = |s: &Stage| reflected[s.module].as_ref().unwrap();
+    // Input attachments are fragment-only: a vertex stage never reads them.
     let with = |s: &Stage, flag: u32| -> Vec<(Binding, u32)> {
-        module_of(s).bindings.iter().map(|&b| (b, flag)).collect()
+        module_of(s).bindings.iter().filter(|b| flag != STAGE_VERTEX || b.kind != INPUT_ATTACHMENT)
+            .map(|&b| (b, flag)).collect()
     };
+    // decode_synth limits: at most 32 attributes, locations below 32.
     let vertices: Vec<Stage> = stages(0).into_iter()
-        .filter(|v| entry(v).inputs.iter().all(|slot| attribute_format(slot).is_some()))
+        .filter(|v| {
+            let inputs = &entry(v).inputs;
+            inputs.len() <= 32 && inputs.iter().all(|slot| slot.location < 32 && attribute_format(slot).is_some())
+        })
         .collect();
-    let fragments = stages(4);
+    let fragments: Vec<Stage> = stages(4).into_iter()
+        .filter(|f| module_of(f).bindings.iter().all(|b| b.kind != INPUT_ATTACHMENT))
+        .collect();
     let mut used = vec![false; vertices.len()];
     let mut memo: std::collections::HashMap<Vec<Slot>, Option<usize>> = std::collections::HashMap::new();
     let mut feeders: std::collections::HashMap<Vec<Slot>, Option<Vec<u32>>> = std::collections::HashMap::new();
-    let mut out = Vec::new();
     let attributes = |v: &Entry| -> Vec<(u32, u32)> {
         v.inputs.iter().filter_map(|s| attribute_format(s).map(|f| (s.location, f))).collect()
     };
@@ -584,24 +602,24 @@ pub fn graphics_packets(modules: &[Vec<u32>]) -> Vec<Vec<u8>> {
         let fragment = Some((&modules[f.module][..], fe.name.as_str()));
         if memo.len() >= PAIR_LIMIT && !memo.contains_key(&fe.inputs) { continue; }
         let found = *memo.entry(fe.inputs.clone()).or_insert_with(|| vertices.iter().position(|v| {
-            links(&entry(v).outputs, &fe.inputs) && merge_bindings(&with(v, STAGE_VERTEX), &with(f, STAGE_FRAGMENT)).is_some()
+            links(&entry(v).outputs, &fe.inputs) && merged(&with(v, STAGE_VERTEX), &with(f, STAGE_FRAGMENT)).is_some()
         }));
         if let Some(found) = found.filter(|&i| {
-            merge_bindings(&with(&vertices[i], STAGE_VERTEX), &with(f, STAGE_FRAGMENT)).is_some()
+            merged(&with(&vertices[i], STAGE_VERTEX), &with(f, STAGE_FRAGMENT)).is_some()
         }) {
             let v = &vertices[found];
             used[found] = true;
             let ve = entry(v);
             let vm = module_of(v);
-            let bindings = merge_bindings(&with(v, STAGE_VERTEX), &with(f, STAGE_FRAGMENT)).unwrap();
+            let bindings = merged(&with(v, STAGE_VERTEX), &with(f, STAGE_FRAGMENT)).unwrap();
             let push = vm.push_constants.max(fm.push_constants);
             let stages = (if vm.push_constants > 0 { STAGE_VERTEX } else { 0 })
                 | (if fm.push_constants > 0 { STAGE_FRAGMENT } else { 0 });
-            out.push(graphics_packet((&modules[v.module], &ve.name), fragment, &bindings, (push, stages),
-                &attributes(ve), &targets));
+            if !emit(graphics_packet((&modules[v.module], &ve.name), fragment, &bindings, (push, stages),
+                &attributes(ve), &targets)) { return; }
         } else if let Some(code) = feeders.entry(fe.inputs.clone()).or_insert_with(|| feeder(&fe.inputs)) {
             let push = (fm.push_constants, if fm.push_constants > 0 { STAGE_FRAGMENT } else { 0 });
-            out.push(graphics_packet((code, "main"), fragment, &with(f, STAGE_FRAGMENT), push, &[], &targets));
+            if !emit(graphics_packet((code, "main"), fragment, &with(f, STAGE_FRAGMENT), push, &[], &targets)) { return; }
         }
     }
     for (i, v) in vertices.iter().enumerate() {
@@ -609,9 +627,10 @@ pub fn graphics_packets(modules: &[Vec<u32>]) -> Vec<Vec<u8>> {
         let ve = entry(v);
         let vm = module_of(v);
         let push = (vm.push_constants, if vm.push_constants > 0 { STAGE_VERTEX } else { 0 });
-        out.push(graphics_packet((&modules[v.module], &ve.name), None, &with(v, STAGE_VERTEX), push, &attributes(ve), &[]));
+        if !emit(graphics_packet((&modules[v.module], &ve.name), None, &with(v, STAGE_VERTEX), push, &attributes(ve), &[])) {
+            return;
+        }
     }
-    out
 }
 
 /// The SPIR-V words of a recorded compute packet (kind, then the recipe), to
@@ -767,21 +786,31 @@ mod tests {
         assert_eq!((fs.entries[0].model, &fs.entries[0].inputs), (4, &slots.to_vec()));
     }
 
+    fn collect(modules: &[Vec<u32>]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        graphics_packets(modules, |p| { out.push(p); true });
+        out
+    }
+
     #[test]
     fn pairs_fragment_shaders_with_vertex_shaders_that_feed_them() {
         let vs = feeder(&[slot(0, 0, 4), slot(1, 2, 1), slot(2, 0, 3)]).unwrap();
         let fed = fragment(&[slot(0, 0, 2), slot(1, 2, 1)]);
         let lonely = fragment(&[slot(7, 1, 3)]);
         let modules = vec![vs.clone(), fed.clone(), lonely.clone()];
-        let packets = graphics_packets(&modules);
+        let packets = collect(&modules);
         assert_eq!(packets.len(), 2); // the pair, the lonely one with a generated vertex shader
         assert!(packets.iter().all(|p| u32::from_le_bytes(p[..4].try_into().unwrap()) == SYNTH_PACKET));
         assert_eq!((vertex_words(&packets[0]), fragment_words(&packets[0])), (vs.len(), fed.len()));
         assert_eq!(fragment_words(&packets[1]), lonely.len());
         assert_eq!(vertex_words(&packets[1]), feeder(&[slot(7, 1, 3)]).unwrap().len());
         // A vertex shader no pair uses is built alone, depth only.
-        let alone = graphics_packets(&[vs.clone()]);
+        let alone = collect(&[vs.clone()]);
         assert_eq!((alone.len(), vertex_words(&alone[0]), fragment_words(&alone[0])), (1, vs.len(), 0));
+        // The callback stops the walk.
+        let mut seen = 0;
+        graphics_packets(&modules, |_| { seen += 1; false });
+        assert_eq!(seen, 1);
         // Mismatched types do not link.
         assert!(!links(&[slot(0, 0, 4)], &[slot(0, 1, 4)]));
         assert!(links(&[slot(0, 0, 4)], &[slot(0, 0, 2)]));

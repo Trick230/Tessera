@@ -404,7 +404,8 @@ static VkResult VKAPI Tessera_vkLatencySleepNV(VkHandle device, VkSwapchainKHR s
 static void VKAPI Tessera_vkSetLatencyMarkerNV(VkHandle device, VkSwapchainKHR swapchain, const void* info) {
     const PFN_LatencyMarker fn = g_marker.find(device);
     if (!fn) return;
-    if (info && static_cast<const MarkerInfo*>(info)->marker == 0) tessera::pace_marker_frame_start();
+    tessera::VendorSleep call;
+    if (info && static_cast<const MarkerInfo*>(info)->marker == 0 && call.outermost()) tessera::pace_marker_frame_start();
     fn(device, swapchain, info);
 }
 

@@ -246,16 +246,18 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
   built with a game vertex shader that feeds its inputs (or a generated one), the topology of its input
   primitive and depth only. A domain shader that writes the position is built with a hull shader of the
   same domain and control point count whose outputs and patch constants feed it, the vertex shader (or a
-  generated one) feeding that hull shader, patch topology and depth only. On a GPU with mesh shaders, a
+  generated one) feeding that hull shader and patch topology. On a GPU with mesh shaders, a
   mesh shader is built alone or, when it reads a payload, with an amplification shader writing one of the
-  same size, depth only. Stream output, library and ray tracing shaders need a recording.
+  same size. Domain and mesh shaders take the first pixel shader they feed (its targets as above); with
+  none, or when the driver refuses the pair, they are built depth only. Stream output, library and ray tracing shaders need a recording.
 - Vulkan: compute shaders become pipelines whose descriptor and push constant layout is read from the
   SPIR-V itself. Each fragment shader is paired with a vertex shader whose outputs feed its inputs (same
   location and type), else with a generated one; a vertex shader no pair used is built alone, depth only.
   Graphics pipelines get the layout of both stages, vertex attributes packed in one binding, RGBA8 targets
   for float outputs (32-bit integer formats otherwise), a 32-bit depth target, triangle lists and dynamic
   viewport and scissor. They join the pipeline recording (or start one) and are replayed into the prepared
-  cache. Tessellation, geometry and mesh stages need a recording.
+  cache. Tessellation, geometry and mesh stages, and fragment shaders that read input attachments, need a
+  recording.
 
 The pipeline state is inferred, so a game that builds a shader with another state compiles it again. A
 recording is exact; **Play and verify cache** (Vulkan) counts how many of the game's pipelines hit.

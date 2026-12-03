@@ -111,7 +111,9 @@ NvStatus __cdecl hk_d3d_sleep(void* dev) {
 NvStatus __cdecl hk_d3d_marker(void* dev, void* params) {
     uint32_t type = ~0u;
     if (params) memcpy(&type, static_cast<const uint8_t*>(params) + 16, sizeof type);
-    if (type == 0) pace_marker_frame_start();
+    // dxvk-nvapi forwards to vkSetLatencyMarkerNV: hold at the outermost call only.
+    VendorSleep call;
+    if (type == 0 && call.outermost()) pace_marker_frame_start();
     return g_d3d_marker.load(std::memory_order_relaxed)(dev, params);
 }
 

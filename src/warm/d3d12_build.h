@@ -778,7 +778,8 @@ struct Builder {
         return roots.build(dev, b, true, create);
     }
 
-    // Depth only, with graphics()'s rasterizer and depth state.
+    // With the pixel shader it feeds (its render targets) or depth only, with
+    // graphics()'s rasterizer and depth state.
     HRESULT mesh(const Shader& ms, const Shader* as, const Shader* ps) {
         MeshStream d;
         d.ms.value = {ms.code, ms.size};
@@ -843,16 +844,25 @@ struct Builder {
             case Job::tessellation: {
                 const Shader* hs = &shaders[job.hull];
                 const Shader* ps = job.pixel >= 0 ? &shaders[job.pixel] : nullptr;
-                if (job.partner >= 0) {
-                    const Shader& v = shaders[job.partner];
-                    return graphics(job.partner, {v.code, v.size}, inputs[job.partner], ps, nullptr, hs, &s);
-                }
-                ID3DBlob* vs = feeders.find(input_key(inputs[job.hull]))->second.Get();
-                return graphics(-1, {vs->GetBufferPointer(), vs->GetBufferSize()}, {}, ps, nullptr, hs, &s);
+                // A pixel shader the domain shader links to by signature can
+                // still be refused with it (root signatures, interpolation):
+                // the domain shader is then built depth only.
+                auto build = [&](const Shader* pixel) {
+                    if (job.partner >= 0) {
+                        const Shader& v = shaders[job.partner];
+                        return graphics(job.partner, {v.code, v.size}, inputs[job.partner], pixel, nullptr, hs, &s);
+                    }
+                    ID3DBlob* vs = feeders.find(input_key(inputs[job.hull]))->second.Get();
+                    return graphics(-1, {vs->GetBufferPointer(), vs->GetBufferSize()}, {}, pixel, nullptr, hs, &s);
+                };
+                const HRESULT hr = build(ps);
+                return hr == E_INVALIDARG && ps ? build(nullptr) : hr;
             }
-            case Job::mesh:
-                return mesh(s, job.hull >= 0 ? &shaders[job.hull] : nullptr,
-                            job.pixel >= 0 ? &shaders[job.pixel] : nullptr);
+            case Job::mesh: {
+                const Shader* as = job.hull >= 0 ? &shaders[job.hull] : nullptr;
+                const HRESULT hr = mesh(s, as, job.pixel >= 0 ? &shaders[job.pixel] : nullptr);
+                return hr == E_INVALIDARG && job.pixel >= 0 ? mesh(s, as, nullptr) : hr;
+            }
             case Job::vertex:
                 return graphics(job.shader, {s.code, s.size}, inputs[job.shader], nullptr);
             case Job::compute: {
