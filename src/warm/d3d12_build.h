@@ -17,14 +17,8 @@
 // Pipelines are created on several threads (PSO creation is free-threaded and
 // the driver compiles in the calling thread). "try" lines are written before
 // each creation, so a crash marks only the pipelines in flight as failed.
+// Its standard headers are included by main.cpp, outside the anonymous namespace.
 #pragma once
-
-#include <algorithm>
-#include <atomic>
-#include <map>
-#include <mutex>
-#include <thread>
-#include <tuple>
 
 namespace d3d12_build {
 
@@ -244,19 +238,17 @@ struct RootPool {
     static constexpr size_t max_roots = 256;
 
     void collect(ID3D12Device* dev, const std::vector<Shader>& shaders, const std::vector<Shader>& serialized) {
+        // Keyed by the RTS0 payload, created from the whole DXBC container
+        // (CreateRootSignature takes a container: a shader's or a serialized one).
         std::unordered_map<uint64_t, std::pair<std::span<const uint8_t>, uint32_t>> seen;
-        auto add = [&](std::span<const uint8_t> blob, uint32_t weight) {
-            if (blob.size() < 4) return;
-            auto [it, fresh] = seen.try_emplace(fnv(blob.data(), blob.size()), blob, 0);
-            it->second.second += weight;
+        auto add = [&](const Shader& s) {
+            const auto rts = part(s.code, s.size, "RTS0");
+            if (rts.size() < 4) return;
+            auto [it, fresh] = seen.try_emplace(fnv(rts.data(), rts.size()), std::span<const uint8_t>(s.code, s.size), 0);
+            ++it->second.second;
         };
-        for (const Shader& s : shaders) add(part(s.code, s.size, "RTS0"), 1);
-        // A serialized root signature is a DXBC container with an RTS0 part,
-        // or the RTS0 payload itself.
-        for (const Shader& s : serialized) {
-            auto rts = part(s.code, s.size, "RTS0");
-            add(rts.empty() ? std::span<const uint8_t>(s.code, s.size) : rts, 1);
-        }
+        for (const Shader& s : shaders) add(s);
+        for (const Shader& s : serialized) add(s);
         std::vector<std::pair<std::span<const uint8_t>, uint32_t>> order;
         for (auto& [_, v] : seen) order.push_back(v);
         std::stable_sort(order.begin(), order.end(), [](auto& a, auto& b) { return a.second > b.second; });
@@ -286,7 +278,10 @@ struct RootPool {
             remembered[key] = index;
         };
         HRESULT hr = E_INVALIDARG;
-        if (first >= 0 && SUCCEEDED(hr = create(list[first].root.Get()))) return hr;
+        if (first >= 0) {
+            hr = create(list[first].root.Get());
+            if (hr != E_INVALIDARG) return hr;  // built, or a driver failure another root would repeat
+        }
         if (first != -1) {
             for (size_t i = 0; i < list.size(); ++i) {
                 if (static_cast<int>(i) == first) continue;
@@ -496,7 +491,10 @@ struct Builder {
             return dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
         };
         // An embedded root signature is the game's exact one.
-        if (own && SUCCEEDED(create(nullptr))) return S_OK;
+        if (own) {
+            const HRESULT hr = create(nullptr);
+            if (hr != E_INVALIDARG) return hr;
+        }
         Bindings b = vs_index >= 0 ? binds[vs_index] : Bindings{{}, false, false, true};
         if (ps) b = merged(b, binds[ps - shaders.data()]);
         return roots.build(dev, b, true, create);
@@ -523,7 +521,10 @@ struct Builder {
                     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
                     return dev->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));
                 };
-                if (!part(s.code, s.size, "RTS0").empty() && SUCCEEDED(create(nullptr))) return S_OK;
+                if (!part(s.code, s.size, "RTS0").empty()) {
+                    const HRESULT hr = create(nullptr);
+                    if (hr != E_INVALIDARG) return hr;
+                }
                 return roots.build(dev, binds[job.shader], false, create);
             }
             default:
@@ -551,11 +552,9 @@ int build_d3d12(WarmD3d12& w, const std::wstring& base, const std::vector<Shader
     const ULONGLONG t0 = GetTickCount64();
     Builder builder(w.dev.Get(), shaders);
     std::vector<Job> jobs = builder.plan(serialized);
-    // Jobs whose shader (and, for a pair, vertex shader) are settled are left out.
-    std::erase_if(jobs, [&](const Job& j) {
-        return log.done.count(shaders[j.shader].hash) &&
-               (j.partner < 0 || log.done.count(shaders[j.partner].hash));
-    });
+    // Settled shaders are left out. A pair goes with its pixel shader: if that
+    // failed (or crashed the driver), the vertex shader gets its own job.
+    std::erase_if(jobs, [&](const Job& j) { return log.done.count(shaders[j.shader].hash) != 0; });
     std::mutex log_lock;
     std::atomic<size_t> next{0}, processed{0};
     std::atomic<bool> removed{false};
@@ -590,7 +589,7 @@ int build_d3d12(WarmD3d12& w, const std::wstring& base, const std::vector<Shader
             }
             {
                 std::lock_guard<std::mutex> g(log_lock);
-                if (log.done.count(hash) && (job.partner < 0 || log.done.count(shaders[job.partner].hash))) continue;
+                if (log.done.count(hash)) continue;
                 log.line("try", hash);
             }
             const HRESULT hr = builder.run(job);

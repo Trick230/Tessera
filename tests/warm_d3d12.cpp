@@ -95,6 +95,17 @@ int wmain() {
     if (!read_file(base + L".tshd", &store) || !read_file(base + L".tshi", &index)) return 4;
     const auto shaders = load_store(store, index);
     if (shaders.size() != 6) return 5;
+    // The game's root signatures: cs_own's embedded one and the serialized GAME one.
+    {
+        std::vector<uint8_t> rs_store, rs_index;
+        if (!read_file(base + L".rs.tshd", &rs_store) || !read_file(base + L".rs.tshi", &rs_index)) return 11;
+        d3d12_build::RootPool pool;
+        pool.collect(device.dev.Get(), shaders, load_store(rs_store, rs_index));
+        if (pool.list.size() != 2) {
+            fprintf(stderr, "root signature pool: %zu, want 2\n", pool.list.size());
+            return 12;
+        }
+    }
     // Two threads: the log must still settle each shader once.
     if (build_d3d12(device, base, shaders, false, false, L".warp.twarm", 2) != 0) return 6;
     std::vector<uint8_t> log;

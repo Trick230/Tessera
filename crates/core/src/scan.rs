@@ -1171,7 +1171,7 @@ fn install_key(exe: &Path, root: &Path) -> String {
         len.hash(&mut key);
         modified.hash(&mut key);
     }
-    format!("tessera-scan 21 {:016x}", key.finish())
+    format!("tessera-scan 22 {:016x}", key.finish())
 }
 
 fn external_oodle() -> Option<PathBuf> {
