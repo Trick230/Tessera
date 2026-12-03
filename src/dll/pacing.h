@@ -22,7 +22,8 @@ uint32_t pace_after_present(IDXGISwapChain* sc);
 uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu = nullptr);
 uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu = nullptr);
 // P1 (limiter_game_sleep): the game's own frame start on its game thread
-// (Reflex's NvAPI_D3D_Sleep): holds it for the limiter (limiter::game_frame_start).
+// (Reflex, Anti-Lag 2, XeLL, VK_NV_low_latency2): holds it for the limiter
+// (limiter::game_frame_start).
 void pace_game_frame_start();
 // P1: a new swap chain and the device (D3D11) or queue (D3D12) it was made
 // for: gives it a GPU fence for the limiter, freed with the swap chain.
