@@ -5,11 +5,16 @@
 // embedded root signature, with a serialized game root signature and with a
 // made one, a geometry shader fed by a vertex shader without a position, and
 // a domain shader with its hull shader and their vertex shader, and a compute
-// shader without reflection (bindings from its declarations). Exit 0 pass,
-// 77 no D3D12 device, anything else fail.
+// shader without reflection (bindings from its declarations). Where the
+// device has mesh shaders (WARP from the toolchain, copied to WARP\ next to
+// the test), DXIL mesh pipelines too: an amplification shader with the mesh
+// shader reading its payload and the pixel shader it feeds, and a mesh shader
+// alone, depth only. Exit 0 pass, 77 no D3D12 device, anything else fail.
 #define wmain tessera_warm_main
 #include "../src/warm/main.cpp"
 #undef wmain
+#include <span>
+#include "dxil_shaders.h"
 
 namespace {
 Microsoft::WRL::ComPtr<ID3DBlob> compile(const char* source, const char* entry, const char* target) {
@@ -23,7 +28,9 @@ Microsoft::WRL::ComPtr<ID3DBlob> compile(const char* source, const char* entry, 
 }
 
 // Store and index in the layer's format (see shader_store_format.h).
-bool write_store(const std::wstring& base, const std::vector<std::pair<uint16_t, ID3DBlob*>>& entries) {
+using Dxil = std::pair<uint16_t, std::span<const uint8_t>>;
+bool write_store(const std::wstring& base, const std::vector<std::pair<uint16_t, ID3DBlob*>>& entries,
+                 const std::vector<Dxil>& dxil = {}) {
     std::vector<uint8_t> store(sizeof(TesseraShaderHeader)), index(sizeof(TesseraShaderHeader));
     TesseraShaderHeader h{};
     memcpy(h.magic, TESSERA_SHADER_MAGIC, 8);
@@ -35,17 +42,19 @@ bool write_store(const std::wstring& base, const std::vector<std::pair<uint16_t,
     h.entry_size = sizeof(TesseraShaderIndexEntry);
     memcpy(index.data(), &h, sizeof h);
     uint64_t hash = 0x1000;
-    for (auto [stage, blob] : entries) {
-        TesseraShaderEntry e{++hash, static_cast<uint32_t>(blob->GetBufferSize()), stage, TESSERA_SHADER_DXBC};
+    auto add = [&](uint16_t stage, std::span<const uint8_t> code, uint32_t flags) {
+        TesseraShaderEntry e{++hash, static_cast<uint32_t>(code.size()), stage, flags};
         const auto* p = reinterpret_cast<const uint8_t*>(&e);
         store.insert(store.end(), p, p + sizeof e);
-        const auto* code = static_cast<const uint8_t*>(blob->GetBufferPointer());
-        store.insert(store.end(), code, code + blob->GetBufferSize());
+        store.insert(store.end(), code.begin(), code.end());
         store.resize((store.size() + 7) & ~size_t{7});
         TesseraShaderIndexEntry ie{e.hash, store.size()};
         const auto* q = reinterpret_cast<const uint8_t*>(&ie);
         index.insert(index.end(), q, q + sizeof ie);
-    }
+    };
+    for (auto [stage, blob] : entries)
+        add(stage, {static_cast<const uint8_t*>(blob->GetBufferPointer()), blob->GetBufferSize()}, TESSERA_SHADER_DXBC);
+    for (auto [stage, code] : dxil) add(stage, code, TESSERA_SHADER_DXIL);
     for (auto [suffix, bytes] : {std::pair{L".tshd", &store}, std::pair{L".tshi", &index}}) {
         FILE* f = _wfopen((base + suffix).c_str(), L"wb");
         if (!f) return false;
@@ -58,8 +67,21 @@ bool write_store(const std::wstring& base, const std::vector<std::pair<uint16_t,
 }  // namespace
 
 int wmain() {
+    // The toolchain's WARP (mesh shaders), loaded by full path before the
+    // device; without it the system WARP.
+    wchar_t self[MAX_PATH];
+    const DWORD len = GetModuleFileNameW(nullptr, self, MAX_PATH);
+    if (len && len < MAX_PATH) {
+        std::wstring warp(self, len);
+        warp.resize(warp.find_last_of(L'\\') + 1);
+        LoadLibraryW((warp + L"WARP\\d3d10warp.dll").c_str());
+    }
     WarmD3d12 device;
     if (!device.init(true)) return 77;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7{};
+    const bool mesh = SUCCEEDED(device.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof options7)) &&
+                      options7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+    if (!mesh) printf("warm d3d12: no mesh shaders on this device, mesh pipelines skipped\n");
     const char* vs_src =
         "cbuffer C : register(b0) { float4x4 m; };\n"
         "struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };\n"
@@ -127,13 +149,15 @@ int wmain() {
                             {TESSERA_STAGE_CS, cs_own.Get()}, {TESSERA_STAGE_CS, cs_game.Get()},
                             {TESSERA_STAGE_GS, gs.Get()}, {TESSERA_STAGE_VS, vs_gs.Get()},
                             {TESSERA_STAGE_DS, ds.Get()}, {TESSERA_STAGE_HS, hs.Get()},
-                            {TESSERA_STAGE_VS, vs_hs.Get()}, {TESSERA_STAGE_CS, cs_bare.Get()}}) ||
+                            {TESSERA_STAGE_VS, vs_hs.Get()}, {TESSERA_STAGE_CS, cs_bare.Get()}},
+                     {{TESSERA_STAGE_PS, mesh_ps}, {TESSERA_STAGE_MS, mesh_ms_payload},
+                      {TESSERA_STAGE_MS, mesh_ms_alone}, {TESSERA_STAGE_AS, mesh_as}}) ||
         !write_store(base + L".rs", {{TESSERA_STAGE_ROOT_SIGNATURE, game_root.Get()}}))
         return 3;
     std::vector<uint8_t> store, index;
     if (!read_file(base + L".tshd", &store) || !read_file(base + L".tshi", &index)) return 4;
     const auto shaders = load_store(store, index);
-    if (shaders.size() != 12) return 5;
+    if (shaders.size() != 16) return 5;
     // The game's root signatures: cs_own's embedded one and the serialized GAME one.
     {
         std::vector<uint8_t> rs_store, rs_index;
@@ -151,9 +175,11 @@ int wmain() {
     if (!read_file(base + L".warp.twarm", &log)) return 7;
     std::unordered_set<uint64_t> pending;
     const auto results = outcomes(log, &pending);
+    // Without mesh shaders the four DXIL shaders are skipped.
+    const size_t want = mesh ? 16 : 12;
     size_t ok = 0;
     for (const auto& [hash, word] : results) ok += word == 'o';
-    if (ok != 12 || !pending.empty()) {
+    if (ok != want || results.size() != 16 || !pending.empty()) {
         fwrite(log.data(), 1, log.size(), stderr);
         return 8;
     }
@@ -163,6 +189,6 @@ int wmain() {
     if (!read_file(base + L".warp.twarm", &again) || again.size() != log.size()) return 10;
     for (const wchar_t* suffix : {L".tshd", L".tshi", L".rs.tshd", L".rs.tshi", L".warp.twarm"})
         DeleteFileW((base + suffix).c_str());
-    printf("warm d3d12: 12 of 12 built\n");
+    printf("warm d3d12: %zu of %zu built\n", want, want);
     return 0;
 }
