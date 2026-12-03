@@ -329,7 +329,8 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
    MSAA); build a few state variants only where measured to matter. Exact states from the game's files:
    Unreal `.upipelinecache` (S2) and Unity variant collections. Still unbuilt without a recording: stream
    output (SO declaration from the output signature), ray tracing libraries as collections, Vulkan
-   tessellation/geometry/mesh stages and specialization constants, OpenGL (GLSL) and D3D9 warm-up. A test
+   tessellation/geometry/mesh stages, fragment shaders reading input attachments (subpass inputs) and
+   specialization constants, OpenGL (GLSL) and D3D9 warm-up. A test
    for mesh pipelines (needs DXIL test shaders); a Godot game with baked shaders and one with an encrypted
    pack.
 1. Limiter: measure on real games (PresentMon head-to-head against RTSS, the NVIDIA limiter, Steam and
