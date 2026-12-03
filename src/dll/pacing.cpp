@@ -15,6 +15,7 @@
 #include "config.h"
 #include "limiter.h"
 #include "log.h"
+#include "nvapi.h"
 #include "osd.h"
 
 namespace tessera {
@@ -27,6 +28,10 @@ namespace {
 // recreated device is never kept alive past its swap chain.
 // {3b8e6d21-7c4f-4a95-9e0d-1f6a2c8b5e73}
 constexpr GUID kPacingGuid = {0x3b8e6d21, 0x7c4f, 0x4a95, {0x9e, 0x0d, 0x1f, 0x6a, 0x2c, 0x8b, 0x5e, 0x73}};
+
+// limiter_reflex: the one chain whose device runs with injected Reflex (its
+// presents call NvAPI_D3D_Sleep); cleared when that chain is destroyed.
+std::atomic<IDXGISwapChain*> g_reflex_sc{nullptr};
 
 struct ChainFence : IUnknown {
     std::atomic<IDXGISwapChain*> sc{nullptr};  // owner; null when the slot is free
@@ -42,6 +47,8 @@ struct ChainFence : IUnknown {
     uint64_t value = 0;
     bool made = false;
     bool unsupported = false;  // no fence: the limiter runs without GPU feedback
+    bool reflex_tried = false;      // limiter_reflex: injection tried on this chain's device
+    IUnknown* reflex_dev = nullptr;  // the device it runs on (not owned: the chain holds it)
     limiter::GpuFence api{};
 
     void free_fence() {
@@ -69,6 +76,8 @@ struct ChainFence : IUnknown {
         const long n = --refs;
         if (n == 0) {
             free_fence();
+            IDXGISwapChain* self = sc.load(std::memory_order_relaxed);
+            g_reflex_sc.compare_exchange_strong(self, nullptr);
             sc.store(nullptr, std::memory_order_release);
         }
         return static_cast<ULONG>(n);
@@ -78,10 +87,15 @@ constexpr int kChains = 16;  // live swap chains with a fence; more run without 
 ChainFence g_chains[kChains];
 SRWLOCK g_chains_lock = SRWLOCK_INIT;  // claims only; lookups are lock-free
 
-ChainFence* chain_fence(IDXGISwapChain* sc) {
+// The tracked state of `sc`, with or without a fence.
+ChainFence* chain_of(IDXGISwapChain* sc) {
     for (ChainFence& c : g_chains)
-        if (c.sc.load(std::memory_order_acquire) == sc) return c.unsupported ? nullptr : &c;
+        if (c.sc.load(std::memory_order_acquire) == sc) return &c;
     return nullptr;
+}
+ChainFence* chain_fence(IDXGISwapChain* sc) {
+    ChainFence* c = chain_of(sc);
+    return c && !c->unsupported ? c : nullptr;
 }
 
 uint64_t completed(const ChainFence& f) {
@@ -426,10 +440,39 @@ uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     return waited;
 }
 
+// limiter_reflex, at the frame start (after the present): the first chain
+// presenting on a device that takes it gets Reflex, once per chain; its
+// presents then sleep in the driver. True when this present did.
+static bool reflex_frame_start(IDXGISwapChain* sc) {
+    if (!config().limiter_reflex || reflex_game_owned()) return false;
+    IDXGISwapChain* cur = g_reflex_sc.load(std::memory_order_acquire);
+    ChainFence* f = cur && cur != sc ? nullptr : chain_of(sc);
+    if (!f) return false;
+    if (!cur) {
+        if (f->reflex_tried) return false;
+        f->reflex_tried = true;
+        IUnknown* dev = f->dev11;
+        ID3D12Device* d12 = nullptr;
+        if (!dev && f->queue && SUCCEEDED(f->queue->GetDevice(IID_PPV_ARGS(&d12)))) {
+            d12->Release();  // the queue holds it
+            dev = d12;
+        }
+        if (!dev || !reflex_inject(dev)) return false;
+        f->reflex_dev = dev;
+        IDXGISwapChain* none = nullptr;
+        if (!g_reflex_sc.compare_exchange_strong(none, sc)) return false;
+    }
+    reflex_sleep(f->reflex_dev);
+    return true;
+}
+
 uint32_t pace_after_present(IDXGISwapChain* sc) {
+    // The driver's sleep comes first; it also keeps a GPU-bound game from
+    // queueing frames, so the limiter's own GPU hold is left out then.
+    const bool reflex = reflex_frame_start(sc);
     const int rate = cap_mhz();
     if (rate <= 0) return 0;
-    ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
+    ChainFence* f = gpu_feedback() && !reflex ? chain_fence(sc) : nullptr;
     return limiter::after_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr);
 }
 
@@ -451,7 +494,8 @@ void pacing_track(IDXGISwapChain* sc, IUnknown* dev) {
         c.dev11 = d;
         c.queue = q;
         c.value = 0;
-        c.made = c.unsupported = false;
+        c.made = c.unsupported = c.reflex_tried = false;
+        c.reflex_dev = nullptr;
         c.api = {&c, 0, fence_done, fence_wait, fence_submit};
         c.sc.store(sc, std::memory_order_release);
         if (FAILED(sc->SetPrivateDataInterface(kPacingGuid, &c))) c.sc.store(nullptr, std::memory_order_release);

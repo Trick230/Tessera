@@ -98,6 +98,15 @@ focus, the primary monitor).
   for 600 frames after repeated 100 ms fence timeouts (loading screens). On D3D11 the frame's commands are
   also flushed before the present waits for its target, so the GPU works during that wait. The fence is
   freed with its swap chain. Needs D3D11.4 (Windows 10 1703) for D3D11; `limiter_gpu=0` turns it off.
+- `limiter_reflex=1` (off by default; D3D11 and D3D12 on NVIDIA, any limiter mode, also without `fps_limit`):
+  for a game that does not use NVIDIA Reflex, the layer turns on the driver's Reflex low latency mode and boost
+  (`NvAPI_D3D_SetSleepMode` on the game's device, through the game's NVAPI or the driver's `nvapi64.dll`) and
+  calls `NvAPI_D3D_Sleep` at each frame start, right after the present and before the limiter's own hold. The
+  driver then keeps a GPU-bound game from queueing frames, so `limiter_gpu`'s hold is left out while it runs;
+  the cap stays the limiter's (no Reflex interval). A game seen setting its own sleep mode or calling
+  `NvAPI_D3D_Sleep` owns Reflex (on or off in its menu) and injection stops. The log shows `reflex: injected`,
+  `reflex: not available (...)` or `reflex: the game sets its own sleep mode`. Unmeasured: compare with
+  `limiter_reflex=0` in `tools/global_test.ps1`.
 - Waits sleep on a high-resolution waitable timer and spin only for the last stretch, sized from the
   timer's measured wake-up lateness (97th percentile + 0.1 ms, between 0.2 and 4 ms). Between clock polls
   that stretch waits in a light state, about a microsecond at a time: `TPAUSE` on Intel CPUs with WAITPKG,
