@@ -10,6 +10,7 @@ namespace {
 int __cdecl set_sleep_mode(IUnknown*, const unsigned char* params) {
     return params && params[12] != 0 ? -1 : 0;
 }
+int __cdecl d3d_sleep(IUnknown*) { return 0; }  // NvAPI_D3D_Sleep: the driver adds no wait here
 
 // Stand in for slow driver work. The chained DLL sees the game context
 // before Tessera and forwards every call with its original arguments.
@@ -55,6 +56,7 @@ bool install_call_probes(ID3D11DeviceContext* ctx) {
 
 // Observe the wrapper without requiring a particular GPU or NVIDIA driver.
 extern "C" __declspec(dllexport) void* __cdecl nvapi_QueryInterface(unsigned id) {
+    if (id == 0x852CD1D2) return reinterpret_cast<void*>(&d3d_sleep);
     return id == 0xAC1CA9E0 ? reinterpret_cast<void*>(&set_sleep_mode) : nullptr;
 }
 

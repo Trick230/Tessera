@@ -18,15 +18,86 @@ enum Mode : int {
     kFrameStart = 2,
 };
 
+// GPU completion of presented frames, implemented per API (a D3D11/D3D12
+// fence or a Vulkan fence on the present queue). `value` is the value
+// signalled for the last submitted frame, 0 when none yet.
+struct GpuFence {
+    void* self;
+    uint64_t value;
+    bool (*done)(void* self, uint64_t value);
+    // Blocks until `value` completed or `timeout_ms` passed; false on timeout.
+    bool (*wait)(void* self, uint64_t value, uint32_t timeout_ms);
+    // Signals value + 1 after the frame's work on the queue and sends that
+    // work to the GPU now (D3D11: Flush), so the GPU runs while the present
+    // waits for its target. Raises `value` on success. Called by the limiter,
+    // under its lock, once per frame of the paced chain only, before the wait.
+    void (*submit)(void* self);
+};
+
 // The outermost present call of `chain`, before the real present. Only the
 // primary chain (the first presenting, replaced after a second of silence) is
 // paced; another chain presenting concurrently is never blocked.
+// `rate_mhz`: the cap in millihertz (59.94 fps = 59940).
 // Returns the time waited in microseconds.
-uint32_t before_present(const void* chain, int fps, int mode);
+// `gpu` (optional, kLowLatency): fence of `chain`; submitted here when `chain`
+// is the paced one. `vblank` (optional): the vertical blank clock of `chain`'s
+// display (see VblankClock); only for chains it can query.
+struct VblankClock;
+uint32_t before_present(const void* chain, int rate_mhz, int mode, const GpuFence* gpu = nullptr,
+                        const VblankClock* vblank = nullptr);
 
 // After the real present of `chain` returned. Returns the time waited in
-// microseconds (the start of the next frame was held).
-uint32_t after_present(const void* chain, int fps, int mode);
+// microseconds (the start of the next frame was held). With `gpu`
+// (kLowLatency), when the GPU is the bottleneck the start is also held until
+// the frame's submission is predicted to reach the GPU just as it finishes
+// the one before, so frames do not queue up (latency of one GPU frame
+// instead of the swap chain's queue).
+uint32_t after_present(const void* chain, int rate_mhz, int mode, const GpuFence* gpu = nullptr);
+
+// Vertical blanks of the paced chain's display (fixed refresh with V-Sync):
+// `sample` returns the start of the last vertical blank and the refresh
+// period, in QPC ticks; false when unknown right now. `pending` (optional)
+// returns how many presents of the chain still wait for a blank, -1 unknown.
+struct VblankClock {
+    void* self;
+    bool (*sample)(void* self, int64_t* vblank, int64_t* period);
+    int (*pending)(void* self, const void* chain);
+};
+
+// A clock passed to before_present locks the present cadence (modes 0 and 1)
+// to the display's vertical blanks when the cap is within 0.5% of the refresh rate: the interval becomes the
+// refresh period and each present target sits a lead (from `lead_us`,
+// adapted: wider after a missed blank, narrower while none) before a blank,
+// so a frame neither waits in the queue for most of a refresh nor misses its
+// blank (judder). A GPU tail after the present too long for the widest lead
+// (3/4 of a refresh) ends the lock until the timing restarts. A frame that
+// missed its blank leaves the queue one refresh behind for good; when the
+// previous present is still pending at a target, the present waits one more
+// refresh, so the queue drains (the repeat already happened). The clock is
+// read only inside the before_present call it is passed to.
+void set_vblank_lead(int lead_us);
+
+// The paced chain's state, for display (RTSS OSD); zeros while the limiter
+// is busy. Never blocks.
+struct Stats {
+    int rate_mhz;
+    uint32_t work_us;    // predicted work of a frame (mode 1)
+    uint32_t margin_us;  // safety margin before the target (mode 1)
+    bool gpu_bound;      // the last frame start waited for the GPU
+    bool vblank_locked;  // presents locked to the display's blanks
+};
+Stats stats();
+
+// The game's own frame start on its game thread, before it samples input
+// (Reflex: NvAPI_D3D_Sleep), kLowLatency only. Holds the start so that the
+// frame, after its start -> present lead (learned in closed loop from how
+// early or late its present arrives), reaches the next free present target just in time; while a game calls it,
+// the start hold after the present (after_present) is off. Never holds more
+// than one interval. Returns the time waited in microseconds.
+uint32_t game_frame_start(int rate_mhz, int mode);
+
+// The chain being paced (null before any). Never blocks.
+const void* primary();
 
 // Forgets the cadence and prediction (another pacer took over, or resumed).
 void reset();
