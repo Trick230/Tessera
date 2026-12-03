@@ -132,8 +132,12 @@ focus, the primary monitor).
   thread (one frame in flight): latency 40.3 -> 17.3 ms mean (p99 59 -> 25.5) at 60 FPS, 16.9 -> 7.5 ms at
   144 FPS (missed intervals 0.34% -> 0.69%), same frame rate. With frame generation the cap counts displayed
   frames: the layer counts the presents per game frame start (2x, 3x or 4x, over 32 frames) and gives each
-  game frame that many present slots. Simulator, generation 2x: latency 41.7 -> 26.0 ms at a 120 cap (game at
-  60), 20.7 -> 13.2 ms at 240, same cadence; 3x at 180: 45.9 -> 30.5 ms, missed intervals 6.2% -> 8.7%. The
+  game frame that many present slots. Each game frame is given its target and paired with its group's first
+  present; when a group lands on another slot (frames queued in the generator, a late frame), the targets
+  given since move with it, so a frame does not start early and wait in the generator's queue. Simulator,
+  generator presenting on its own thread (as the runtimes do): latency 75.9 -> 26.3 ms at a 120 cap (2x, game
+  at 60), 38.3 -> 13.4 ms at 240, 78.6 -> 29.4 ms at 180 (3x), cadence p99 under 0.6 ms; generated frames
+  presented on the game's render thread: 48.6 -> 26.0 ms at 120, 51.3 -> 33.3 ms at 180 (3x). The
   generated frames are assumed to come before the real one in each group. The vendor's own delay runs first (Vulkan: the
   hold comes before `vkLatencySleepNV`, whose delay the game waits for afterwards); when one SDK calls
   another, only the outermost call holds. The log shows `low latency: <entry point> found` and, for

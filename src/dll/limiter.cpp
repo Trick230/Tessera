@@ -234,6 +234,25 @@ std::atomic<int> g_fg_mult{1};
 int g_fg_starts = 0;         // game frame starts in the current window (g_sleep_lock)
 uint32_t g_fg_base = 0;      // g_fg_presents at the window's start
 
+// Each held game frame is given a present target, paired with its group's
+// first present (oldest first). Frame generation runtimes present on a thread
+// of their own with one handed-over frame queued: the next free target on the
+// grid is then not the one this frame's group gets (queued groups take theirs
+// first), and frames start early and wait in that queue. When a group is
+// presented on another slot than its frame was given, the targets given since
+// (and the next ones) move by the same whole intervals, so the assignments
+// follow the groups actually presented. Simulator, generator presenting on
+// its own thread: latency 38.1 -> 26.3 ms at 120 (2x), 45.6 -> 29.4 ms at 180 (3x).
+// A group's later presents arrive in a burst behind its first: a follower is
+// within M - 1 presents of the group's first and arrives less than half an
+// interval after the release before it. (g_sleep_lock, except g_fg_follow
+// and g_last_release: g_lock.)
+constexpr int kAssigned = 8;
+int64_t g_assigned[kAssigned];
+int g_assigned_at = 0, g_assigned_n = 0;
+int g_fg_follow = 0;         // followers seen since the group's first present
+int64_t g_last_release = 0;  // release of the paced chain's last present
+
 bool game_sleep_active() { return g_sleep_quiet.load(std::memory_order_relaxed) < kSleepActive; }
 
 int64_t margin_floor() { return std::min(us_to_qpc(250), g_interval / 8); }
@@ -269,7 +288,11 @@ void clear_timing() {
     g_fg_mult.store(1, std::memory_order_relaxed);
     g_fg_starts = 0;
     g_fg_base = g_fg_presents.load(std::memory_order_relaxed);
+    g_assigned_n = 0;
+    g_sleep_last_t = 0;
     ReleaseSRWLockExclusive(&g_sleep_lock);
+    g_fg_follow = 0;
+    g_last_release = 0;
 }
 
 int64_t gpu_frame_time() {
@@ -405,21 +428,41 @@ bool vblank_target(const VblankClock* vb, int64_t base, bool restart, int64_t& t
 }
 
 // A present of the paced chain arriving at `now` (g_lock held): steers the
-// game thread's lead (see above). A stutter (later than half an interval)
-// says nothing about the lead.
+// game thread's lead (see above) and realigns the given targets with the
+// first present of each group. A stutter (later than half an interval) says
+// nothing about the lead.
 void note_game_sleep_present(int64_t now) {
     g_fg_presents.fetch_add(1, std::memory_order_relaxed);
+    const int mult = g_fg_mult.load(std::memory_order_relaxed);
+    const bool follower = mult > 1 && g_fg_follow < mult - 1 && g_last_release && now - g_last_release < g_interval / 2;
+    g_fg_follow = follower ? g_fg_follow + 1 : 0;
     // Count only up to the threshold (a game that never sleeps would overflow).
     const int quiet = g_sleep_quiet.load(std::memory_order_relaxed);
     if (quiet >= kSleepActive) return;
     g_sleep_quiet.store(quiet + 1, std::memory_order_relaxed);  // a game_frame_start reset in between is lost: harmless
     if (!g_target) return;
-    const int64_t slack = g_target - now;  // > 0: early
     AcquireSRWLockExclusive(&g_sleep_lock);
+    const int64_t slack = g_target - now;  // > 0: early
     if (g_sleep_lead) {
         if (slack < 0 && -slack < g_interval / 2) g_sleep_lead += -slack + g_margin;
         else if (slack > g_margin) g_sleep_lead -= (slack - g_margin) / 8;
-        g_sleep_lead = std::clamp(g_sleep_lead, us_to_qpc(500), 4 * g_interval * g_fg_mult.load(std::memory_order_relaxed));
+        g_sleep_lead = std::clamp(g_sleep_lead, us_to_qpc(500), 4 * g_interval * mult);
+    }
+    if (!follower && g_assigned_n > 0) {
+        const int64_t given = g_assigned[(g_assigned_at - g_assigned_n + kAssigned) % kAssigned];
+        --g_assigned_n;
+        // The slot the group gets: its target, or now when it arrives late
+        // (the cadence restarts from it). Another slot than given: move the
+        // later assignments by the same whole intervals.
+        const int64_t got = std::max(g_target, now);
+        const int64_t shift = (got - given + (got > given ? g_interval / 2 : -g_interval / 2)) / g_interval;
+        if (shift && std::abs(shift) <= 4 * mult) {
+            for (int i = 0; i < g_assigned_n; ++i) g_assigned[(g_assigned_at - 1 - i + kAssigned) % kAssigned] += shift * g_interval;
+            if (g_sleep_last_t) g_sleep_last_t += shift * g_interval;
+        } else if (shift) {
+            g_assigned_n = 0;  // lost track (a long stall): start over from the grid
+            g_sleep_last_t = 0;
+        }
     }
     ReleaseSRWLockExclusive(&g_sleep_lock);
 }
@@ -505,7 +548,7 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
             g_target = next;
         }
         waited = qpc_to_us(release - now);
-        g_primary_last = release;
+        g_primary_last = g_last_release = release;
         g_in_frame = true;
         if (mode == kLowLatency) {  // for game_frame_start
             g_pub_interval.store(g_vb_locked && g_vb_per ? g_vb_per : g_interval, std::memory_order_relaxed);
@@ -579,6 +622,9 @@ uint32_t game_frame_start(int rate, int mode) {
             t += (g_sleep_last_t + step - t + iv / 2) / iv * iv;
         if (now + lead > t) t += (now + lead - t + iv - 1) / iv * iv;
         g_sleep_last_t = t;
+        g_assigned[g_assigned_at] = t;  // paired with the group's first present
+        g_assigned_at = (g_assigned_at + 1) % kAssigned;
+        g_assigned_n = std::min(g_assigned_n + 1, kAssigned);
         at = std::min(t - lead, now + step);  // never more than one game frame
     }
     ReleaseSRWLockExclusive(&g_sleep_lock);
