@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Portable build toolchain for Windows hosts (x64, ARM64) in .toolchain\windows-<arch>\:
 # LLVM (clang-cl, lld-link, llvm-ml, llvm-rc, llvm-lib), CMake, Ninja, Rust (rustup) and
-# the MSVC CRT + Windows SDK fetched by xwin. Nothing is installed in the system.
+# the MSVC CRT + Windows SDK fetched by xwin, and for tests DXC (DXIL test shaders) and
+# WARP (a software D3D12 device with mesh shaders). Nothing is installed in the system.
 #   powershell -File tools/toolchain.ps1 -AcceptLicense
 # -AcceptLicense: accepts the Microsoft license of the CRT and SDK files xwin downloads
-# (https://go.microsoft.com/fwlink/?LinkId=2086102); they are never redistributed.
+# (https://go.microsoft.com/fwlink/?LinkId=2086102) and of the DXC and WARP NuGet packages
+# (their LICENSE files); they are never redistributed.
 param([switch]$AcceptLicense)
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 $root = Split-Path $PSScriptRoot -Parent
 
 $llvm = "23.1.6"; $cmakeV = "4.5.1"; $ninjaV = "1.13.2"; $xwinV = "0.10.0"; $rustupV = "1.29.3"; $xzV = "5.8.4"
+$dxcV = "1.10.2611.19"; $warpV = "1.0.23"
 # MSVC CRT and Windows SDK versions xwin fetches (otherwise the newest in the manifest).
 $crtV = "14.44.17.14"; $sdkV = "10.0.26100"
 # PROCESSOR_ARCHITEW6432 is set when an x64 PowerShell runs emulated on ARM64.
@@ -33,6 +36,11 @@ $files = @{
                "96e83665ef5c1406aabd0be603a8d08e67e604f36fda630b6807ee948a614e26")
     xz     = @("https://github.com/tukaani-project/xz/releases/download/v$xzV/xz-$xzV-windows.zip",
                "f31af7638391ecf286d48bc8555ce6e131691a1c52a9e44303bce57069e9de56")
+    # NuGet packages: SHA-256 of the files whose SHA-512 matches nuget.org's catalog.
+    dxc    = @("https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/$dxcV/microsoft.direct3d.dxc.$dxcV.nupkg",
+               "df55c8830e00dbda9b43331bc9fded0c48f9429f5ca1a5349d8b5aac4bb22a9d")
+    warp   = @("https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.warp/$warpV/microsoft.direct3d.warp.$warpV.nupkg",
+               "700769c2beeea43561f0a0e4337532fbd712be37db8a005ab72f17823f34f3f5")
     rustup = @("https://static.rust-lang.org/rustup/archive/$rustupV/$triple/rustup-init.exe",
                $(if ($arm) { "407e0d72f81d26a01f9d032b8317908cbb2917ba22765474b682b41390792ad9" } else { "38027d51d69a5d05493627a0634dbea52d6cd793c8f072d2373d3f4163eec7db" }))
 }
@@ -99,6 +107,33 @@ if (-not (Test-Path "$tc\xwin\sdk\include")) {
         Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } |
         ForEach-Object { [IO.Directory]::Delete($_.FullName) }
     Remove-Item "$dl\xwin-cache" -Recurse -Force
+}
+
+# DXC (host build) compiles the DXIL test shaders (tools/dxil_shaders.ps1); WARP 1.0.23
+# gives the D3D12 tests mesh shaders on GPU-less machines (loaded by full path).
+$nuget = "$env:SystemRoot\System32\tar.exe"
+if (-not (Test-Path "$tc\dxc\dxc.exe")) {
+    if (-not $AcceptLicense) { throw "DXC needs -AcceptLicense (Microsoft license, see the header)" }
+    $a = if ($arm) { "arm64" } else { "x64" }
+    $tmp = Join-Path $dl "dxc-out"
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    & $nuget -xf (Get-Pinned dxc) -C $tmp "build/native/bin/$a/dxc.exe" "build/native/bin/$a/dxcompiler.dll" "build/native/bin/$a/dxil.dll" LICENSE-LLVM.txt LICENSE-MS.txt
+    if ($LASTEXITCODE) { throw "DXC extract failed" }
+    New-Item -ItemType Directory -Force "$tc\dxc" | Out-Null
+    Move-Item "$tmp\build\native\bin\$a\*", "$tmp\LICENSE-*.txt" "$tc\dxc" -Force
+    Remove-Item $tmp -Recurse -Force
+}
+if (-not (Test-Path "$tc\warp\x64\d3d10warp.dll")) {
+    if (-not $AcceptLicense) { throw "WARP needs -AcceptLicense (Microsoft license, see the header)" }
+    $tmp = Join-Path $dl "warp-out"
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    & $nuget -xf (Get-Pinned warp) -C $tmp "build/native/bin/x64/d3d10warp.dll" "build/native/bin/win32/d3d10warp.dll" "build/native/bin/arm64/d3d10warp.dll" LICENSE.TXT
+    if ($LASTEXITCODE) { throw "WARP extract failed" }
+    foreach ($a in "x64", "arm64") { New-Item -ItemType Directory -Force "$tc\warp\$a" | Out-Null; Move-Item "$tmp\build\native\bin\$a\d3d10warp.dll" "$tc\warp\$a" -Force }
+    New-Item -ItemType Directory -Force "$tc\warp\x86" | Out-Null
+    Move-Item "$tmp\build\native\bin\win32\d3d10warp.dll" "$tc\warp\x86" -Force
+    Move-Item "$tmp\LICENSE.TXT" "$tc\warp" -Force
+    Remove-Item $tmp -Recurse -Force
 }
 
 # Rust: rustup and cargo homes inside the folder; rust-toolchain.toml picks the toolchain.

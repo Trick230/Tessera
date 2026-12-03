@@ -822,7 +822,9 @@ struct Builder {
         return roots.build(dev, b, true, create);
     }
 
-    HRESULT run(const Job& job) {
+    // *with_pixel: the job built its pixel shader too (not depth only).
+    HRESULT run(const Job& job, bool* with_pixel) {
+        *with_pixel = false;
         const Shader& s = shaders[job.shader];
         switch (job.kind) {
             case Job::pair: {
@@ -856,11 +858,13 @@ struct Builder {
                     return graphics(-1, {vs->GetBufferPointer(), vs->GetBufferSize()}, {}, pixel, nullptr, hs, &s);
                 };
                 const HRESULT hr = build(ps);
+                *with_pixel = ps && SUCCEEDED(hr);
                 return hr == E_INVALIDARG && ps ? build(nullptr) : hr;
             }
             case Job::mesh: {
                 const Shader* as = job.hull >= 0 ? &shaders[job.hull] : nullptr;
                 const HRESULT hr = mesh(s, as, job.pixel >= 0 ? &shaders[job.pixel] : nullptr);
+                *with_pixel = job.pixel >= 0 && SUCCEEDED(hr);
                 return hr == E_INVALIDARG && job.pixel >= 0 ? mesh(s, as, nullptr) : hr;
             }
             case Job::vertex:
@@ -942,7 +946,8 @@ int build_d3d12(WarmD3d12& w, const std::wstring& base, const std::vector<Shader
                 if (log.done.count(hash)) continue;
                 log.line("try", hash);
             }
-            const HRESULT hr = builder.run(job);
+            bool with_pixel = false;
+            const HRESULT hr = builder.run(job, &with_pixel);
             if (w.removed()) {
                 removed = true;
                 return;
@@ -954,6 +959,7 @@ int build_d3d12(WarmD3d12& w, const std::wstring& base, const std::vector<Shader
             settle(hash, SUCCEEDED(hr) ? "ok" : "fail");
             if (SUCCEEDED(hr) && job.partner >= 0) settle(shaders[job.partner].hash, "ok");
             if (SUCCEEDED(hr) && job.hull >= 0) settle(shaders[job.hull].hash, "ok");
+            if (with_pixel) settle(shaders[job.pixel].hash, "ok");
             report(false);
         }
     };
