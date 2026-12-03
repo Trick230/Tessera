@@ -247,8 +247,12 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
   mesh shader is built alone or, when it reads a payload, with an amplification shader writing one of the
   same size, depth only. Stream output, library and ray tracing shaders need a recording.
 - Vulkan: compute shaders become pipelines whose descriptor and push constant layout is read from the
-  SPIR-V itself; they join the pipeline recording (or start one) and are replayed into the prepared cache.
-  Graphics pipelines need a recording.
+  SPIR-V itself. Each fragment shader is paired with a vertex shader whose outputs feed its inputs (same
+  location and type), else with a generated one; a vertex shader no pair used is built alone, depth only.
+  Graphics pipelines get the layout of both stages, vertex attributes packed in one binding, RGBA8 targets
+  for float outputs (32-bit integer formats otherwise), a 32-bit depth target, triangle lists and dynamic
+  viewport and scissor. They join the pipeline recording (or start one) and are replayed into the prepared
+  cache. Tessellation, geometry and mesh stages need a recording.
 
 The pipeline state is inferred, so a game that builds a shader with another state compiles it again. A
 recording is exact; **Play and verify cache** (Vulkan) counts how many of the game's pipelines hit.
