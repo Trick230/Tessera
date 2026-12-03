@@ -411,13 +411,28 @@ void pace_fg_prepare() {
     if (rate > 0) limiter::game_frame_start(rate, config().limiter_mode);
 }
 
-// Vulkan: no vblank clock (no frame statistics to see a missed blank).
-uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu) {
+// Vulkan: the vblank clock with the chain's own pending count (present
+// wait), when the layer could give it one.
+uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu, const VkPacing* vk) {
     track_display(chain, nullptr, nullptr);
     const int rate = cap_mhz();
+    if (rate <= 0) return 0;
     if (!gpu_feedback()) gpu = nullptr;
-    const uint32_t waited = rate > 0 ? limiter::before_present(chain, rate, config().limiter_mode, gpu) : 0;
-    if (rate > 0) osd_present(chain, waited);
+    limiter::VblankClock clock = g_vblank_clock;
+    const limiter::VblankClock* vb = nullptr;
+    if (config().limiter_vblank && vk && (vk->tearing || vk->pending)) {
+        limiter::set_vblank_lead(config().limiter_vblank_lead_us);
+        limiter::set_tearline(config().limiter_tearline_us);
+        clock.self = vk->self;
+        clock.pending = vk->pending;
+        // An immediate present tears only in a window covering its monitor
+        // (independent flip); else the compositor shows it at a blank.
+        clock.tearing = vk->tearing && g_window_covers.load(std::memory_order_relaxed);
+        if (vk->tearing && !clock.tearing) clock.pending = nullptr;  // composed: no queue it can see
+        vb = &clock;
+    }
+    const uint32_t waited = limiter::before_present(chain, rate, config().limiter_mode, gpu, vb);
+    osd_present(chain, waited);
     return waited;
 }
 

@@ -282,8 +282,9 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   simulator, generator queueing its presents: 2x at 120 38.1 -> 26.3 ms, 3x at 180 45.6 -> 29.4 ms; a generator presenting
   each group at once, 3x at 180: 30.5 -> 33.3 ms, missed intervals 8.7 -> 6.2%). Scan line sync on fixed-refresh displays without
   V-Sync (`limiter_vblank` with tearing presents; simulator: tear in the picture 96% -> 4.5% at 60 Hz, 1.9% at 144 Hz,
-  same latency) and injected NVIDIA Reflex low latency mode + boost for D3D11/D3D12 games without it
-  (`limiter_reflex`, unmeasured).
+  same latency) and injected NVIDIA Reflex low latency mode + boost for games without it (`limiter_reflex`,
+  unmeasured). Vulkan gets both (2026-12-03, untested on a GPU): the vblank lock through present wait and
+  Reflex through `VK_NV_low_latency2`, both added at device creation.
 - Compared by reading Special K, LatencyFleX, DXVK, gamescope, MangoHud and the AMD Anti-Lag 2 SDK
   (RTSS, NVIDIA, AMD and Intel limiters by their documentation). Tessera's edge today: p90 work
   prediction, adaptive margin, no catch-up after a stutter.
