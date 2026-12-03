@@ -1255,7 +1255,7 @@ fn install_key(exe: &Path, root: &Path) -> String {
         len.hash(&mut key);
         modified.hash(&mut key);
     }
-    format!("tessera-scan 23 {:016x}", key.finish())
+    format!("tessera-scan 24 {:016x}", key.finish())
 }
 
 fn external_oodle() -> Option<PathBuf> {
@@ -1401,10 +1401,10 @@ pub fn scan_game_for(exe: &Path, root: &Path, api: ShaderApi) -> io::Result<Scan
     let stats = found.stats;
     if api == ShaderApi::D3d12 {
         // What tessera_warm builds into pipelines without a recording: vertex,
-        // pixel, geometry and compute shaders (tessellation needs stages it
-        // cannot infer).
+        // pixel, geometry, hull, domain and compute shaders (mesh shaders and
+        // libraries need stages it cannot infer).
         let mut built: Vec<_> = found.d3d12.into_values()
-            .filter(|shader| matches!(shader.stage, STAGE_VS | STAGE_PS | STAGE_GS | STAGE_CS))
+            .filter(|shader| matches!(shader.stage, STAGE_VS | STAGE_PS | STAGE_GS | STAGE_HS | STAGE_DS | STAGE_CS))
             .collect();
         built.sort_unstable_by_key(|shader| shader.hash);
         crate::shaders::write_base(&base, &built)?;
