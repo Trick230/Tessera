@@ -279,7 +279,8 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   thread's frame start held through its latency SDK (`limiter_game_sleep`: Reflex on D3D11/D3D12/Vulkan,
   Anti-Lag 2, XeLL; without them, FSR 3.1 frame generation's prepare dispatch) with frame generation pairing: each
   game frame's target follows the group its presents actually land in (generator on its own present thread,
-  simulator: 2x at 120 41.7 -> 26.3 ms, 3x at 180 45.6 -> 29.4 ms). Scan line sync on fixed-refresh displays without
+  simulator, generator queueing its presents: 2x at 120 38.1 -> 26.3 ms, 3x at 180 45.6 -> 29.4 ms; a generator presenting
+  each group at once, 3x at 180: 30.5 -> 33.3 ms, missed intervals 8.7 -> 6.2%). Scan line sync on fixed-refresh displays without
   V-Sync (`limiter_vblank` with tearing presents; simulator: tear in the picture 96% -> 4.5% at 60 Hz, 1.9% at 144 Hz,
   same latency) and injected NVIDIA Reflex low latency mode + boost for D3D11/D3D12 games without it
   (`limiter_reflex`, unmeasured).

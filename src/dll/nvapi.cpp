@@ -388,22 +388,36 @@ void nvapi_background_tick() {
     ReleaseSRWLockExclusive(&g_pending_lock);
 }
 
-bool reflex_inject(IUnknown* device) {
-    if (!device || g_game_reflex.load(std::memory_order_relaxed)) return false;
-    // The game's NVAPI when it has one, else ours (the driver's DLL, loaded
-    // once and kept: NVAPI is not meant to be unloaded under a device).
+// NVAPI's query function, loaded and initialized once: the game's module
+// when it has one, else the driver's DLL from System32 (kept loaded: NVAPI is
+// not meant to be unloaded under a device). NvAPI_Initialize is counted, so
+// calling it when the game already did is harmless.
+namespace {
+INIT_ONCE g_own_nvapi_once = INIT_ONCE_STATIC_INIT;
+QueryInterface g_own_qi = nullptr;  // written once inside g_own_nvapi_once
+
+BOOL CALLBACK load_own_nvapi(PINIT_ONCE, void*, void**) {
     QueryInterface qi = g_qi.load(std::memory_order_relaxed);
     if (!qi) {
 #ifdef _WIN64
-        HMODULE m = LoadLibraryW(L"nvapi64.dll");
+        HMODULE m = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 #else
-        HMODULE m = LoadLibraryW(L"nvapi.dll");
+        HMODULE m = LoadLibraryExW(L"nvapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 #endif
         qi = m ? reinterpret_cast<QueryInterface>(GetProcAddress(m, "nvapi_QueryInterface")) : nullptr;
     }
-    // NvAPI_Initialize is counted: harmless when the game already called it.
     const auto init = qi ? reinterpret_cast<Initialize>(qi(kInitialize)) : nullptr;
-    if (!init || init() != 0) {
+    if (init && init() == 0) g_own_qi = qi;
+    return TRUE;
+}
+
+}  // namespace
+
+bool reflex_inject(IUnknown* device) {
+    if (!device || g_game_reflex.load(std::memory_order_relaxed)) return false;
+    InitOnceExecuteOnce(&g_own_nvapi_once, load_own_nvapi, nullptr, nullptr);
+    const QueryInterface qi = g_own_qi;
+    if (!qi) {
         logf("reflex: not available (no NVAPI)");
         return false;
     }
