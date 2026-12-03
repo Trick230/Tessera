@@ -1248,7 +1248,7 @@ fn install_key(exe: &Path, root: &Path) -> String {
         len.hash(&mut key);
         modified.hash(&mut key);
     }
-    format!("tessera-scan 22 {:016x}", key.finish())
+    format!("tessera-scan 23 {:016x}", key.finish())
 }
 
 fn external_oodle() -> Option<PathBuf> {
@@ -1346,7 +1346,7 @@ pub fn record_at(base: &Path) -> Option<ScanRecord> {
 pub fn up_to_date(exe: &Path, root: &Path, require_spirv: bool) -> bool {
     export_path(exe).is_some_and(|path| path.is_file()) &&
     scan_base(exe).and_then(|b| record_at(&b)).is_some_and(|r| {
-        (!require_spirv || r.spirv.is_some()) && godot_recorded(exe, &r) && r.key == install_key(exe, root)
+        (!require_spirv || r.spirv.is_some()) && r.key == install_key(exe, root)
     })
 }
 
@@ -1358,12 +1358,7 @@ pub fn current_key(exe: &Path, root: &Path) -> String {
 pub fn up_to_date_for(exe: &Path, root: &Path, api: ShaderApi) -> bool {
     export_path_for(exe, api).is_some_and(|path| path.is_file())
         && scan_base_for(exe, api).and_then(|base| record_at(&base))
-            .is_some_and(|record| godot_recorded(exe, &record) && record.key == install_key(exe, root))
-}
-
-/// Scans from before Godot packs were read do not count for a Godot game.
-fn godot_recorded(exe: &Path, record: &ScanRecord) -> bool {
-    record.godot_packs.is_some() || !crate::godot::is_game(exe)
+            .is_some_and(|record| record.key == install_key(exe, root))
 }
 
 pub(crate) fn lock(exe: &Path) -> io::Result<fs::File> {
@@ -1399,9 +1394,10 @@ pub fn scan_game_for(exe: &Path, root: &Path, api: ShaderApi) -> io::Result<Scan
     let stats = found.stats;
     if api == ShaderApi::D3d12 {
         // What tessera_warm builds into pipelines without a recording: vertex,
-        // pixel and compute shaders (the others need stages it cannot infer).
+        // pixel, geometry and compute shaders (tessellation needs stages it
+        // cannot infer).
         let mut built: Vec<_> = found.d3d12.into_values()
-            .filter(|shader| matches!(shader.stage, STAGE_VS | STAGE_PS | STAGE_CS))
+            .filter(|shader| matches!(shader.stage, STAGE_VS | STAGE_PS | STAGE_GS | STAGE_CS))
             .collect();
         built.sort_unstable_by_key(|shader| shader.hash);
         crate::shaders::write_base(&base, &built)?;

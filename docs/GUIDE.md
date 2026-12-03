@@ -231,13 +231,14 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
 
 - D3D11: every shader is created and used in a draw or dispatch that draws nothing (`tessera_warm.exe`,
   copied under the game's executable name because the driver cache is keyed by it).
-- D3D12: vertex, pixel and compute shaders (DXIL and DXBC) are built into pipelines on several threads
+- D3D12: vertex, pixel, geometry and compute shaders (DXIL and DXBC) are built into pipelines on several threads
   (`--threads N`, default half the hardware threads, at most 8). The root signature is the shader's own,
   else one of the game's (embedded in its shaders or serialized in its files; the runtime rejects one that
   does not cover the shader), else one made from the shader's bindings. A pixel shader is paired with a
   game vertex shader that feeds its inputs (a generated one for DXBC), with RGBA8 targets for float
-  outputs and a 32-bit depth buffer; a vertex shader no pair used is built alone. Hull, domain, geometry,
-  mesh and ray tracing shaders need a recording.
+  outputs and a 32-bit depth buffer; a vertex shader no pair used is built alone. A geometry shader is
+  built with a game vertex shader that feeds its inputs (or a generated one), the topology of its input
+  primitive and depth only. Hull, domain, mesh, stream output and ray tracing shaders need a recording.
 - Vulkan: compute shaders become pipelines whose descriptor and push constant layout is read from the
   SPIR-V itself; they join the pipeline recording (or start one) and are replayed into the prepared cache.
   Graphics pipelines need a recording.

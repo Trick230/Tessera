@@ -13,6 +13,9 @@
 //   pixel shaders: paired with a game vertex shader whose outputs link to
 //     their inputs (DXBC ones get a generated vertex shader otherwise);
 //   vertex shaders not used by any pair: built alone (depth only);
+//   geometry shaders: with a game vertex shader whose outputs link to their
+//     inputs (a generated one for DXBC otherwise), the topology from their
+//     input primitive, depth only;
 //   compute: one pipeline each.
 // Pipelines are created on several threads (PSO creation is free-threaded and
 // the driver compiles in the calling thread). "try" lines are written before
@@ -315,6 +318,42 @@ struct RootPool {
 
 bool is_target(const SigElem& e) { return e.sv == 64; }  // D3D_NAME_TARGET
 
+// A geometry shader's input primitive (D3D_PRIMITIVE: 1 point, 2 line,
+// 3 triangle, 6 line and 7 triangle with adjacency) as a topology type;
+// UNDEFINED when unknown or a patch (tessellation feeds it).
+D3D12_PRIMITIVE_TOPOLOGY_TYPE gs_topology(const Shader& s) {
+    uint32_t prim = 0;
+    if (const auto psv = part(s.code, s.size, "PSV0"); psv.size() >= 8) {
+        // DXIL: the runtime info starts with the stage's union; GS: InputPrimitive first.
+        uint32_t info = 0;
+        memcpy(&info, psv.data(), 4);
+        if (info >= 4) memcpy(&prim, psv.data() + 4, 4);
+    } else {
+        // DXBC: dcl_inputprimitive (opcode 93) among the declarations.
+        auto code = part(s.code, s.size, "SHEX");
+        if (code.empty()) code = part(s.code, s.size, "SHDR");
+        for (size_t at = 8; at + 4 <= code.size();) {
+            uint32_t token = 0;
+            memcpy(&token, code.data() + at, 4);
+            const uint32_t op = token & 0x7FF;
+            uint32_t len = (token >> 24) & 0x7F;
+            if (op == 93) {
+                prim = (token >> 11) & 0x3F;
+                break;
+            }
+            if (op == 53 && at + 8 <= code.size()) memcpy(&len, code.data() + at + 4, 4);  // custom data
+            if (!len) break;
+            at += size_t{len} * 4;
+        }
+    }
+    switch (prim) {
+        case 1: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+        case 2: case 6: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        case 3: case 7: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        default: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
+    }
+}
+
 // Render target formats from what the pixel shader writes: RGBA8 for float
 // targets (the commonest colour format), 32-bit integer formats by width.
 void targets(const std::vector<SigElem>& outputs, D3D12_GRAPHICS_PIPELINE_STATE_DESC* d) {
@@ -327,9 +366,9 @@ void targets(const std::vector<SigElem>& outputs, D3D12_GRAPHICS_PIPELINE_STATE_
 }
 
 struct Job {
-    enum Kind : uint8_t { pair, vertex, compute, skip } kind;
+    enum Kind : uint8_t { pair, vertex, geometry, compute, skip } kind;
     uint32_t shader;           // index of the shader this job settles
-    int32_t partner = -1;      // pair: vertex shader index; -2: generated feeder
+    int32_t partner = -1;      // pair, geometry: vertex shader index; -2: generated feeder
 };
 
 struct Builder {
@@ -396,8 +435,25 @@ struct Builder {
         return feeders.emplace(key, blob).first->second.Get();
     }
 
+    // A vertex shader of the same kind whose outputs link to `inputs[i]`
+    // (`vertex`: the candidates); -2: a generated DXBC one; -1: none.
+    int32_t partner(uint32_t i, const std::vector<uint32_t>& vertex,
+                    std::unordered_map<std::string, int32_t>& memo) {
+        const std::string key = std::string(dxil(i) ? "L" : "B") + input_key(inputs[i]);
+        if (auto it = memo.find(key); it != memo.end()) return it->second;
+        int32_t found = -1;
+        for (uint32_t v : vertex)
+            if (dxil(v) == dxil(i) && Warm::links(outputs[v], inputs[i])) {
+                found = static_cast<int32_t>(v);
+                break;
+            }
+        if (found < 0 && !dxil(i) && feeder(inputs[i])) found = -2;
+        return memo.emplace(key, found).first->second;
+    }
+
     // Reflection, then the job list: pixel shaders first (each pairs with a
-    // linking vertex shader, which it then settles too), then vertex shaders,
+    // linking vertex shader, which it then settles too), then geometry
+    // shaders (the same with any vertex shader), then vertex shaders,
     // compute last. Signature keys keep the pairing search linear
     // in distinct pixel shader inputs, not pixel x vertex shaders.
     std::vector<Job> plan(const std::vector<Shader>& serialized) {
@@ -415,23 +471,22 @@ struct Builder {
         std::vector<uint32_t> vertex;
         for (uint32_t i = 0; i < n; ++i)
             if (shaders[i].stage == TESSERA_STAGE_VS && positions(i)) vertex.push_back(i);
-        std::unordered_map<std::string, int32_t> partner_for;
+        std::unordered_map<std::string, int32_t> partner_for, gs_partner_for;
         std::vector<Job> jobs;
         for (uint32_t i = 0; i < n; ++i) {
             if (shaders[i].stage != TESSERA_STAGE_PS) continue;
-            const std::string key = std::string(dxil(i) ? "L" : "B") + input_key(inputs[i]);
-            auto it = partner_for.find(key);
-            if (it == partner_for.end()) {
-                int32_t found = -1;
-                for (uint32_t v : vertex)
-                    if (dxil(v) == dxil(i) && Warm::links(outputs[v], inputs[i])) {
-                        found = static_cast<int32_t>(v);
-                        break;
-                    }
-                if (found < 0 && !dxil(i) && feeder(inputs[i])) found = -2;
-                it = partner_for.emplace(key, found).first;
-            }
-            jobs.push_back({it->second == -1 ? Job::skip : Job::pair, i, it->second});
+            const int32_t p = partner(i, vertex, partner_for);
+            jobs.push_back({p == -1 ? Job::skip : Job::pair, i, p});
+        }
+        // A geometry shader's inputs need no position: any vertex shader may feed it.
+        std::vector<uint32_t> any_vertex;
+        for (uint32_t i = 0; i < n; ++i)
+            if (shaders[i].stage == TESSERA_STAGE_VS) any_vertex.push_back(i);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (shaders[i].stage != TESSERA_STAGE_GS) continue;
+            const int32_t p = gs_topology(shaders[i]) == D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED
+                                  ? -1 : partner(i, any_vertex, gs_partner_for);
+            jobs.push_back({p == -1 ? Job::skip : Job::geometry, i, p});
         }
         for (uint32_t v = 0; v < n; ++v) {
             const uint16_t stage = shaders[v].stage;
@@ -441,18 +496,19 @@ struct Builder {
                 jobs.push_back({positions(v) ? Job::vertex : Job::skip, v});
             } else if (stage == TESSERA_STAGE_CS) {
                 jobs.push_back({Job::compute, v});
-            } else if (stage != TESSERA_STAGE_PS) {
-                jobs.push_back({Job::skip, v});  // hull, domain, geometry, mesh, libraries
+            } else if (stage != TESSERA_STAGE_PS && stage != TESSERA_STAGE_GS) {
+                jobs.push_back({Job::skip, v});  // hull, domain, mesh, libraries
             }
         }
         return jobs;
     }
 
     HRESULT graphics(int32_t vs_index, const D3D12_SHADER_BYTECODE& vs, const std::vector<SigElem>& vs_in,
-                     const Shader* ps) {
+                     const Shader* ps, const Shader* gs = nullptr) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.VS = vs;
         if (ps) d.PS = {ps->code, ps->size};
+        if (gs) d.GS = {gs->code, gs->size};
         D3D12_INPUT_ELEMENT_DESC elements[32];
         UINT count = 0;
         for (const SigElem& x : vs_in) {
@@ -477,14 +533,15 @@ struct Builder {
         d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
         d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;  // reversed Z, as most current engines
         d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.PrimitiveTopologyType = gs ? gs_topology(*gs) : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         d.SampleDesc.Count = 1;
         if (ps) {
             const auto& out = outputs[ps - shaders.data()];
             targets(out, &d);
         }
         const bool own = !part(static_cast<const uint8_t*>(vs.pShaderBytecode), vs.BytecodeLength, "RTS0").empty() ||
-                         (ps && !part(ps->code, ps->size, "RTS0").empty());
+                         (ps && !part(ps->code, ps->size, "RTS0").empty()) ||
+                         (gs && !part(gs->code, gs->size, "RTS0").empty());
         auto create = [&](ID3D12RootSignature* root) {
             d.pRootSignature = root;
             Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
@@ -497,6 +554,7 @@ struct Builder {
         }
         Bindings b = vs_index >= 0 ? binds[vs_index] : Bindings{{}, false, false, true};
         if (ps) b = merged(b, binds[ps - shaders.data()]);
+        if (gs) b = merged(b, binds[gs - shaders.data()]);
         return roots.build(dev, b, true, create);
     }
 
@@ -510,6 +568,14 @@ struct Builder {
                 }
                 ID3DBlob* vs = feeders.find(input_key(inputs[job.shader]))->second.Get();
                 return graphics(-1, {vs->GetBufferPointer(), vs->GetBufferSize()}, {}, &s);
+            }
+            case Job::geometry: {
+                if (job.partner >= 0) {
+                    const Shader& v = shaders[job.partner];
+                    return graphics(job.partner, {v.code, v.size}, inputs[job.partner], nullptr, &s);
+                }
+                ID3DBlob* vs = feeders.find(input_key(inputs[job.shader]))->second.Get();
+                return graphics(-1, {vs->GetBufferPointer(), vs->GetBufferSize()}, {}, nullptr, &s);
             }
             case Job::vertex:
                 return graphics(job.shader, {s.code, s.size}, inputs[job.shader], nullptr);
