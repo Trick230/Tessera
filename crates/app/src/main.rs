@@ -545,7 +545,7 @@ fn shader_state(
         };
         rows.push(line("D3D12 shaders", value, vec![detail.to_string()], NEUTRAL));
         if c.scan_outdated == Some(false) {
-            let detail = "Vertex, pixel and compute shaders built into pipelines with the game's own root signatures where found.";
+            let detail = "Every graphics stage, mesh and compute shaders built into pipelines with the game's own root signatures where found.";
             rows.push(line(
                 "D3D12 preparation",
                 format!("{} of {} prepared", count(c.compiled), count(c.stored)),
@@ -1119,10 +1119,10 @@ fn warm_action(ui: &MainWindow, state: &Shared, view_idx: i32, api: SharedString
         if scope == ShaderApi::Vulkan && native.is_none() && !running && scan_error.is_none()
             && scan::up_to_date_for(&exe, &root, scope)
         {
-            status("Building Vulkan compute pipelines from the scanned shaders…");
+            status("Building Vulkan pipelines from the scanned shaders…");
             match tessera_core::recording::add_scanned_vulkan(&exe) {
                 Ok(_) => recording = true,
-                Err(error) => scanned_note = Some(format!(" Compute pipelines from the scan: {error}.")),
+                Err(error) => scanned_note = Some(format!(" Pipelines from the scan: {error}.")),
             }
         }
         let stall = |s: u64| {
@@ -1169,7 +1169,7 @@ fn warm_action(ui: &MainWindow, state: &Shared, view_idx: i32, api: SharedString
             let helper = app_dir().join(helper);
             if scope == ShaderApi::D3d12 {
                 match tessera_core::warm::run_d3d12(&exe, &helper, &stall, &progress) {
-                    Ok(stats) if stats.ok + stats.failed == 0 => "No D3D12 vertex, pixel or compute shaders to build.".into(),
+                    Ok(stats) if stats.ok + stats.failed == 0 => "No D3D12 shaders to build.".into(),
                     Ok(stats) => format!("D3D12 pipelines: {} shaders prepared, {} failed, {} without a pairing ({:.1} s).",
                         stats.ok, stats.failed, stats.skipped, t0.elapsed().as_secs_f64()),
                     Err(e) => format!("D3D12 preparation failed ({e})."),

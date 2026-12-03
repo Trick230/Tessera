@@ -297,6 +297,91 @@ VkResult replay(const Context& context, const Recipe& recipe) {
         context.device, context.cache, 1, &info, nullptr, &objects.pipeline);
 }
 
+// A pipeline from scanned modules: one subpass with the colour targets the
+// fragment shader writes and a 32-bit depth target; triangle lists, back-face
+// culling, reversed-Z depth test and write, no blending, dynamic viewport and
+// scissor; attributes packed in binding 0.
+VkResult replay_synth(const Context& context, const SynthGraphics& g) {
+    if (!context.graphics) return VK_ERROR_FEATURE_NOT_PRESENT;
+    PipelineObjects objects{context, {}, {}, {}, {}};
+    auto status = make_layout(context, objects, g.layout);
+    if (status != VK_SUCCESS) return status;
+    std::vector<VkAttachmentDescription> attachments;
+    std::vector<VkAttachmentReference> colors;
+    for (const VkFormat format : g.targets) {
+        if (format == VK_FORMAT_UNDEFINED) {
+            colors.push_back({VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED});
+            continue;
+        }
+        colors.push_back({static_cast<uint32_t>(attachments.size()), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
+        attachments.push_back({0, format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+            VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
+    }
+    const VkAttachmentReference depth{static_cast<uint32_t>(attachments.size()),
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    attachments.push_back({0, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR,
+        VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL});
+    const VkSubpassDescription subpass{0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, nullptr,
+        static_cast<uint32_t>(colors.size()), colors.data(), nullptr, &depth, 0, nullptr};
+    const VkRenderPassCreateInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0,
+        static_cast<uint32_t>(attachments.size()), attachments.data(), 1, &subpass, 0, nullptr};
+    status = context.fn<PFN_vkCreateRenderPass>("vkCreateRenderPass")(context.device, &pass, nullptr, &objects.render_pass);
+    if (status != VK_SUCCESS) return status;
+    const auto make_shader = context.fn<PFN_vkCreateShaderModule>("vkCreateShaderModule");
+    const bool fragment = !g.fragment.empty();
+    objects.shaders.resize(fragment ? 2 : 1);
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    const std::vector<uint32_t>* code[2] = {&g.vertex, &g.fragment};
+    const std::string* entry[2] = {&g.vertex_entry, &g.fragment_entry};
+    for (size_t i = 0; i < objects.shaders.size(); ++i) {
+        const VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+            code[i]->size() * sizeof(uint32_t), code[i]->data()};
+        status = make_shader(context.device, &module, nullptr, &objects.shaders[i]);
+        if (status != VK_SUCCESS) return status;
+        stages[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+            i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT, objects.shaders[i], entry[i]->c_str(), nullptr};
+    }
+    std::vector<VkVertexInputAttributeDescription> attributes;
+    uint32_t offset = 0;
+    for (const auto& a : g.attributes) {
+        attributes.push_back({a.location, 0, a.format, offset});
+        offset += 4 * (1 + (a.format - VK_FORMAT_R32_UINT) / 3);
+    }
+    const VkVertexInputBindingDescription binding{0, std::max(offset, 4u), VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkPipelineVertexInputStateCreateInfo vertex_input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        nullptr, 0, attributes.empty() ? 0u : 1u, &binding, static_cast<uint32_t>(attributes.size()), attributes.data()};
+    const VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+    const VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0,
+        1, nullptr, 1, nullptr};
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_BACK_BIT;
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo samples{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo depth_state{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depth_state.depthTestEnable = depth_state.depthWriteEnable = VK_TRUE;
+    depth_state.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;  // reversed Z, as most current engines
+    depth_state.maxDepthBounds = 1.0f;
+    std::vector<VkPipelineColorBlendAttachmentState> blend(colors.size());
+    for (auto& b : blend) b.colorWriteMask = 0xF;
+    const VkPipelineColorBlendStateCreateInfo blend_state{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, static_cast<uint32_t>(blend.size()), blend.data(), {}};
+    const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    const VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0,
+        2, dynamic_states};
+    const VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 0,
+        static_cast<uint32_t>(objects.shaders.size()), stages, &vertex_input, &assembly, nullptr, &viewport, &raster,
+        &samples, &depth_state, colors.empty() ? nullptr : &blend_state, &dynamic, objects.layout, objects.render_pass, 0,
+        VK_NULL_HANDLE, -1};
+    return context.fn<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(
+        context.device, context.cache, 1, &info, nullptr, &objects.pipeline);
+}
+
 VkResult replay_graphics(const Context& context, std::vector<uint8_t>& bytes) {
     if (!context.graphics) return VK_ERROR_FEATURE_NOT_PRESENT;
     GraphicsWire wire{};
@@ -472,6 +557,7 @@ int run(const wchar_t* recording, const wchar_t* output, const wchar_t* checkpoi
             std::memcpy(&kind, packet.data(), sizeof(kind));
             packet.erase(packet.begin(), packet.begin() + sizeof(kind));
         }
+        if (mixed && kind == device_packet) continue;  // the device state, read before the loop
         VkResult result = VK_ERROR_INITIALIZATION_FAILED;
         if (kind == compute_packet) {
             Recipe recipe;
@@ -482,9 +568,12 @@ int run(const wchar_t* recording, const wchar_t* output, const wchar_t* checkpoi
             result = replay(context, recipe);
         } else if (kind == graphics_packet) {
             result = replay_graphics(context, packet);
+        } else if (kind == synth_packet) {
+            SynthGraphics synth;
+            result = decode_synth(packet, synth) ? replay_synth(context, synth) : VK_ERROR_INITIALIZATION_FAILED;
         }
         if (result == VK_SUCCESS) {
-            ++prepared[kind];
+            ++prepared[kind == compute_packet ? 0 : 1];
             // Each checkpoint rewrites the whole cache: save by elapsed time rather than pipeline
             // count, so large recordings do not pay quadratic writes. The first success saves at once.
             if (checkpoint && (attempted() == 1
