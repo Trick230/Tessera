@@ -110,10 +110,11 @@ focus, the primary monitor).
   `reflex: not available (...)` or `reflex: the game sets its own sleep mode`. Only Reflex calls from modules in
   the game's folder are seen: a game calling Reflex from a module elsewhere would sleep twice per frame, so
   leave `limiter_reflex` off there.
-  Vulkan (Vulkan 1.1 instance or newer): when the device offers `VK_NV_low_latency2` and the game does not enable it
-  itself, the layer adds it at device creation (with timeline semaphores), creates swap chains with latency mode
+  Vulkan (Vulkan 1.1 instance or newer): when a device with swap chains offers `VK_NV_low_latency2` and the game does not
+  enable it itself, the layer adds it at device creation (with `VK_KHR_present_id` and timeline semaphores), creates swap chains with latency mode
   on, calls `vkSetLatencySleepModeNV` (low latency + boost) and, at each frame start, `vkLatencySleepNV` and waits
-  on its semaphore (100 ms at most: a sleep that never signals turns Reflex off for that device). A game that
+  on its semaphore (100 ms at most; three sleeps in a row that do not signal turn Reflex off for that device).
+  A swap chain the driver refuses with latency mode on is made again without it. A game that
   enables the extension itself owns Reflex. If the device cannot be made with the additions, it is made again as
   the game asked. The log shows `vulkan: device with ... reflex` and `vulkan: reflex injected`. Unmeasured: compare with
   `limiter_reflex=0` in `tools/global_test.ps1`.
@@ -131,9 +132,10 @@ focus, the primary monitor).
   V-Sync queue a refresh behind for good; seen through the swap chain's frame statistics, the next present
   waits one more refresh so the queue drains. Without frame statistics (blit model windowed) it does not lock. Vulkan has no frame statistics: the
   layer adds `VK_KHR_present_id` + `VK_KHR_present_wait` at device creation (Vulkan 1.1 instance, device that
-  offers both, game not turning them off), numbers the paced chain's presents and counts the ones not yet on
-  screen with `vkWaitForPresentKHR` without a timeout; FIFO present modes lock, mailbox does not. Without present
-  wait only scan line sync works there. The log shows `vulkan: device with present wait`.
+  offers both, game not turning them off), numbers the paced chain's presents (only reads the game's ids when
+  the game enables `VK_KHR_present_id` itself) and counts the ones not yet on
+  screen with `vkWaitForPresentKHR` without a timeout; FIFO present modes lock, mailbox does not (a per-present mode from
+  `VK_KHR_swapchain_maintenance1` counts). Without present wait only scan line sync works there. The log shows `vulkan: device with present wait`.
   Simulator (bench load, 59.94 Hz, V-Sync): latency 20.3 -> 13.8 ms mean, 30.0 -> 16.4 ms p99, missed
   blanks 0.26% -> 0.02%; with a GPU tail of 60-68% of a refresh, 26.4 -> 19.3 ms mean at the same 59.5 FPS
   (a tail of 80-88% unlocks and matches mode 1). Not used at a fraction of the refresh rate (72 on 144 Hz), where it measured worse.
