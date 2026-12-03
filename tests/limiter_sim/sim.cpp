@@ -238,7 +238,11 @@ Result run(const Scenario& sc, int mode, int frames, uint64_t seed, const void* 
 // pushes F when the render thread took F-1; the render thread renders F and
 // presents it. "game-sleep" calls game_frame_start at each game frame start,
 // as a Reflex game's NvAPI_D3D_Sleep does. Latency = shown - input.
-Result run_pipe(const Scenario& sc, bool sleep, int frames, uint64_t seed, const void* chain) {
+// Frame generation (`fg` > 1, the cap is on displayed frames): each rendered
+// frame becomes `fg` presents in a row, fg - 1 generated ones (0.5 ms each to
+// make) before the real one; the game runs at cap / fg. Latency counts to the
+// real frame's present; cadence is over every present.
+Result run_pipe(const Scenario& sc, bool sleep, int frames, uint64_t seed, const void* chain, int fg = 1) {
     const int mode = tessera::limiter::kLowLatency;
     g_rng = seed * 0x9E3779B97F4A7C15ull + 11;
     tessera::limiter::reset();
@@ -246,7 +250,8 @@ Result run_pipe(const Scenario& sc, bool sleep, int frames, uint64_t seed, const
     const double interval_ms = 1000.0 / sc.fps;
     const int rate = static_cast<int>(std::lround(sc.fps * 1000));
     std::vector<int64_t> input(frames), simdone(frames), push(frames), take(frames), shown(frames);
-    std::vector<int64_t> render(frames);
+    std::vector<int64_t> render(frames), out;
+    out.reserve(static_cast<size_t>(frames) * fg);
     std::vector<Kind> kind(frames);
     double state = 0.55;
     const int64_t t_begin = g_now;
@@ -268,16 +273,20 @@ Result run_pipe(const Scenario& sc, bool sleep, int frames, uint64_t seed, const
             if (sleep) tessera::limiter::game_frame_start(rate, mode);
             input[gF] = g_now;
             // Simulation 40% of the work, rendering 60%.
-            const double w = sc.work(gF, kind[gF], state);
+            const double w = sc.work(gF, kind[gF], state) * fg;
             simdone[gF] = g_now + static_cast<int64_t>(0.4 * w * kFreq / sc.fps);
             render[gF] = static_cast<int64_t>(0.6 * w * kFreq / sc.fps);
             ++gF;
         } else {
             g_now = tr;
-            tessera::limiter::before_present(chain, rate, mode, nullptr);
-            shown[rF] = g_now;
-            g_now += us(150 + 100 * urand());
-            tessera::limiter::after_present(chain, rate, mode, nullptr);
+            for (int k = 0; k < fg; ++k) {
+                if (k + 1 < fg) g_now += us(500);  // the generated frame
+                tessera::limiter::before_present(chain, rate, mode, nullptr);
+                out.push_back(g_now);
+                g_now += us(150 + 100 * urand());
+                tessera::limiter::after_present(chain, rate, mode, nullptr);
+            }
+            shown[rF] = out.back();  // the real frame's present
             free_r = g_now;
             ++rF;
         }
@@ -287,21 +296,25 @@ Result run_pipe(const Scenario& sc, bool sleep, int frames, uint64_t seed, const
     const int warm = 60;
     for (int i = warm; i < frames; ++i) {
         const double l = (shown[i] - input[i]) * 1000.0 / kFreq;
-        const double gap = (shown[i] - shown[i - 1]) * 1000.0 / kFreq;
         const bool recovering = kind[i - 1] == kStutter || kind[i - 2] == kStutter || kind[i - 3] == kStutter;
-        if (kind[i] != kStutter) {
-            lat.push_back(l);
-            dev.push_back(std::fabs(gap - interval_ms));
-            if (gap > interval_ms * 1.1) ++misses;
+        if (kind[i] != kStutter) lat.push_back(l);
+        // Every present of frame i (generated ones first), against the one before.
+        for (int k = 0; k < fg; ++k) {
+            const size_t o = static_cast<size_t>(i) * fg + k;
+            const double gap = (out[o] - out[o - 1]) * 1000.0 / kFreq;
+            if (kind[i] != kStutter) {
+                dev.push_back(std::fabs(gap - interval_ms));
+                if (gap > interval_ms * 1.1) ++misses;
+            }
+            if (recovering && gap < interval_ms * 0.9) ++shorts;
         }
-        if (recovering && gap < interval_ms * 0.9) ++shorts;
     }
     double sum = 0, sq = 0;
     for (double l : lat) sum += l;
     for (double d : dev) sq += d * d;
+    const size_t first = static_cast<size_t>(warm) * fg, last = out.size() - 1;
     return {sum / lat.size(), pct(lat, 0.99), std::sqrt(sq / dev.size()), pct(dev, 0.99), misses, shorts,
-            static_cast<int>(dev.size()),
-            (frames - warm - 1) * double(kFreq) / (shown[frames - 1] - shown[warm])};
+            static_cast<int>(dev.size()), (last - first) * double(kFreq) / (out[last] - out[first])};
 }
 }  // namespace
 
@@ -343,13 +356,17 @@ int main(int argc, char** argv) {
     // Two-thread engines: present-side hold only, then the game thread's own start hold.
     const Scenario pipes[] = {{"pipe60", 60, bench_work, nullptr},
                               {"pipe144", 144, wander_work, nullptr},
-                              {"pipetight60", 60, tight_work, nullptr}};
+                              {"pipetight60", 60, tight_work, nullptr},
+                              {"fg120", 120, bench_work, nullptr},
+                              {"fg240", 240, wander_work, nullptr},
+                              {"fg3x180", 180, bench_work, nullptr}};
     for (const Scenario& sc : pipes) {
+        const int fg = sc.name[0] != 'f' ? 1 : sc.name[2] == '3' ? 3 : 2;
         for (int v = 0; v < 2; ++v) {
             Result a{};
             int n = 0;
             for (int s = 0; s < seeds; ++s) {
-                const Result r = run_pipe(sc, v == 1, frames, s + 1, &chains[c++ % 64]);
+                const Result r = run_pipe(sc, v == 1, frames, s + 1, &chains[c++ % 64], fg);
                 a.lat_mean += r.lat_mean / seeds;
                 a.lat_p99 += r.lat_p99 / seeds;
                 a.cad_rms += r.cad_rms / seeds;
