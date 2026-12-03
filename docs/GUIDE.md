@@ -19,7 +19,8 @@ and status are in [PLAN.md](PLAN.md).
 Everything the build needs lives in `.toolchain/<host>/` inside the repository folder (not committed),
 so the folder builds on another PC with nothing installed: pinned LLVM (clang-cl, lld-link, llvm-ml),
 CMake, Ninja, Rust (`RUSTUP_HOME`/`CARGO_HOME` in the folder) and the MSVC CRT and Windows SDK fetched
-by [xwin](https://github.com/Jake-Shadle/xwin). Each host gets its own toolchain and build folders
+by [xwin](https://github.com/Jake-Shadle/xwin); on Windows also DXC and WARP from NuGet, for the tests only.
+Each host gets its own toolchain and build folders
 (`build/<host>/`), so one copy of the repository can move between machines; a build tree configured in
 another folder is reconfigured on the next build. C++ Release builds use ThinLTO (CPU texture encoder:
 about 23% faster than MSVC `/O2`). No Visual Studio or system SDK is used.
@@ -39,8 +40,8 @@ sh tools/toolchain.sh --accept-license   # Linux x64/ARM64 host
 sh build.sh                              # Windows binaries in build/linux-<arch>/cargo/x86_64-pc-windows-msvc/release/
 ```
 
-`-AcceptLicense` / `--accept-license` accepts the Microsoft license of the CRT and SDK files (they stay
-local and are never redistributed). Linux only builds: the tests need Windows. The Rust build scripts
+`-AcceptLicense` / `--accept-license` accepts the Microsoft license of the CRT and SDK files, and on
+Windows of the DXC and WARP packages (they stay local and are never redistributed). Linux only builds: the tests need Windows. The Rust build scripts
 there also need the system C compiler (gcc or clang). To call `cargo` or `cmake` by hand, dot-source
 `tools/env.ps1` first; `tools/paths.ps1` gives the build folders.
 
@@ -326,3 +327,8 @@ scripts (they do not build; run `build.ps1` first):
 CI builds and tests every push on Windows Server 2022 and cross-builds on Ubuntu 24.04, with the toolchain
 and build trees cached. Its GPU is the Microsoft Basic Render Driver (no dedicated VRAM), so the smoke test
 skips the VRAM checks there and the Vulkan parts are not built.
+
+The D3D12 warm-up test loads the toolchain's WARP (copied to `WARP\` next to it) for mesh shaders; with
+the system WARP and no mesh shader support it skips the mesh pipelines. Its DXIL shaders
+(`tests/shaders/*.hlsl`) are compiled ahead into `tests/dxil_shaders.h` by
+`powershell -File tools/dxil_shaders.ps1` (the toolchain's DXC); the build needs no DXC.

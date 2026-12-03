@@ -19,3 +19,17 @@ target_include_directories(warm_d3d12_smoke PRIVATE ${PROJECT_SOURCE_DIR}/includ
 target_compile_definitions(warm_d3d12_smoke PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(warm_d3d12_smoke PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/EHsc>)
 target_link_libraries(warm_d3d12_smoke PRIVATE d3d11 d3d12 dxgi d3dcompiler dxguid)
+# The toolchain's WARP (tools/toolchain.ps1), in WARP\ next to the test: the test
+# loads it by full path for mesh shaders on GPU-less machines.
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+  set(_warp_arch x64)
+else()
+  set(_warp_arch x86)
+endif()
+file(GLOB _warp_dll "${PROJECT_SOURCE_DIR}/.toolchain/windows-*/warp/${_warp_arch}/d3d10warp.dll")
+if(_warp_dll)
+  list(GET _warp_dll 0 _warp_dll)
+  add_custom_command(TARGET warm_d3d12_smoke POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:warm_d3d12_smoke>/WARP
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_warp_dll} $<TARGET_FILE_DIR:warm_d3d12_smoke>/WARP/d3d10warp.dll)
+endif()
