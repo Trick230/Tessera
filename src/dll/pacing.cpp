@@ -366,8 +366,20 @@ const limiter::VblankClock g_vblank_clock{nullptr, vb_sample, vb_pending};
 int cap_mhz() { return config().fps_auto ? g_auto_rate.load(std::memory_order_relaxed) : config().fps_limit_mhz; }
 }  // namespace
 
+namespace {
+std::atomic<uint64_t> g_frame_start_ms{0};  // GetTickCount64 of the last vendor frame start
+}  // namespace
+
 void pace_game_frame_start() {
     if (!config().limiter_game_sleep) return;
+    g_frame_start_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    const int rate = cap_mhz();
+    if (rate > 0) limiter::game_frame_start(rate, config().limiter_mode);
+}
+
+void pace_fg_prepare() {
+    if (!config().limiter_game_sleep) return;
+    if (GetTickCount64() - g_frame_start_ms.load(std::memory_order_relaxed) < 1000) return;
     const int rate = cap_mhz();
     if (rate > 0) limiter::game_frame_start(rate, config().limiter_mode);
 }

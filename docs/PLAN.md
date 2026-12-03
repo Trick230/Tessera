@@ -277,7 +277,7 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
 - Also (all off by default, simulated): GPU-completion hold when GPU-bound, fractional and automatic
   VRR caps, TPAUSE/MWAITX spin, vblank lock on fixed-refresh displays, RTSS OSD numbers, and the game
   thread's frame start held through its latency SDK (`limiter_game_sleep`: Reflex on D3D11/D3D12/Vulkan,
-  Anti-Lag 2, XeLL) with frame generation pairing (2x at 120: 41.7 -> 26.0 ms in the simulator).
+  Anti-Lag 2, XeLL; without them, FSR 3.1 frame generation's prepare dispatch) with frame generation pairing (2x at 120: 41.7 -> 26.0 ms in the simulator).
 - Compared by reading Special K, LatencyFleX, DXVK, gamescope, MangoHud and the AMD Anti-Lag 2 SDK
   (RTSS, NVIDIA, AMD and Intel limiters by their documentation). Tessera's edge today: p90 work
   prediction, adaptive margin, no catch-up after a stutter.
@@ -325,7 +325,7 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
 1. Limiter: measure on real games (PresentMon head-to-head against RTSS, the NVIDIA limiter, Steam and
    Special K; `limiter_game_sleep` with Reflex, Anti-Lag 2, XeLL and with frame generation) before any
    default changes. Not covered: frame generation groups not aligned to game frames, Reflex latency
-   markers, the FSR 3.1 frame generation DLL.
+   markers.
 2. U1 A/B in FF7R: base `ue_streaming` vs `ue_drs_off` vs `ue_rt_grow` (2 rounds), then `ue_pool_vram`,
    `ue_shaders_on_load`, `ue_load_limits`. Then decide whether `ue_streaming` and R1 become defaults for
    Unreal games (both measured as gains).
@@ -340,7 +340,7 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
 7. Phase 6, native D3D12 layer: proxy and installer with correct device/queue/Present/Agility handling;
    PSO and root signature capture and replay; then residency, C8 back-off, DXIL feedback and prediction.
 8. Smaller open items: export coverage of the dxgi/vulkan proxies on other Windows builds and a game test
-   on each API; FSR 3.1 frame generation (`amd_fidelityfx_dx12.dll`) is not detected; high-performance
+   on each API; high-performance
    adapter pick in `tessera_texcomp` on hybrid laptops; ARM64 hosts and moving a build tree on Linux are
    untested.
 9. Deferred with reasons: mip-by-mip eviction (needs per-mip tile layout), LZ4 of evicted mips (decode on

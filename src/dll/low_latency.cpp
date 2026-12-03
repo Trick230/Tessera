@@ -77,6 +77,24 @@ int32_t __cdecl hk_xell_sleep(void* context, uint32_t frame) {
     return r;
 }
 
+// ---- AMD FidelityFX API (FSR 3.1+, amd_fidelityfx_*.dll or its loader):
+// ffxDispatch(context, desc). With frame generation the game dispatches its
+// prepare step once per rendered frame on its render thread, after the
+// frame's work is recorded: the hold goes there (the closed-loop lead adapts
+// to where in the frame it is) when no vendor frame start is seen.
+constexpr uint64_t kFgPrepare = 0x00020004u, kFgPrepareV2 = 0x0002000cu;  // FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE(_V2)
+using FfxDispatch = uint32_t(__cdecl*)(void*, const void*);
+std::atomic<FfxDispatch> g_ffx_dispatch{nullptr};
+uint32_t __cdecl hk_ffx_dispatch(void* context, const void* desc) {
+    const uint32_t r = g_ffx_dispatch.load(std::memory_order_relaxed)(context, desc);
+    if (desc && !r) {  // ffxApiHeader: u64 type first; FFX_API_RETURN_OK = 0
+        uint64_t type = 0;
+        std::memcpy(&type, desc, sizeof type);
+        if (type == kFgPrepare || type == kFgPrepareV2) pace_fg_prepare();
+    }
+    return r;
+}
+
 // The first pointer seen for an entry point is the one chained to; another
 // one (a second copy of the SDK DLL) is left alone.
 template <class F>
@@ -90,7 +108,10 @@ void* chain(std::atomic<F>& slot, void* p, void* hook, const char* name) {
 VendorSleep::VendorSleep() : outer_(t_vendor_depth++ == 0) {}
 VendorSleep::~VendorSleep() { --t_vendor_depth; }
 
-bool latency_import_wanted(const char* name) { return name[0] == 'x' && std::strcmp(name, "xellSleep") == 0; }
+bool latency_import_wanted(const char* name) {
+    return (name[0] == 'x' && std::strcmp(name, "xellSleep") == 0) ||
+           (name[0] == 'f' && std::strcmp(name, "ffxDispatch") == 0);
+}
 
 void* latency_import_hook(const char* name, void* p) {
     if (!p) return nullptr;
@@ -103,6 +124,10 @@ void* latency_import_hook(const char* name, void* p) {
                 return chain(g_amd_create11, p, reinterpret_cast<void*>(&hk_amd_create11), name);
             return nullptr;
 #endif
+        case 'f':
+            if (latency_import_wanted(name))
+                return chain(g_ffx_dispatch, p, reinterpret_cast<void*>(&hk_ffx_dispatch), name);
+            return nullptr;
         case 'x':
             if (latency_import_wanted(name)) return chain(g_xell_sleep, p, reinterpret_cast<void*>(&hk_xell_sleep), name);
             return nullptr;
