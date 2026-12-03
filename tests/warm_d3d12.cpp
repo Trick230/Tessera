@@ -3,7 +3,9 @@
 // a vertex/pixel pair with a root signature made from its bindings, a pixel
 // shader no vertex shader feeds (generated feeder), compute shaders with an
 // embedded root signature, with a serialized game root signature and with a
-// made one, and a geometry shader fed by a vertex shader without a position. Exit 0 pass, 77 no D3D12 device, anything else fail.
+// made one, a geometry shader fed by a vertex shader without a position, and
+// a domain shader with its hull shader and their vertex shader. Exit 0 pass,
+// 77 no D3D12 device, anything else fail.
 #define wmain tessera_warm_main
 #include "../src/warm/main.cpp"
 #undef wmain
@@ -80,14 +82,28 @@ int wmain() {
         "struct O { float4 p : SV_Position; };\n"
         "[maxvertexcount(3)] void main(triangle float3 w[3] : WORLDPOS, inout TriangleStream<O> s) {\n"
         "  for (int i = 0; i < 3; ++i) { O o; o.p = float4(w[i], 1); s.Append(o); } }";
+    // Tessellation: a vertex shader feeding a tri-domain hull shader (3 control
+    // points), and a domain shader that writes the position.
+    const char* vs_hs_src = "float3 main(float3 p : POSITION) : CPOS { return p; }";
+    const char* hs_src =
+        "struct C { float3 p : CPOS; }; struct K { float e[3] : SV_TessFactor; float i : SV_InsideTessFactor; };\n"
+        "K patch(InputPatch<C, 3> ip) { K k; k.e[0] = k.e[1] = k.e[2] = k.i = 4; return k; }\n"
+        "[domain(\"tri\")] [partitioning(\"integer\")] [outputtopology(\"triangle_cw\")] [outputcontrolpoints(3)]\n"
+        "[patchconstantfunc(\"patch\")] C main(InputPatch<C, 3> ip, uint i : SV_OutputControlPointID) { return ip[i]; }";
+    const char* ds_src =
+        "struct C { float3 p : CPOS; }; struct K { float e[3] : SV_TessFactor; float i : SV_InsideTessFactor; };\n"
+        "[domain(\"tri\")] float4 main(K k, float3 b : SV_DomainLocation, const OutputPatch<C, 3> cp) : SV_Position {\n"
+        "  return float4(cp[0].p * b.x + cp[1].p * b.y + cp[2].p * b.z, 1); }";
     const char* game_root_src =
         "#define GAME \"RootFlags(0), CBV(b0), DescriptorTable(SRV(t0, space = 1, numDescriptors = 8), UAV(u0, numDescriptors = 4))\"\n";
     auto vs = compile(vs_src, "main", "vs_5_1"), ps = compile(ps_src, "main", "ps_5_1"),
          lonely = compile(lonely_src, "main", "ps_5_1"), cs = compile(cs_src, "main", "cs_5_1"),
          cs_own = compile(cs_own_src, "main", "cs_5_1"), cs_game = compile(cs_game_src, "main", "cs_5_1"),
          game_root = compile(game_root_src, "GAME", "rootsig_1_1"), vs_gs = compile(vs_gs_src, "main", "vs_5_1"),
-         gs = compile(gs_src, "main", "gs_5_1");
-    if (!vs || !ps || !lonely || !cs || !cs_own || !cs_game || !game_root || !vs_gs || !gs) return 2;
+         gs = compile(gs_src, "main", "gs_5_1"), vs_hs = compile(vs_hs_src, "main", "vs_5_1"),
+         hs = compile(hs_src, "main", "hs_5_1"), ds = compile(ds_src, "main", "ds_5_1");
+    if (!vs || !ps || !lonely || !cs || !cs_own || !cs_game || !game_root || !vs_gs || !gs || !vs_hs || !hs || !ds)
+        return 2;
 
     wchar_t temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
@@ -96,13 +112,15 @@ int wmain() {
     if (!write_store(base, {{TESSERA_STAGE_PS, ps.Get()}, {TESSERA_STAGE_VS, vs.Get()},
                             {TESSERA_STAGE_PS, lonely.Get()}, {TESSERA_STAGE_CS, cs.Get()},
                             {TESSERA_STAGE_CS, cs_own.Get()}, {TESSERA_STAGE_CS, cs_game.Get()},
-                            {TESSERA_STAGE_GS, gs.Get()}, {TESSERA_STAGE_VS, vs_gs.Get()}}) ||
+                            {TESSERA_STAGE_GS, gs.Get()}, {TESSERA_STAGE_VS, vs_gs.Get()},
+                            {TESSERA_STAGE_DS, ds.Get()}, {TESSERA_STAGE_HS, hs.Get()},
+                            {TESSERA_STAGE_VS, vs_hs.Get()}}) ||
         !write_store(base + L".rs", {{TESSERA_STAGE_ROOT_SIGNATURE, game_root.Get()}}))
         return 3;
     std::vector<uint8_t> store, index;
     if (!read_file(base + L".tshd", &store) || !read_file(base + L".tshi", &index)) return 4;
     const auto shaders = load_store(store, index);
-    if (shaders.size() != 8) return 5;
+    if (shaders.size() != 11) return 5;
     // The game's root signatures: cs_own's embedded one and the serialized GAME one.
     {
         std::vector<uint8_t> rs_store, rs_index;
@@ -122,7 +140,7 @@ int wmain() {
     const auto results = outcomes(log, &pending);
     size_t ok = 0;
     for (const auto& [hash, word] : results) ok += word == 'o';
-    if (ok != 8 || !pending.empty()) {
+    if (ok != 11 || !pending.empty()) {
         fwrite(log.data(), 1, log.size(), stderr);
         return 8;
     }
@@ -132,6 +150,6 @@ int wmain() {
     if (!read_file(base + L".warp.twarm", &again) || again.size() != log.size()) return 10;
     for (const wchar_t* suffix : {L".tshd", L".tshi", L".rs.tshd", L".rs.tshi", L".warp.twarm"})
         DeleteFileW((base + suffix).c_str());
-    printf("warm d3d12: 8 of 8 built\n");
+    printf("warm d3d12: 11 of 11 built\n");
     return 0;
 }

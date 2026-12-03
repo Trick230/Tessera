@@ -16,6 +16,10 @@
 //   geometry shaders: with a game vertex shader whose outputs link to their
 //     inputs (a generated one for DXBC otherwise), the topology from their
 //     input primitive, depth only;
+//   domain shaders: with a hull shader of the same domain whose control point
+//     and patch constant outputs link to their inputs, and a vertex shader
+//     feeding that hull shader (a generated one for DXBC otherwise), patch
+//     topology, depth only;
 //   compute: one pipeline each.
 // Pipelines are created on several threads (PSO creation is free-threaded and
 // the driver compiles in the calling thread). "try" lines are written before
@@ -318,40 +322,70 @@ struct RootPool {
 
 bool is_target(const SigElem& e) { return e.sv == 64; }  // D3D_NAME_TARGET
 
+// DXIL runtime info (PSV0): the u32 at `offset` bytes into the stage's
+// union; false when the part is missing or too short.
+bool psv_field(const Shader& s, size_t offset, uint32_t* out) {
+    const auto psv = part(s.code, s.size, "PSV0");
+    if (psv.size() < 4) return false;
+    uint32_t info = 0;
+    memcpy(&info, psv.data(), 4);
+    if (info < offset + 4 || psv.size() < 8 + offset) return false;
+    memcpy(out, psv.data() + 4 + offset, 4);
+    return true;
+}
+
+// DXBC: the first declaration with opcode `op`, its token's bits 11..16
+// (the operand of dcl_inputprimitive, dcl_*_control_point_count and
+// dcl_tessellator_domain); 0 when absent.
+uint32_t dxbc_decl(const Shader& s, uint32_t op) {
+    auto code = part(s.code, s.size, "SHEX");
+    if (code.empty()) code = part(s.code, s.size, "SHDR");
+    for (size_t at = 8; at + 4 <= code.size();) {
+        uint32_t token = 0;
+        memcpy(&token, code.data() + at, 4);
+        uint32_t len = (token >> 24) & 0x7F;
+        if ((token & 0x7FF) == op) return (token >> 11) & 0x3F;
+        if ((token & 0x7FF) == 53 && at + 8 <= code.size()) memcpy(&len, code.data() + at + 4, 4);  // custom data
+        if (!len) break;
+        at += size_t{len} * 4;
+    }
+    return 0;
+}
+
 // A geometry shader's input primitive (D3D_PRIMITIVE: 1 point, 2 line,
 // 3 triangle, 6 line and 7 triangle with adjacency) as a topology type;
 // UNDEFINED when unknown or a patch (tessellation feeds it).
 D3D12_PRIMITIVE_TOPOLOGY_TYPE gs_topology(const Shader& s) {
     uint32_t prim = 0;
-    if (const auto psv = part(s.code, s.size, "PSV0"); psv.size() >= 8) {
-        // DXIL: the runtime info starts with the stage's union; GS: InputPrimitive first.
-        uint32_t info = 0;
-        memcpy(&info, psv.data(), 4);
-        if (info >= 4) memcpy(&prim, psv.data() + 4, 4);
-    } else {
-        // DXBC: dcl_inputprimitive (opcode 93) among the declarations.
-        auto code = part(s.code, s.size, "SHEX");
-        if (code.empty()) code = part(s.code, s.size, "SHDR");
-        for (size_t at = 8; at + 4 <= code.size();) {
-            uint32_t token = 0;
-            memcpy(&token, code.data() + at, 4);
-            const uint32_t op = token & 0x7FF;
-            uint32_t len = (token >> 24) & 0x7F;
-            if (op == 93) {
-                prim = (token >> 11) & 0x3F;
-                break;
-            }
-            if (op == 53 && at + 8 <= code.size()) memcpy(&len, code.data() + at + 4, 4);  // custom data
-            if (!len) break;
-            at += size_t{len} * 4;
-        }
-    }
+    // DXIL: GSInfo starts with InputPrimitive; DXBC: dcl_inputprimitive (opcode 93).
+    if (!psv_field(s, 0, &prim)) prim = dxbc_decl(s, 93);
     switch (prim) {
         case 1: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
         case 2: case 6: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
         case 3: case 7: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         default: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
     }
+}
+
+// What links a hull shader to a domain shader besides the signatures:
+// tessellator domain (1 isoline, 2 tri, 3 quad) and control points (the hull
+// shader's output count, the domain shader's input count). Zero when unknown.
+struct Tess {
+    uint32_t domain = 0, points = 0;
+};
+
+Tess tess_of(const Shader& s) {
+    Tess t;
+    const bool hull = s.stage == TESSERA_STAGE_HS;
+    // DXIL HSInfo: input points, output points, domain; DSInfo: input points,
+    // position present (a byte, padded), domain.
+    if (psv_field(s, 8, &t.domain)) {
+        psv_field(s, hull ? 4 : 0, &t.points);
+    } else {
+        t.domain = dxbc_decl(s, 149);           // dcl_tessellator_domain
+        t.points = dxbc_decl(s, hull ? 148 : 147);  // dcl_output / dcl_input_control_point_count
+    }
+    return t;
 }
 
 // Render target formats from what the pixel shader writes: RGBA8 for float
@@ -366,16 +400,17 @@ void targets(const std::vector<SigElem>& outputs, D3D12_GRAPHICS_PIPELINE_STATE_
 }
 
 struct Job {
-    enum Kind : uint8_t { pair, vertex, geometry, compute, skip } kind;
+    enum Kind : uint8_t { pair, vertex, geometry, tessellation, compute, skip } kind;
     uint32_t shader;           // index of the shader this job settles
-    int32_t partner = -1;      // pair, geometry: vertex shader index; -2: generated feeder
+    int32_t partner = -1;      // pair, geometry, tessellation: vertex shader index; -2: generated feeder
+    int32_t hull = -1;         // tessellation: hull shader index
 };
 
 struct Builder {
     ID3D12Device* dev;
     const std::vector<Shader>& shaders;
     RootPool roots;
-    std::vector<std::vector<SigElem>> inputs, outputs;
+    std::vector<std::vector<SigElem>> inputs, outputs, patches;  // patches: patch constants (HS out, DS in)
     std::vector<Bindings> binds;
     std::unordered_map<std::string, Microsoft::WRL::ComPtr<ID3DBlob>> feeders;  // PS input key -> DXBC VS
 
@@ -453,18 +488,22 @@ struct Builder {
 
     // Reflection, then the job list: pixel shaders first (each pairs with a
     // linking vertex shader, which it then settles too), then geometry
-    // shaders (the same with any vertex shader), then vertex shaders,
+    // shaders (the same with any vertex shader), then domain shaders (with
+    // a linking hull shader and its vertex shader), then vertex shaders,
     // compute last. Signature keys keep the pairing search linear
     // in distinct pixel shader inputs, not pixel x vertex shaders.
     std::vector<Job> plan(const std::vector<Shader>& serialized) {
         const size_t n = shaders.size();
         inputs.resize(n);
         outputs.resize(n);
+        patches.resize(n);
         binds.resize(n);
         for (size_t i = 0; i < n; ++i) {
             const Shader& s = shaders[i];
             signature(s.code, s.size, "ISGN", "ISG1", &inputs[i]);
             signature(s.code, s.size, "OSGN", "OSG1", &outputs[i]);
+            if (s.stage == TESSERA_STAGE_HS || s.stage == TESSERA_STAGE_DS)
+                signature(s.code, s.size, "PCSG", "PSG1", &patches[i]);
             binds[i] = bindings_of(s);
         }
         roots.collect(dev, shaders, serialized);
@@ -488,6 +527,29 @@ struct Builder {
                                   ? -1 : partner(i, any_vertex, gs_partner_for);
             jobs.push_back({p == -1 ? Job::skip : Job::geometry, i, p});
         }
+        // A domain shader that writes the position: the first hull shader of
+        // its kind that links (same domain and control points, control point
+        // and patch constant outputs covering its inputs) and has a vertex shader.
+        std::vector<std::pair<uint32_t, Tess>> hulls;
+        for (uint32_t i = 0; i < n; ++i)
+            if (shaders[i].stage == TESSERA_STAGE_HS) hulls.push_back({i, tess_of(shaders[i])});
+        for (uint32_t i = 0; i < n; ++i) {
+            if (shaders[i].stage != TESSERA_STAGE_DS) continue;
+            const Tess t = tess_of(shaders[i]);
+            Job job{Job::skip, i};
+            if (t.domain && t.points && positions(i)) {
+                for (const auto& [h, ht] : hulls) {
+                    if (dxil(h) != dxil(i) || ht.domain != t.domain || ht.points != t.points ||
+                        !Warm::links(outputs[h], inputs[i]) || !Warm::links(patches[h], patches[i]))
+                        continue;
+                    const int32_t p = partner(h, any_vertex, gs_partner_for);
+                    if (p == -1) continue;
+                    job = {Job::tessellation, i, p, static_cast<int32_t>(h)};
+                    break;
+                }
+            }
+            jobs.push_back(job);
+        }
         for (uint32_t v = 0; v < n; ++v) {
             const uint16_t stage = shaders[v].stage;
             if (stage == TESSERA_STAGE_VS) {
@@ -496,19 +558,24 @@ struct Builder {
                 jobs.push_back({positions(v) ? Job::vertex : Job::skip, v});
             } else if (stage == TESSERA_STAGE_CS) {
                 jobs.push_back({Job::compute, v});
-            } else if (stage != TESSERA_STAGE_PS && stage != TESSERA_STAGE_GS) {
-                jobs.push_back({Job::skip, v});  // hull, domain, mesh, libraries
+            } else if (stage == TESSERA_STAGE_HS) {
+                jobs.push_back({Job::skip, v});  // unless a domain shader's job built it
+            } else if (stage != TESSERA_STAGE_PS && stage != TESSERA_STAGE_GS && stage != TESSERA_STAGE_DS) {
+                jobs.push_back({Job::skip, v});  // mesh, libraries
             }
         }
         return jobs;
     }
 
     HRESULT graphics(int32_t vs_index, const D3D12_SHADER_BYTECODE& vs, const std::vector<SigElem>& vs_in,
-                     const Shader* ps, const Shader* gs = nullptr) {
+                     const Shader* ps, const Shader* gs = nullptr, const Shader* hs = nullptr,
+                     const Shader* ds = nullptr) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.VS = vs;
         if (ps) d.PS = {ps->code, ps->size};
         if (gs) d.GS = {gs->code, gs->size};
+        if (hs) d.HS = {hs->code, hs->size};
+        if (ds) d.DS = {ds->code, ds->size};
         D3D12_INPUT_ELEMENT_DESC elements[32];
         UINT count = 0;
         for (const SigElem& x : vs_in) {
@@ -533,15 +600,15 @@ struct Builder {
         d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
         d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;  // reversed Z, as most current engines
         d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-        d.PrimitiveTopologyType = gs ? gs_topology(*gs) : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.PrimitiveTopologyType = hs ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH
+                                : gs ? gs_topology(*gs) : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         d.SampleDesc.Count = 1;
         if (ps) {
             const auto& out = outputs[ps - shaders.data()];
             targets(out, &d);
         }
-        const bool own = !part(static_cast<const uint8_t*>(vs.pShaderBytecode), vs.BytecodeLength, "RTS0").empty() ||
-                         (ps && !part(ps->code, ps->size, "RTS0").empty()) ||
-                         (gs && !part(gs->code, gs->size, "RTS0").empty());
+        bool own = !part(static_cast<const uint8_t*>(vs.pShaderBytecode), vs.BytecodeLength, "RTS0").empty();
+        for (const Shader* s : {ps, gs, hs, ds}) own = own || (s && !part(s->code, s->size, "RTS0").empty());
         auto create = [&](ID3D12RootSignature* root) {
             d.pRootSignature = root;
             Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
@@ -554,7 +621,8 @@ struct Builder {
         }
         Bindings b = vs_index >= 0 ? binds[vs_index] : Bindings{{}, false, false, true};
         if (ps) b = merged(b, binds[ps - shaders.data()]);
-        if (gs) b = merged(b, binds[gs - shaders.data()]);
+        for (const Shader* s : {gs, hs, ds})
+            if (s) b = merged(b, binds[s - shaders.data()]);
         return roots.build(dev, b, true, create);
     }
 
@@ -576,6 +644,15 @@ struct Builder {
                 }
                 ID3DBlob* vs = feeders.find(input_key(inputs[job.shader]))->second.Get();
                 return graphics(-1, {vs->GetBufferPointer(), vs->GetBufferSize()}, {}, nullptr, &s);
+            }
+            case Job::tessellation: {
+                const Shader* hs = &shaders[job.hull];
+                if (job.partner >= 0) {
+                    const Shader& v = shaders[job.partner];
+                    return graphics(job.partner, {v.code, v.size}, inputs[job.partner], nullptr, nullptr, hs, &s);
+                }
+                ID3DBlob* vs = feeders.find(input_key(inputs[job.hull]))->second.Get();
+                return graphics(-1, {vs->GetBufferPointer(), vs->GetBufferSize()}, {}, nullptr, nullptr, hs, &s);
             }
             case Job::vertex:
                 return graphics(job.shader, {s.code, s.size}, inputs[job.shader], nullptr);
@@ -648,8 +725,8 @@ int build_d3d12(WarmD3d12& w, const std::wstring& base, const std::vector<Shader
             if (i >= jobs.size()) return;
             const Job& job = jobs[i];
             const uint64_t hash = shaders[job.shader].hash;
-            // Skips settle after the join: a vertex shader skipped alone may
-            // still be built (and settled "ok") by a geometry shader's job.
+            // Skips settle after the join: a vertex or hull shader skipped alone
+            // may still be built (and settled "ok") by another shader's job.
             if (job.kind == Job::skip) continue;
             {
                 std::lock_guard<std::mutex> g(log_lock);
@@ -667,6 +744,7 @@ int build_d3d12(WarmD3d12& w, const std::wstring& base, const std::vector<Shader
                         static_cast<unsigned>(shaders[job.shader].stage), static_cast<unsigned long>(hr));
             settle(hash, SUCCEEDED(hr) ? "ok" : "fail");
             if (SUCCEEDED(hr) && job.partner >= 0) settle(shaders[job.partner].hash, "ok");
+            if (SUCCEEDED(hr) && job.hull >= 0) settle(shaders[job.hull].hash, "ok");
             report(false);
         }
     };
