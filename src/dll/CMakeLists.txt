@@ -29,6 +29,7 @@ set(layer_sources
   process.cpp
   pacing.cpp
   limiter.cpp
+  low_latency.cpp
   osd.cpp
   prediction.cpp
   memory.cpp
