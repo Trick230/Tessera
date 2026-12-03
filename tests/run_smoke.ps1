@@ -39,6 +39,48 @@ function CheckPacing {
         Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60" -Encoding ascii
         & "$run\d3d11_smoke.exe" --pacing driver | Write-Host
         Check "cap stays in charge through Reflex and NVAPI cap changes" ($LASTEXITCODE -eq 0)
+        # Fractional cap (19.802 ms) and fps_limit=auto (refresh - refresh^2/3600, logged).
+        foreach ($cap in "50.5", "auto") {
+            $env:TESSERA_DATA_DIR = Join-Path $run "data-cap-$cap"
+            Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=$cap" -Encoding ascii
+            $out = & "$run\d3d11_smoke.exe" --pacing
+            $code = $LASTEXITCODE
+            $out | Write-Host
+            $want = 1000 / 50.5
+            if ($cap -eq "auto") {
+                $line = Select-String -Path "$env:TESSERA_DATA_DIR\logs\d3d11_smoke.exe.log" -Pattern "limiter: auto cap ([0-9.]+) fps" |
+                    Select-Object -First 1
+                $want = if ($line) { 1000 / [double]$line.Matches[0].Groups[1].Value } else { 0 }
+                if ($line) { $line.Line | Write-Host }
+            }
+            $ok = $code -eq 0 -and $want -gt 0 -and "$out" -match 'median=([0-9.]+) ms' -and
+                [math]::Abs([double]$Matches[1] - $want) -lt 0.1
+            Check "fps_limit=$cap paces at $([math]::Round($want, 3)) ms" $ok
+        }
+        # limiter_game_sleep: the frame start is held inside the game's NvAPI_D3D_Sleep
+        # (4 ms of work: ~12 ms held there), the cadence stays, and the work reaches
+        # its present shortly (the start -> present lead converged).
+        $env:TESSERA_DATA_DIR = Join-Path $run "data-game-sleep"
+        Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_game_sleep=1" -Encoding ascii
+        $out = & "$run\d3d11_smoke.exe" --game-sleep
+        $code = $LASTEXITCODE
+        $out | Write-Host
+        $ok = $code -eq 0 -and "$out" -match 'median=([0-9.]+) ms, held in sleep mean=([0-9.]+) ms, sleep to present mean=([0-9.]+) ms' -and
+            [math]::Abs([double]$Matches[1] - 16.667) -lt 0.2 -and [double]$Matches[2] -gt 8 -and [double]$Matches[3] -lt 7
+        Check "limiter_game_sleep=1 holds the frame inside NvAPI_D3D_Sleep" $ok
+        # limiter_vblank: the clock is set up and logged; the cadence holds (a blit
+        # swap chain has no frame statistics, so it never locks here).
+        $env:TESSERA_DATA_DIR = Join-Path $run "data-vblank"
+        Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_vblank=1" -Encoding ascii
+        $out = & "$run\d3d11_smoke.exe" --pacing
+        $code = $LASTEXITCODE
+        $out | Write-Host
+        $line = Select-String -Path "$env:TESSERA_DATA_DIR\logs\d3d11_smoke.exe.log" -Pattern "limiter: vblank clock" |
+            Select-Object -First 1
+        if ($line) { $line.Line | Write-Host }
+        $ok = $code -eq 0 -and $line -and "$out" -match 'median=([0-9.]+) ms' -and [math]::Abs([double]$Matches[1] - 16.667) -lt 0.1
+        Check "limiter_vblank=1 logs its clock and keeps the cadence" $ok
+        $env:TESSERA_DATA_DIR = Join-Path $run "data"
         # Low-latency limiter on a noisy load with stutters, through d3d11.dll and (D3D12) dxgi.dll.
         $proxy = Join-Path $root "build\pacing-smoke\$([guid]::NewGuid())"
         New-Item -ItemType Directory -Path $proxy -Force | Out-Null
@@ -69,6 +111,27 @@ function CheckPacing {
             $ok = "$out" -match 'latency mean=([0-9.]+) .*short after stutter=([0-9]+), misses=([0-9]+)/' -and
                 [double]$Matches[1] -lt 13.5 -and [int]$Matches[2] -eq 0 -and [int]$Matches[3] -le 15
             Check "$api low-latency limiter: latency, no catch-up after stutters, cadence" $ok
+            $exeName = if ($api -eq "vulkan") { "tessera_vulkan_present.exe" } else { "d3d11_smoke.exe" }
+            $fence = @{ d3d11 = "D3D11 fence"; d3d12 = "D3D12 fence"; vulkan = "Vulkan fence" }[$api]
+            $vlog = "$env:TESSERA_DATA_DIR\logs\$exeName.log"
+            Check "$api limiter GPU feedback: $fence" ((Test-Path $vlog) -and
+                (Select-String -Path $vlog -Pattern "limiter GPU feedback: $fence" -SimpleMatch -Quiet))
+        }
+        # GPU-bound load: GPU feedback (limiter_gpu) keeps frames from queuing in the swap chain.
+        $gpu = @{}
+        foreach ($on in 0, 1) {
+            Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1`nlimiter_gpu=$on" -Encoding ascii
+            $out = & "$run\d3d11_smoke.exe" --limiter-gpubench 60
+            "limiter_gpu=$on $out" | Write-Host
+            if ("$out" -match 'latency mean=([0-9.]+) .*fps=([0-9.]+)') { $gpu[$on] = @([double]$Matches[1], [double]$Matches[2]) }
+            elseif ("$out" -match '^SKIP') { $gpu[$on] = "skip" }
+        }
+        if ($gpu[0] -eq "skip" -or $gpu[1] -eq "skip") { "SKIP GPU-bound limiter bench (no D3D11 fence)" }
+        # WARP runs the "GPU" work on the CPU: per-run calibration and frame rate are noise there.
+        elseif ($basicRender) { "SKIP GPU-bound limiter bench check (Microsoft Basic Render Driver)" }
+        else {
+            $ok = $gpu[0] -and $gpu[1] -and $gpu[1][0] -lt 0.8 * $gpu[0][0] -and $gpu[1][1] -gt 0.9 * $gpu[0][1]
+            Check "GPU-bound limiter: GPU feedback cuts latency, keeps the frame rate" $ok
         }
     } finally { $env:TESSERA_DATA_DIR = $previousDataDir }
 }

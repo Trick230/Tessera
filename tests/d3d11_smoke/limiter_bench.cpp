@@ -5,12 +5,14 @@
 // its work ended; the layer's session log has when each Present was released.
 //   d3d11_smoke --limiter-bench <fps> <csv> [d3d12]   (d3d12: run with the layer as dxgi.dll)
 //   d3d11_smoke --limiter-report <sessions dir> <csv> <fps>
-#include <d3d11.h>
+//   d3d11_smoke --limiter-gpubench <fps>   GPU-bound game: latency to GPU completion and frame rate
+#include <d3d11_4.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -105,6 +107,30 @@ IDXGISwapChain* d3d11_swapchain(HWND wnd, IUnknown** keep) {
         return nullptr;
     *keep = dev;
     return sc;
+}
+
+// --limiter-gpubench: records each frame's GPU completion time.
+struct GpuWaiter {
+    ID3D11Fence* fence;
+    uint64_t base;
+    int64_t* done;
+    int frames;
+    std::atomic<int> submitted{0};
+    std::atomic<bool> stop{false};
+};
+
+DWORD WINAPI gpu_waiter_main(void* p) {
+    GpuWaiter& w = *static_cast<GpuWaiter*>(p);
+    const HANDLE wev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    for (int i = 0; i < w.frames; ++i) {
+        while (w.submitted.load(std::memory_order_acquire) <= i && !w.stop.load()) Sleep(0);
+        if (w.stop.load()) break;
+        w.fence->SetEventOnCompletion(w.base + i + 1, wev);
+        WaitForSingleObject(wev, 10000);
+        w.done[i] = qpc();
+    }
+    CloseHandle(wev);
+    return 0;
 }
 }  // namespace
 
@@ -218,5 +244,116 @@ int limiter_report(const wchar_t* dir, const wchar_t* csv, int fps) {
                 latency_sum / latency.size(), pct(latency, 0.5), pct(latency, 0.99),
                 *std::max_element(after_stutter.begin(), after_stutter.end()), sd, pct(deviation, 0.99),
                 short_after, misses, deviation.size());
+    return 0;
+}
+
+// A game the GPU cannot keep at the cap: light CPU work, GPU work (texture
+// copies) calibrated to 1.3 intervals. Latency = frame start -> GPU done with
+// the frame, timed by a thread waiting on the app's own fence. Prints
+// "SKIP" when the device has no D3D11 fences.
+int limiter_gpubench(int fps) {
+    if (fps < 20) return bench_fail("fps");
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"tessera_limiter_gpubench";
+    RegisterClassW(&wc);
+    const HWND wnd = CreateWindowExW(0, wc.lpszClassName, L"limiter gpu bench", WS_OVERLAPPEDWINDOW, 0, 0, 320,
+                                     180, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!wnd) return bench_fail("window");
+    IUnknown* keep = nullptr;
+    IDXGISwapChain* sc = d3d11_swapchain(wnd, &keep);
+    if (!sc) return bench_fail("device");
+    ID3D11Device5* dev = nullptr;
+    ID3D11DeviceContext* ctx0 = nullptr;
+    ID3D11DeviceContext4* ctx = nullptr;
+    ID3D11Fence* fence = nullptr;
+    if (FAILED(keep->QueryInterface(IID_PPV_ARGS(&dev))) || (dev->GetImmediateContext(&ctx0), false) ||
+        FAILED(ctx0->QueryInterface(IID_PPV_ARGS(&ctx))) ||
+        FAILED(dev->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        std::printf("SKIP gpubench: no D3D11 fence\n");
+        return 0;
+    }
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = td.Height = 2048;
+    td.MipLevels = td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    ID3D11Texture2D* tex[2] = {};
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &tex[0])) || FAILED(dev->CreateTexture2D(&td, nullptr, &tex[1])))
+        return bench_fail("textures");
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    const double interval = double(freq.QuadPart) / fps;
+    const HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    uint64_t value = 0;
+    const auto gpu_work = [&](int copies) {
+        for (int c = 0; c < copies; ++c) ctx->CopyResource(tex[c & 1], tex[(c + 1) & 1]);
+    };
+    const auto timed = [&](int copies) {  // GPU time of `copies`, qpc ticks
+        const int64_t t0 = qpc();
+        gpu_work(copies);
+        ctx->Signal(fence, ++value);
+        ctx->Flush();
+        fence->SetEventOnCompletion(value, ev);
+        WaitForSingleObject(ev, 10000);
+        return static_cast<double>(qpc() - t0);
+    };
+    timed(4);  // warm-up
+    int copies = 1;
+    while (copies < 8192 && timed(copies) < 0.3 * interval) copies *= 2;
+    copies = std::max(1, static_cast<int>(copies * 1.3 * interval / timed(copies)));
+    const double gpu_ms = timed(copies) * 1000.0 / freq.QuadPart;
+
+    constexpr int kGpuFrames = 360;
+    const uint64_t base = value;
+    std::vector<int64_t> start(kGpuFrames), done(kGpuFrames, 0);
+    // Completion times on a thread of their own.
+    GpuWaiter w{fence, base, done.data(), kGpuFrames};
+    const HANDLE waiter = CreateThread(nullptr, 0, gpu_waiter_main, &w, 0, nullptr);
+    if (!waiter) return bench_fail("waiter thread");
+    const auto stop_waiter = [&] {
+        w.stop.store(true);
+        WaitForSingleObject(waiter, INFINITE);
+        CloseHandle(waiter);
+    };
+    if (FAILED(sc->Present(0, 0))) {
+        stop_waiter();
+        return bench_fail("initial present");
+    }
+    for (int i = 0; i < kGpuFrames; ++i) {
+        start[i] = qpc();
+        const int64_t end = start[i] + static_cast<int64_t>(0.3 * interval);
+        while (qpc() < end) YieldProcessor();
+        gpu_work(copies);
+        ctx->Signal(fence, base + i + 1);
+        w.submitted.store(i + 1, std::memory_order_release);
+        if (FAILED(sc->Present(0, 0))) {
+            stop_waiter();
+            return bench_fail("present");
+        }
+    }
+    WaitForSingleObject(waiter, INFINITE);
+    CloseHandle(waiter);
+    CloseHandle(ev);
+    std::vector<double> lat;
+    for (int i = 60; i < kGpuFrames; ++i) lat.push_back((done[i] - start[i]) * 1000.0 / freq.QuadPart);
+    double sum = 0;
+    for (double l : lat) sum += l;
+    std::sort(lat.begin(), lat.end());
+    const double rate = (kGpuFrames - 61) * double(freq.QuadPart) / (done[kGpuFrames - 1] - done[60]);
+    std::printf("gpubench: gpu %.1f ms (%d copies), latency mean=%.2f p99=%.2f ms, fps=%.1f\n", gpu_ms, copies,
+                sum / lat.size(), lat[lat.size() * 99 / 100], rate);
+    tex[0]->Release();
+    tex[1]->Release();
+    fence->Release();
+    ctx->Release();
+    ctx0->Release();
+    dev->Release();
+    sc->Release();
+    keep->Release();
+    DestroyWindow(wnd);
     return 0;
 }

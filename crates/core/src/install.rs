@@ -140,8 +140,8 @@ fn set_keys(dir: &Path, keys: &[(&str, Option<&str>)]) -> io::Result<()> {
 pub struct Settings {
     pub process: bool,
     pub residency: bool,
-    /// 0 = off.
-    pub fps_limit: u32,
+    /// Frame cap in millihertz (59.94 fps = 59940), 0 = off, [`FPS_AUTO`] = below the monitor's refresh.
+    pub fps_limit_mhz: u32,
     /// Budget cap reported to the game, 0 = off.
     pub vram_budget_mb: u32,
     /// P2: windowed blit swapchains become flip model; off by default.
@@ -154,8 +154,34 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { process: true, residency: false, fps_limit: 0, vram_budget_mb: 0, flip_model: false, rt_recycle: false, ue_streaming: false }
+        Settings { process: true, residency: false, fps_limit_mhz: 0, vram_budget_mb: 0, flip_model: false, rt_recycle: false, ue_streaming: false }
     }
+}
+
+/// `fps_limit=auto`: the layer caps a VRR display just below its refresh rate.
+pub const FPS_AUTO: u32 = u32::MAX;
+
+/// `fps_limit` as the layer reads it: "auto", or a rate with up to three decimals.
+pub fn parse_fps(v: &str) -> u32 {
+    let v = v.trim();
+    if v.eq_ignore_ascii_case("auto") {
+        return FPS_AUTO;
+    }
+    match v.parse::<f64>() {
+        Ok(f) if (20.0..=1000.0).contains(&f) => (f * 1000.0).round() as u32,
+        _ => 0,
+    }
+}
+
+/// The `fps_limit` value for a cap in millihertz (60000 -> "60", 59940 -> "59.94").
+pub fn format_fps(mhz: u32) -> String {
+    if mhz == FPS_AUTO {
+        return "auto".into();
+    }
+    if mhz % 1000 == 0 {
+        return (mhz / 1000).to_string();
+    }
+    format!("{}.{:03}", mhz / 1000, mhz % 1000).trim_end_matches('0').to_string()
 }
 
 const SETTING_KEYS: [&str; 7] =
@@ -165,12 +191,12 @@ pub fn settings(dir: &Path) -> Settings {
     let mut s = Settings::default();
     let text = fs::read_to_string(dir.join(INI)).unwrap_or_default();
     for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let v: u32 = v.trim().parse().unwrap_or(0);
+        let Some((k, raw)) = line.split_once('=') else { continue };
+        let v: u32 = raw.trim().parse().unwrap_or(0);
         match k.trim().to_ascii_lowercase().as_str() {
             "process" => s.process = v != 0,
             "residency" => s.residency = v != 0,
-            "fps_limit" => s.fps_limit = v,
+            "fps_limit" => s.fps_limit_mhz = parse_fps(raw),
             "vram_budget_mb" => s.vram_budget_mb = v,
             "flip_model" => s.flip_model = v != 0,
             "rt_recycle" => s.rt_recycle = v != 0,
@@ -198,7 +224,7 @@ pub fn save_settings(dir: &Path, s: &Settings) -> io::Result<()> {
         "process={}\nresidency={}\nfps_limit={}\nvram_budget_mb={}\nflip_model={}\nrt_recycle={}\nue_streaming={}\n",
         s.process as u8,
         s.residency as u8,
-        s.fps_limit,
+        format_fps(s.fps_limit_mhz),
         s.vram_budget_mb,
         s.flip_model as u8,
         s.rt_recycle as u8,
@@ -432,12 +458,22 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         assert_eq!(settings(t.path()), Settings::default());
         fs::write(t.path().join(INI), "[tessera]\nnext=d3d11.next.dll\nfps_limit=30\nmax_frame_latency=1\n").unwrap();
-        assert_eq!(settings(t.path()).fps_limit, 30);
-        let s = Settings { process: false, residency: true, fps_limit: 141, vram_budget_mb: 6144, flip_model: true, rt_recycle: true, ue_streaming: true };
+        assert_eq!(settings(t.path()).fps_limit_mhz, 30000);
+        let s = Settings { process: false, residency: true, fps_limit_mhz: 141000, vram_budget_mb: 6144, flip_model: true, rt_recycle: true, ue_streaming: true };
         save_settings(t.path(), &s).unwrap();
         assert_eq!(settings(t.path()), s);
         let ini = fs::read_to_string(t.path().join(INI)).unwrap();
         assert!(ini.starts_with("[tessera]\nnext=d3d11.next.dll\nmax_frame_latency=1\n"), "{ini}");
+        // Fractional and automatic caps survive a save.
+        for (text, mhz) in [("59.94", 59940), ("auto", FPS_AUTO), ("143.856", 143856), ("10", 0), ("x", 0)] {
+            fs::write(t.path().join(INI), format!("[tessera]\nfps_limit={text}\n")).unwrap();
+            let s = settings(t.path());
+            assert_eq!(s.fps_limit_mhz, mhz, "{text}");
+            save_settings(t.path(), &s).unwrap();
+            assert_eq!(settings(t.path()).fps_limit_mhz, mhz, "{text}");
+        }
+        assert_eq!(format_fps(59940), "59.94");
+        assert_eq!(format_fps(60000), "60");
     }
     #[test]
     fn advanced_options_preserve_unrelated_settings_and_stream_root() {
@@ -461,7 +497,7 @@ mod tests {
         assert_eq!(advanced_settings(&exe_dir), advanced);
         let ini = fs::read_to_string(exe_dir.join(INI)).unwrap();
         assert!(ini.contains("stream_root_up=2\n") && ini.contains("next=d3d11.next.dll\n"));
-        assert_eq!(settings(&exe_dir).fps_limit, 60);
+        assert_eq!(settings(&exe_dir).fps_limit_mhz, 60000);
     }
 
     #[test]

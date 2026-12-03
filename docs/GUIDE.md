@@ -77,12 +77,59 @@ offline in the executable and checked by the layer before each write.
 
 ## Frame limiter
 
-`fps_limit` caps the frame rate on every API the layer covers.
+`fps_limit` caps the frame rate on every API the layer covers: a rate with up to three decimals
+(`fps_limit=59.94`), or `fps_limit=auto` for a variable refresh rate display: refresh - refresh²/3600 of the
+monitor showing the game (144 Hz -> 138.2 fps, 60 Hz -> 59 fps), so frames stay inside the VRR range instead
+of reaching V-Sync or tearing. The exact refresh rate comes from the display configuration; the monitor is
+checked every 120 frames (window moved, mode changed) and the cap is logged (`limiter: auto cap`). On a
+fixed-refresh display set the refresh rate itself instead. Values below 20 or above 1000 turn it off.
+The monitor is the one holding the swap chain's window (Vulkan: the game's focused window; until it has the
+focus, the primary monitor).
 
 - `limiter_mode=1` (default) holds the start of each frame for the time its work is predicted not to need
-  (p90 of the last 32 frames plus an adaptive margin), then aligns the present to the cadence, so input is
+  (p90 of the last 32 frames plus an adaptive margin of at most 1/16 of the interval), then aligns the present to the cadence, so input is
   sampled shortly before the frame is shown. A late frame (stutter) is presented at once and the cadence
   restarts from it, without a burst of short frames.
+- `limiter_gpu=1` (default, mode 1 on D3D11, D3D12 and Vulkan): when the GPU cannot reach the cap, frames
+  would otherwise queue in the swap chain and each one waits a full GPU frame there. The layer signals a
+  fence of its own on the present queue once per frame and holds the next frame's start until its
+  submission is predicted to reach the GPU just as it finishes the frame before (like Reflex, without the
+  game's help). The hold backs off when the GPU is found idle, never exceeds one interval, and is paused
+  for 600 frames after repeated 100 ms fence timeouts (loading screens). On D3D11 the frame's commands are
+  also flushed before the present waits for its target, so the GPU works during that wait. The fence is
+  freed with its swap chain. Needs D3D11.4 (Windows 10 1703) for D3D11; `limiter_gpu=0` turns it off.
+- Waits sleep on a high-resolution waitable timer and spin only for the last stretch, sized from the
+  timer's measured wake-up lateness (97th percentile + 0.1 ms, between 0.2 and 4 ms). Between clock polls
+  that stretch waits in a light state, about a microsecond at a time: `TPAUSE` on Intel CPUs with WAITPKG,
+  `MWAITX` on AMD, `PAUSE` otherwise; it frees the core's other hardware thread and draws less power.
+- `limiter_vblank=1` (off by default; D3D11 and D3D12, limiter modes 0 and 1): on a fixed-refresh display with
+  V-Sync and the cap within 0.5% of the refresh rate (`fps_limit=59.94` on a 59.94 Hz display; 60 also
+  locks), presents are locked to the display's vertical blanks, read from the scan line (D3DKMT). The interval
+  becomes the refresh period and each present lands a lead before a blank (`limiter_vblank_lead_us`, default
+  2000, then adapted: +0.5 ms after a missed blank, -0.1 ms per 120 clean frames, 0.5 ms to 3/4 of a refresh),
+  so a frame neither waits most of a refresh in the queue nor misses its blank. A GPU tail after the present
+  longer than the widest lead (three drains there in a row) ends the lock until the timing restarts. A missed blank leaves the
+  V-Sync queue a refresh behind for good; seen through the swap chain's frame statistics, the next present
+  waits one more refresh so the queue drains. Without frame statistics (blit model windowed) it does not lock.
+  Simulator (bench load, 59.94 Hz, V-Sync): latency 20.3 -> 13.8 ms mean, 30.0 -> 16.4 ms p99, missed
+  blanks 0.26% -> 0.02%; with a GPU tail of 60-68% of a refresh, 26.4 -> 19.3 ms mean at the same 59.5 FPS
+  (a tail of 80-88% unlocks and matches mode 1). Not used at a fraction of the refresh rate (72 on 144 Hz), where it measured worse.
+  The log shows `limiter: vblank clock ok|unavailable`.
+- `limiter_game_sleep=1` (off by default; mode 1, D3D11 and D3D12 games with NVIDIA Reflex): the game calls
+  `NvAPI_D3D_Sleep` at the start of each frame on its game thread, before it samples input. The layer holds
+  the frame there (after the driver's own sleep) until a lead before the next free present target, instead
+  of after the present. The lead (frame start to present: simulation, render thread, frames in flight) is
+  found in closed loop, as LatencyFleX does: an early present shrinks it by an eighth of the excess over the
+  margin, a late one grows it by the lateness plus the margin. While a game calls it, the start hold after
+  the present is off; 30 presents without a call bring it back. Simulator, engine with a game and a render
+  thread (one frame in flight): latency 40.3 -> 17.3 ms mean (p99 59 -> 25.5) at 60 FPS, 16.9 -> 7.5 ms at
+  144 FPS (missed intervals 0.34% -> 0.69%), same frame rate. Vulkan (`VK_NV_low_latency2`), AMD Anti-Lag 2
+  and Intel XeLL markers are not used yet.
+- `rtss_osd=1` (off by default): while RivaTuner Statistics Server runs, the limiter's numbers appear in its
+  on-screen display, twice a second: cap, frame rate, mean wait, predicted work, margin, and whether the GPU
+  is the limit or presents are locked to vertical blanks. It uses one OSD slot of RTSS's public shared memory
+  (owner "Tessera", freed when the game exits; after a crash the slot keeps its last text until the next
+  session reuses it or RTSS restarts); the layer draws nothing itself.
 - `limiter_mode=0` waits just before the present: steady, up to one interval of added latency.
 - `limiter_mode=2` waits only at the frame start: lowest latency, uneven cadence.
 
@@ -146,7 +193,12 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
   creates as CSV, to match against a PresentMon capture taken with `--v1_metrics --qpc_time`.
 - `cargo run -p tessera-core --example layer -- ue <dir> <exe>` rewrites the Unreal cvar lines of a `tessera.ini`.
 - `tools/global_test.ps1` runs interleaved A/B launches through Steam with PresentMon (elevated);
-  `tools/measure_overhead.ps1` measures the layer's cost.
+  `tools/measure_overhead.ps1` measures the layer's cost. Limiter comparison: `-FpsLimit 60 -NoWarmup -Variants
+  "limiter_mode=1;ext:rtss-front;ext:nvcp;ext:sk;limiter_mode=1;ext:rtss-front;ext:nvcp;ext:sk"`; an
+  `ext:<name>` run goes without the layer and waits for Enter while you set that limiter up (and turn the
+  others off). The summary adds display cadence (p99 deviation of `MsBetweenDisplayChange`), present-to-screen
+  time and input-to-photon latency (`MsAllInputToPhotonLatency`, PresentMon 2.x, needs input during the route).
+  For the GPU-bound case pick settings where the GPU cannot reach the cap and add `limiter_gpu=0` runs.
 
 ## Shader discovery
 
@@ -239,6 +291,7 @@ scripts (they do not build; run `build.ps1` first):
 | `tests/run_phase4.ps1` | Prediction, dedup and I/O prefetch |
 | `tests/run_quality.ps1` | Mip feedback and BC7/BC6H recompression (needs `-Quality`) |
 | `tests/run_vulkan_replay.ps1` | Vulkan recording and replay (needs `-Vulkan`) |
+| `tests/limiter_sim/run.sh` | Limiter core on a virtual clock against synthetic loads; any host with clang (`sh tests/limiter_sim/run.sh [limiter.cpp] [frames] [seeds]`) |
 
 CI builds and tests every push on Windows Server 2022 and cross-builds on Ubuntu 24.04, with the toolchain
 and build trees cached. Its GPU is the Microsoft Basic Render Driver (no dedicated VRAM), so the smoke test

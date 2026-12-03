@@ -5,6 +5,9 @@
 #include <dxgi.h>
 
 namespace tessera {
+namespace limiter {
+struct GpuFence;
+}
 // P1: called by the outermost Present hook before the real Present. Waits
 // until the next frame deadline when fps_limit is set, the swap chain is the
 // primary one. Nothing else (Reflex, driver caps, other tools) takes precedence.
@@ -15,9 +18,15 @@ uint32_t pace_before_present(IDXGISwapChain* sc);
 // work fits before the next deadline. Returns the time waited in microseconds.
 uint32_t pace_after_present(IDXGISwapChain* sc);
 // The same for a present path without DXGI (Vulkan): `chain` identifies the
-// swap chain.
-uint32_t pace_before_present_any(const void* chain);
-uint32_t pace_after_present_any(const void* chain);
+// swap chain; `gpu` is its GPU fence (used in limiter mode 1 with limiter_gpu).
+uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu = nullptr);
+uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu = nullptr);
+// P1 (limiter_game_sleep): the game's own frame start on its game thread
+// (Reflex's NvAPI_D3D_Sleep): holds it for the limiter (limiter::game_frame_start).
+void pace_game_frame_start();
+// P1: a new swap chain and the device (D3D11) or queue (D3D12) it was made
+// for: gives it a GPU fence for the limiter, freed with the swap chain.
+void pacing_track(IDXGISwapChain* sc, IUnknown* dev);
 // P3: applies max_frame_latency to a new swap chain's device, unless the
 // game manages latency itself with a waitable swap chain.
 void pacing_on_swapchain(IDXGISwapChain* sc);
