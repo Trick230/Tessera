@@ -93,7 +93,9 @@ Stats stats();
 // frame, after its start -> present lead (learned in closed loop from how
 // early or late its present arrives), reaches the next free present target just in time; while a game calls it,
 // the start hold after the present (after_present) is off. Never holds more
-// than one interval. Returns the time waited in microseconds.
+// than one interval (one game frame: with frame generation, the M presents
+// counted per game frame start each take a target). Returns the time waited
+// in microseconds.
 uint32_t game_frame_start(int rate_mhz, int mode);
 
 // The chain being paced (null before any). Never blocks.

@@ -222,6 +222,17 @@ constexpr int kSleepActive = 30;  // presents without a game sleep before the pr
 int64_t g_sleep_lead = 0;    // 0 = start from two intervals (no hold)
 int64_t g_sleep_last_t = 0;  // target given to the last held frame
 
+// Frame generation: each game frame becomes M presents (M - 1 generated, then
+// the real one), so a game frame start owns M present targets, not one. M is
+// the number of paced presents per game frame start, counted over windows of
+// kFgWindow starts and accepted only when within kFgSlack of a whole multiple
+// (a stutter or a menu without generation leaves it unchanged).
+constexpr int kFgWindow = 32, kFgSlack = 4, kFgMax = 4;
+std::atomic<uint32_t> g_fg_presents{0};  // paced presents, ever (wraps)
+std::atomic<int> g_fg_mult{1};
+int g_fg_starts = 0;         // game frame starts in the current window (g_sleep_lock)
+uint32_t g_fg_base = 0;      // g_fg_presents at the window's start
+
 bool game_sleep_active() { return g_sleep_quiet.load(std::memory_order_relaxed) < kSleepActive; }
 
 int64_t margin_floor() { return std::min(us_to_qpc(250), g_interval / 8); }
@@ -390,6 +401,7 @@ bool vblank_target(const VblankClock* vb, int64_t base, bool restart, int64_t& t
 // game thread's lead (see above). A stutter (later than half an interval)
 // says nothing about the lead.
 void note_game_sleep_present(int64_t now) {
+    g_fg_presents.fetch_add(1, std::memory_order_relaxed);
     // Count only up to the threshold (a game that never sleeps would overflow).
     const int quiet = g_sleep_quiet.load(std::memory_order_relaxed);
     if (quiet >= kSleepActive) return;
@@ -400,7 +412,7 @@ void note_game_sleep_present(int64_t now) {
     if (g_sleep_lead) {
         if (slack < 0 && -slack < g_interval / 2) g_sleep_lead += -slack + g_margin;
         else if (slack > g_margin) g_sleep_lead -= (slack - g_margin) / 8;
-        g_sleep_lead = std::clamp(g_sleep_lead, us_to_qpc(500), 4 * g_interval);
+        g_sleep_lead = std::clamp(g_sleep_lead, us_to_qpc(500), 4 * g_interval * g_fg_mult.load(std::memory_order_relaxed));
     }
     ReleaseSRWLockExclusive(&g_sleep_lock);
 }
@@ -539,17 +551,28 @@ uint32_t game_frame_start(int rate, int mode) {
     g_sleep_quiet.store(0, std::memory_order_relaxed);
     const int64_t t0 = g_pub_target.load(std::memory_order_acquire);
     const int64_t iv = g_pub_interval.load(std::memory_order_relaxed);
+    const uint32_t presents = g_fg_presents.load(std::memory_order_relaxed);
+    if (++g_fg_starts >= kFgWindow) {
+        const int d = static_cast<int>(presents - g_fg_base);
+        for (int m = 1; m <= kFgMax; ++m)
+            if (std::abs(d - kFgWindow * m) <= kFgSlack) g_fg_mult.store(m, std::memory_order_relaxed);
+        g_fg_starts = 0;
+        g_fg_base = presents;
+    }
     if (t0 && iv > 0 && g_pub_rate.load(std::memory_order_relaxed) == rate) {
-        if (!g_sleep_lead) g_sleep_lead = 2 * iv;
+        // A game frame's span: M present intervals with frame generation.
+        const int64_t step = iv * g_fg_mult.load(std::memory_order_relaxed);
+        if (!g_sleep_lead) g_sleep_lead = 2 * step;
         const int64_t lead = g_sleep_lead;
-        // The next free target: after the one given to the frame before
+        // The next free target: after those owned by the frame before
         // (frames in flight keep theirs), and late enough to be reachable.
+        // Targets stay on the present grid.
         int64_t t = t0;
-        if (g_sleep_last_t && g_sleep_last_t - t0 < 4 * iv && g_sleep_last_t + iv > t)
-            t += (g_sleep_last_t + iv - t + iv / 2) / iv * iv;
+        if (g_sleep_last_t && g_sleep_last_t - t0 < 4 * step && g_sleep_last_t + step > t)
+            t += (g_sleep_last_t + step - t + iv / 2) / iv * iv;
         if (now + lead > t) t += (now + lead - t + iv - 1) / iv * iv;
         g_sleep_last_t = t;
-        at = std::min(t - lead, now + iv);  // never more than one interval
+        at = std::min(t - lead, now + step);  // never more than one game frame
     }
     ReleaseSRWLockExclusive(&g_sleep_lock);
     if (at > now) wait_until(at, false);

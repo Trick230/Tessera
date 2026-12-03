@@ -124,7 +124,11 @@ focus, the primary monitor).
   margin, a late one grows it by the lateness plus the margin. While a game calls it, the start hold after
   the present is off; 30 presents without a call bring it back. Simulator, engine with a game and a render
   thread (one frame in flight): latency 40.3 -> 17.3 ms mean (p99 59 -> 25.5) at 60 FPS, 16.9 -> 7.5 ms at
-  144 FPS (missed intervals 0.34% -> 0.69%), same frame rate. The vendor's own delay runs first (Vulkan: the
+  144 FPS (missed intervals 0.34% -> 0.69%), same frame rate. With frame generation the cap counts displayed
+  frames: the layer counts the presents per game frame start (2x, 3x or 4x, over 32 frames) and gives each
+  game frame that many present slots. Simulator, generation 2x: latency 41.7 -> 26.0 ms at a 120 cap (game at
+  60), 20.7 -> 13.2 ms at 240, same cadence; 3x at 180: 45.9 -> 30.5 ms, missed intervals 6.2% -> 8.7%. The
+  generated frames are assumed to come before the real one in each group. The vendor's own delay runs first (Vulkan: the
   hold comes before `vkLatencySleepNV`, whose delay the game waits for afterwards); when one SDK calls
   another, only the outermost call holds. The log shows `low latency: <entry point> found` and, for
   Anti-Lag 2, `... frame start hooked`.
