@@ -28,14 +28,19 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <type_traits>
@@ -227,7 +232,9 @@ bool open_log(const std::wstring& path, const wchar_t* peer, unsigned long long 
     if (read_matching_log(path, head, old)) {
         std::unordered_set<uint64_t> pending;
         for (const auto& [hash, status] : outcomes(old, &pending)) {
-            if ((status == 'f' && retry) || (status == 'm' && retry_created.count(hash))) continue;
+            // D3D12 "skip" means no pairing yet: a later scan may bring one, so a retry tries again.
+            if (((status == 'f' || (status == 's' && *api)) && retry) || (status == 'm' && retry_created.count(hash)))
+                continue;
             log->done.insert(hash);
             ++*(status == 'f' ? &log->failed : status == 's' ? &log->skipped : &log->ok);
         }
