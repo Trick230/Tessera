@@ -42,7 +42,7 @@ bool write_store(const std::wstring& base, const std::vector<std::pair<uint16_t,
     h.entry_size = sizeof(TesseraShaderIndexEntry);
     memcpy(index.data(), &h, sizeof h);
     uint64_t hash = 0x1000;
-    auto add = [&](uint16_t stage, std::span<const uint8_t> code, uint32_t flags) {
+    auto add = [&](uint16_t stage, std::span<const uint8_t> code, uint16_t flags) {
         TesseraShaderEntry e{++hash, static_cast<uint32_t>(code.size()), stage, flags};
         const auto* p = reinterpret_cast<const uint8_t*>(&e);
         store.insert(store.end(), p, p + sizeof e);
