@@ -5,7 +5,7 @@
 #   tools/gen_exports.sh src/dll/d3d11_exports.txt src/dll d3d11 "D3D11CreateDevice D3D11CreateDeviceAndSwapChain" x86
 #   tools/gen_exports.sh src/dll/dxgi_exports.txt src/dll dxgi "CreateDXGIFactory CreateDXGIFactory1 CreateDXGIFactory2"
 #   tools/gen_exports.sh src/dll/dxgi_exports_x86.txt src/dll dxgi "" x86
-#   tools/gen_exports.sh src/dll/vulkan_exports.txt src/dll vulkan "vkGetInstanceProcAddr vkGetDeviceProcAddr vkQueuePresentKHR"
+#   tools/gen_exports.sh src/dll/vulkan_exports.txt src/dll vulkan "vkGetInstanceProcAddr vkGetDeviceProcAddr vkQueuePresentKHR vkGetDeviceQueue vkGetDeviceQueue2 vkDestroyDevice"
 #   tools/gen_exports.sh src/dll/vulkan_exports_x86.txt src/dll vulkan "" x86
 # Outputs <out>/exports_<tag>.def, .asm and _gen.h. Exports listed in the
 # 4th argument are implemented in C++ as Tessera_<name>.
@@ -30,7 +30,9 @@ if [[ $arch == x86 ]]; then
         D3D11CreateDeviceAndSwapChain) symbol=_Tessera_D3D11CreateDeviceAndSwapChain@48 ;;
         CreateDXGIFactory|CreateDXGIFactory1) symbol=_Tessera_${name}@8 ;;
         CreateDXGIFactory2) symbol=_Tessera_CreateDXGIFactory2@12 ;;
-        vkGetInstanceProcAddr|vkGetDeviceProcAddr|vkQueuePresentKHR) symbol=_Tessera_${name}@8 ;;
+        vkGetInstanceProcAddr|vkGetDeviceProcAddr|vkQueuePresentKHR|vkDestroyDevice) symbol=_Tessera_${name}@8 ;;
+        vkGetDeviceQueue) symbol=_Tessera_vkGetDeviceQueue@16 ;;
+        vkGetDeviceQueue2) symbol=_Tessera_vkGetDeviceQueue2@12 ;;
         *) symbol=stub_$name ;;
       esac
       echo "    $name=$symbol @$ord"

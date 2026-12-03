@@ -9,8 +9,14 @@ struct Config {
     bool priority = true;       // P5: above-normal priority when the game runs at normal
     bool present_cpu_sets = false;  // P4: select performance cores for the presenting thread
     bool residency = true;      // M2: eviction priority of render targets and buffers
-    int fps_limit = 0;          // P1: frame limiter, 0 = off
+    int fps_limit_mhz = 0;      // P1: frame limiter in millihertz (59.94 fps = 59940), 0 = off
+    bool fps_auto = false;      // P1: fps_limit=auto, a VRR cap below the monitor's refresh rate
     int limiter_mode = 1;       // P1: 0 wait before Present, 1 low latency, 2 wait at frame start
+    bool limiter_vblank = false;  // P1 modes 0/1, cap = refresh rate: lock presents to the display's vertical blanks
+    int limiter_vblank_lead_us = 2000;  // starting lead of a present before its blank (adapted at run time)
+    bool limiter_game_sleep = false;  // P1 mode 1: hold the game thread's frame start (Reflex games)
+    bool rtss_osd = false;      // D4: limiter numbers in RTSS's on-screen display (when RTSS runs)
+    bool limiter_gpu = true;    // P1 mode 1: hold frame starts on GPU completion when the GPU is the limit
     int max_frame_latency = 0;  // P3: DXGI maximum frame latency, 0 = leave the game's
     bool d3d11_call_diagnostics = false;
     int vram_budget_mb = 0;     // M1: highest VRAM budget reported to the game, 0 = the real one
