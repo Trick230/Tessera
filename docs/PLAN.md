@@ -324,8 +324,7 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
    then mesh shaders, Vulkan graphics from SPIR-V, stripped DXBC bindings (`dcl_*`).
 1. Limiter: measure on real games (PresentMon head-to-head against RTSS, the NVIDIA limiter, Steam and
    Special K; `limiter_game_sleep` with Reflex, Anti-Lag 2, XeLL and with frame generation) before any
-   default changes. Not covered: frame generation groups not aligned to game frames, Reflex latency
-   markers.
+   default changes. Not covered: frame generation groups not aligned to game frames.
 2. U1 A/B in FF7R: base `ue_streaming` vs `ue_drs_off` vs `ue_rt_grow` (2 rounds), then `ue_pool_vram`,
    `ue_shaders_on_load`, `ue_load_limits`. Then decide whether `ue_streaming` and R1 become defaults for
    Unreal games (both measured as gains).
@@ -346,7 +345,9 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
 9. Deferred with reasons: mip-by-mip eviction (needs per-mip tile layout), LZ4 of evicted mips (decode on
    the bind would stall; needs predictive restore first), S2 `.upipelinecache` import, AGS (AMD), safe mode
    does not cover a crash in the IAT patch before the first device, Vulkan dynamic rendering / pipeline
-   libraries, Oodle per-thread scratch (measured, no gain).
+   libraries, Oodle per-thread scratch (measured, no gain), Reflex latency markers (frame generation pairing from
+   frame starts already gives 26.0 ms at fg120 in the simulator, the lost marker version 35.9; steering the
+   lead once per present group instead of per present measured worse, fg3x180 30.5 -> 45.7 ms).
 
 ---
 
