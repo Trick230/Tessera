@@ -151,12 +151,17 @@ fn directory(b: &[u8], count: u32, format: u32, base: u64, file_len: u64) -> Opt
         let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
         let path = std::str::from_utf8(&raw[..end]).ok()?;
         if flags & FILE_REMOVAL != 0 { continue; }
-        if offset.checked_add(size)? > file_len { return None; }
+        let encrypted = flags & FILE_ENCRYPTED != 0;
+        // The directory holds the plain size; an encrypted entry is stored as
+        // a 40-byte header plus the data padded to 16 bytes.
+        let stored = if encrypted { size.checked_add(15)? & !15 } else { size };
+        let stored = if encrypted { stored.checked_add(40)? } else { stored };
+        if offset.checked_add(stored)? > file_len { return None; }
         entries.push(Entry {
             path: path.strip_prefix("res://").unwrap_or(path).to_string(),
             offset,
             size,
-            encrypted: flags & FILE_ENCRYPTED != 0,
+            encrypted,
         });
     }
     Some(entries)
@@ -168,12 +173,13 @@ impl Pack {
         -> Option<std::borrow::Cow<'a, [u8]>> {
         if self.sparse { return None; }
         let start = usize::try_from(entry.offset).ok()?;
-        let end = start.checked_add(usize::try_from(entry.size).ok()?)?;
-        let bytes = data.get(start..end)?;
+        let size = usize::try_from(entry.size).ok()?;
         if !entry.encrypted {
-            return Some(bytes.into());
+            return Some(data.get(start..start.checked_add(size)?)?.into());
         }
-        decrypt(bytes, key?).map(|(plain, _)| plain.into())
+        // The block's own header gives its length; `size` is the plain size.
+        let (plain, _) = decrypt(data.get(start..)?, key?)?;
+        (plain.len() == size).then_some(plain.into())
     }
 
     pub(crate) fn find(&self, path: &str) -> Option<&Entry> {
@@ -246,10 +252,11 @@ fn probe_block(data: &[u8], start: usize) -> Option<(&[u8], bool)> {
         return Some((data.get(dir + 4..)?, true));
     }
     let Some(Opened::Pack(pack)) = open(data, start, None) else { return None };
-    // A block shorter than its 40-byte header plus one AES block proves nothing.
-    let entry = pack.entries.iter().filter(|e| e.encrypted && e.size >= 56).min_by_key(|e| e.size)?;
+    // The directory size is the plain size; decrypt reads the block's length
+    // from its header. An empty file has no data block to prove a key.
+    let entry = pack.entries.iter().filter(|e| e.encrypted && e.size >= 1).min_by_key(|e| e.size)?;
     let at = usize::try_from(entry.offset).ok()?;
-    Some((data.get(at..at.checked_add(usize::try_from(entry.size).ok()?)?)?, false))
+    Some((data.get(at..)?, false))
 }
 
 pub(crate) fn search_key(bytes: &[u8], probe: &[u8], directory: bool) -> Option<Key> {
@@ -351,18 +358,22 @@ pub(crate) fn graphics_apis(exe: &std::path::Path) -> Option<crate::pe::ApiSet> 
 pub(crate) fn cached_key(exe: &std::path::Path, pack: &[u8], start: usize) -> Option<Key> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
+    use std::sync::Arc;
     type Id = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
-    static KEYS: OnceLock<Mutex<HashMap<Id, Option<Key>>>> = OnceLock::new();
+    type Slot = Arc<Mutex<Option<Option<Key>>>>;
+    static KEYS: OnceLock<Mutex<HashMap<Id, Slot>>> = OnceLock::new();
     let meta = std::fs::metadata(exe).ok()?;
     let id = (exe.to_path_buf(), meta.len(), meta.modified().ok());
-    let keys = KEYS.get_or_init(Default::default);
-    if let Some(key) = keys.lock().ok()?.get(&id) {
-        return *key;
+    let slot = KEYS.get_or_init(Default::default).lock().ok()?.entry(id).or_default().clone();
+    // One search per executable at a time: other threads wait for its result.
+    let mut cached = slot.lock().ok()?;
+    if let Some(key) = *cached {
+        return key;
     }
     let key = map(exe).and_then(|exe_data| find_key(&exe_data, pack, start));
     // A miss is only remembered when the search could have found it.
     if key.is_some() || probe_block(pack, start).is_some() {
-        keys.lock().ok()?.insert(id, key);
+        *cached = Some(key);
     }
     key
 }
@@ -648,12 +659,13 @@ pub(crate) mod tests {
             let stored = if *encrypted { encrypted_block(key.unwrap(), bytes) } else { bytes.to_vec() };
             let ofs = (out.len() - base) as u64;
             out.extend(&stored);
+            // Like the engine's exporter: the directory holds the plain size.
             let mut name = format!("res://{path}").into_bytes();
             name.resize((name.len() + 3) & !3, 0);
             listing.extend((name.len() as u32).to_le_bytes());
             listing.extend(name);
             listing.extend(ofs.to_le_bytes());
-            listing.extend((stored.len() as u64).to_le_bytes());
+            listing.extend((bytes.len() as u64).to_le_bytes());
             listing.extend([0u8; 16]);
             listing.extend(u32::from(*encrypted).to_le_bytes());
         }
@@ -756,8 +768,13 @@ pub(crate) mod tests {
         // Files encrypted, directory plain: the smallest file proves the key.
         let files = pack(&[("big.gd", &[b'x'; 300], true), ("small.gd", b"pass\n", true)], Some(&key), false);
         let (probe, directory) = probe_block(&files, 0).unwrap();
-        assert!(!directory && probe.len() == 40 + 16);
+        assert!(!directory && u64_at(probe, 16) == Some(5));
         assert_eq!(search_key(&data, probe, directory), Some(key));
+        // The directory holds plain sizes; blocks are longer (header, padding).
+        let Some(Opened::Pack(pk)) = open(&files, 0, None) else { panic!() };
+        assert_eq!(pk.find("big.gd").unwrap().size, 300);
+        assert_eq!(&*pk.read(&files, pk.find("big.gd").unwrap(), Some(&key)).unwrap(), &[b'x'; 300][..]);
+        assert_eq!(&*pk.read(&files, pk.find("small.gd").unwrap(), Some(&key)).unwrap(), b"pass\n");
 
         let Some(Opened::Pack(pk)) = open(&p, start, Some(&key)) else { panic!() };
         let e = pk.find("secret.gd").unwrap();
