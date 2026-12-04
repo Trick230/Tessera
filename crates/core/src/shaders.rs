@@ -25,6 +25,8 @@ pub const STAGE_GS_SO: u16 = 6;
 pub const STAGE_ROOT_SIGNATURE: u16 = 7;
 pub const STAGE_MS: u16 = 8;
 pub const STAGE_AS: u16 = 9;
+/// DXIL library (ray tracing shaders and callable functions), D3D12.
+pub const STAGE_LIB: u16 = 10;
 
 pub const FLAG_DXBC: u16 = 0x1;
 pub const FLAG_DXIL: u16 = 0x2;

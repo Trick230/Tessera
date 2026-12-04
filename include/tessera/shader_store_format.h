@@ -30,6 +30,7 @@ enum TesseraShaderStage {
     TESSERA_STAGE_ROOT_SIGNATURE = 7,  // <scan base>.rs.tshd: serialized root signature found by a D3D12 scan
     TESSERA_STAGE_MS = 8,  // mesh shader (DXIL, D3D12)
     TESSERA_STAGE_AS = 9,  // amplification shader (DXIL, D3D12)
+    TESSERA_STAGE_LIB = 10,  // DXIL library: ray tracing shaders (D3D12, built as a collection)
 };
 
 // Bits in TesseraShaderEntry.flags and in `d` of SHADER session records.

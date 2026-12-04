@@ -7,12 +7,14 @@ $root = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot "paths.ps1")
 $dxc = Join-Path $root ".toolchain\$hostName\dxc\dxc.exe"
 if (-not (Test-Path $dxc)) { throw "DXC missing: run tools/toolchain.ps1 -AcceptLicense" }
-# name, file, entry, profile
+# name, file, entry (a define for libraries), profile
 $shaders = @(
     @("mesh_as", "mesh.hlsl", "as_main", "as_6_5"),
     @("mesh_ms_payload", "mesh.hlsl", "ms_payload", "ms_6_5"),
     @("mesh_ms_alone", "mesh.hlsl", "ms_alone", "ms_6_5"),
-    @("mesh_ps", "mesh.hlsl", "ps_main", "ps_6_5")
+    @("mesh_ps", "mesh.hlsl", "ps_main", "ps_6_5"),
+    @("rt_global", "raytracing.hlsl", "RT_GLOBAL", "lib_6_3"),
+    @("rt_local", "raytracing.hlsl", "RT_LOCAL", "lib_6_3")
 )
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "tessera-dxil"
 New-Item -ItemType Directory -Force $tmp | Out-Null
@@ -24,7 +26,8 @@ $out = New-Object Text.StringBuilder
 foreach ($s in $shaders) {
     $name, $file, $entry, $profile = $s
     $obj = Join-Path $tmp "$name.dxil"
-    & $dxc -nologo -T $profile -E $entry -Fo $obj (Join-Path $root "tests\shaders\$file")
+    $select = if ($profile -like "lib_*") { @("-D", $entry) } else { @("-E", $entry) }
+    & $dxc -nologo -T $profile @select -Fo $obj (Join-Path $root "tests\shaders\$file")
     if ($LASTEXITCODE) { throw "dxc failed: $name" }
     $bytes = [IO.File]::ReadAllBytes($obj)
     [void]$out.AppendLine("inline constexpr uint8_t $name[$($bytes.Length)] = {")
