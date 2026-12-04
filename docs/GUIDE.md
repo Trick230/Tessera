@@ -29,7 +29,7 @@ about 23% faster than MSVC `/O2`). No Visual Studio or system SDK is used.
 powershell -File tools/toolchain.ps1 -AcceptLicense   # Windows x64/ARM64 host, ~2.7 GB
 powershell -File build.ps1                            # app, D3D11/DXGI/Vulkan layers, warm-up, D3D12 recorder (x64 and x86)
 powershell -File build.ps1 -Test                      # also Rust unit tests and the x64/x86 smoke tests
-powershell -File build.ps1 -Quality                   # adds tessera_texcomp.exe (BC7/BC6H on the GPU, CPU fallback, FLIP)
+powershell -File build.ps1 -Quality                   # adds tessera_texcomp.exe (BC7/BC6H on the high-performance GPU, CPU fallback, FLIP)
 powershell -File build.ps1 -Vulkan                    # adds the Vulkan recording layer and tessera_vulkan_replay.exe
 ```
 
@@ -288,20 +288,30 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
   game vertex shader that feeds its inputs (a generated one for DXBC), with RGBA8 targets for float
   outputs and a 32-bit depth buffer; a vertex shader no pair used is built alone. A geometry shader is
   built with a game vertex shader that feeds its inputs (or a generated one), the topology of its input
-  primitive and depth only. A domain shader that writes the position is built with a hull shader of the
+  primitive and depth only; one the scan marks for stream output, or that writes no position, is built
+  with a stream output declaration of all its stream 0 outputs in one buffer and no rasterized stream. A domain shader that writes the position is built with a hull shader of the
   same domain and control point count whose outputs and patch constants feed it, the vertex shader (or a
   generated one) feeding that hull shader and patch topology. On a GPU with mesh shaders, a
   mesh shader is built alone or, when it reads a payload, with an amplification shader writing one of the
   same size. Domain and mesh shaders take the first pixel shader they feed (its targets as above); with
-  none, or when the driver refuses the pair, they are built depth only. Stream output, library and ray tracing shaders need a recording.
+  none, or when the driver refuses the pair, they are built depth only. On a GPU with ray tracing, a DXIL
+  library becomes a complete collection, so the driver compiles its shaders now: a hit group per closest
+  hit, any hit and intersection shader, the largest payload and attribute sizes its runtime data names,
+  recursion depth 1, and the game's root signatures (global, then global with a local one, the 16 most used
+  of each) until one is accepted; a library that declares its own configuration is tried alone first.
 - Vulkan: compute shaders become pipelines whose descriptor and push constant layout is read from the
   SPIR-V itself. Each fragment shader is paired with a vertex shader whose outputs feed its inputs (same
   location and type), else with a generated one; a vertex shader no pair used is built alone, depth only.
-  Graphics pipelines get the layout of both stages, vertex attributes packed in one binding, RGBA8 targets
-  for float outputs (32-bit integer formats otherwise), a 32-bit depth target, triangle lists and dynamic
-  viewport and scissor. They join the pipeline recording (or start one) and are replayed into the prepared
-  cache. Tessellation, geometry and mesh stages, and fragment shaders that read input attachments, need a
-  recording.
+  Each geometry shader (with its input primitive's topology), each tessellation evaluation shader with a
+  control shader of the same domain whose per-vertex and per-patch outputs feed it (patches of its output
+  vertex count) and each mesh shader (with a task shader writing a payload of the size it reads, when it
+  reads one) is fed the same way and takes the first fragment shader its outputs feed, else depth only.
+  Graphics pipelines get the layout of all their stages, vertex attributes packed in one binding, RGBA8
+  targets for float outputs (32-bit integer formats otherwise), the input attachments a fragment shader
+  reads (RGBA8, or 32-bit integer for integer subpass inputs), a 32-bit depth target, triangle lists and
+  dynamic viewport and scissor. Specialization constants keep their default values. They join the pipeline
+  recording (or start one) and are replayed into the prepared cache; mesh pipelines need a GPU with
+  `VK_EXT_mesh_shader`, which the replay enables only for them.
 
 The pipeline state is inferred, so a game that builds a shader with another state compiles it again. A
 recording is exact; **Play and verify cache** (Vulkan) counts how many of the game's pipelines hit.
@@ -372,6 +382,7 @@ and build trees cached. Its GPU is the Microsoft Basic Render Driver (no dedicat
 skips the VRAM checks there and the Vulkan parts are not built.
 
 The D3D12 warm-up test loads the toolchain's WARP (copied to `WARP\` next to it) for mesh shaders; with
-the system WARP and no mesh shader support it skips the mesh pipelines. Its DXIL shaders
+the system WARP and no mesh shader (or ray tracing) support it skips the mesh pipelines (or the ray
+tracing collections). Its DXIL shaders
 (`tests/shaders/*.hlsl`) are compiled ahead into `tests/dxil_shaders.h` by
 `powershell -File tools/dxil_shaders.ps1` (the toolchain's DXC); the build needs no DXC.
