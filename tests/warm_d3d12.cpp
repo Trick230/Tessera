@@ -9,7 +9,11 @@
 // device has mesh shaders (WARP from the toolchain, copied to WARP\ next to
 // the test), DXIL mesh pipelines too: an amplification shader with the mesh
 // shader reading its payload and the pixel shader it feeds, and a mesh shader
-// alone, depth only. Exit 0 pass, 77 no D3D12 device, anything else fail.
+// alone, depth only. A geometry shader without a position is built with stream
+// output. Where the device runs ray tracing, two DXIL libraries as
+// collections: one on the serialized game root signature, one needing the
+// serialized local root signature. Exit 0 pass, 77 no D3D12 device, anything
+// else fail.
 #define wmain tessera_warm_main
 #include "../src/warm/main.cpp"
 #undef wmain
@@ -82,6 +86,10 @@ int wmain() {
     const bool mesh = SUCCEEDED(device.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof options7)) &&
                       options7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
     if (!mesh) printf("warm d3d12: no mesh shaders on this device, mesh pipelines skipped\n");
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5{};
+    const bool rt = SUCCEEDED(device.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof options5)) &&
+                    options5.RaytracingTier != D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+    if (!rt) printf("warm d3d12: no ray tracing on this device, collections skipped\n");
     const char* vs_src =
         "cbuffer C : register(b0) { float4x4 m; };\n"
         "struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };\n"
@@ -105,6 +113,11 @@ int wmain() {
         "struct O { float4 p : SV_Position; };\n"
         "[maxvertexcount(3)] void main(triangle float3 w[3] : WORLDPOS, inout TriangleStream<O> s) {\n"
         "  for (int i = 0; i < 3; ++i) { O o; o.p = float4(w[i], 1); s.Append(o); } }";
+    // A geometry shader writing no position: stream output only.
+    const char* gs_so_src =
+        "struct O { float3 w : WORLDPOS; float id : PRIM; };\n"
+        "[maxvertexcount(3)] void main(triangle float3 w[3] : WORLDPOS, uint p : SV_PrimitiveID, inout TriangleStream<O> s) {\n"
+        "  for (int i = 0; i < 3; ++i) { O o; o.w = w[i] * 2; o.id = p; s.Append(o); } }";
     // Tessellation: a vertex shader feeding a tri-domain hull shader (3 control
     // points), and a domain shader that writes the position.
     const char* vs_hs_src = "float3 main(float3 p : POSITION) : CPOS { return p; }";
@@ -123,15 +136,17 @@ int wmain() {
         "[numthreads(1, 1, 1)] void main(uint i : SV_DispatchThreadID) { u[i] = t.SampleLevel(s, 0.5, 0); }";
     const char* game_root_src =
         "#define GAME \"RootFlags(0), CBV(b0), DescriptorTable(SRV(t0, space = 1, numDescriptors = 8), UAV(u0, numDescriptors = 4))\"\n";
+    const char* local_root_src = "#define LOCAL \"RootFlags(LOCAL_ROOT_SIGNATURE), RootConstants(num32BitConstants = 4, b1)\"\n";
     auto vs = compile(vs_src, "main", "vs_5_1"), ps = compile(ps_src, "main", "ps_5_1"),
          lonely = compile(lonely_src, "main", "ps_5_1"), cs = compile(cs_src, "main", "cs_5_1"),
          cs_own = compile(cs_own_src, "main", "cs_5_1"), cs_game = compile(cs_game_src, "main", "cs_5_1"),
          game_root = compile(game_root_src, "GAME", "rootsig_1_1"), vs_gs = compile(vs_gs_src, "main", "vs_5_1"),
          gs = compile(gs_src, "main", "gs_5_1"), vs_hs = compile(vs_hs_src, "main", "vs_5_1"),
          hs = compile(hs_src, "main", "hs_5_1"), ds = compile(ds_src, "main", "ds_5_1"),
-         cs_full = compile(cs_bare_src, "main", "cs_5_1");
+         cs_full = compile(cs_bare_src, "main", "cs_5_1"), gs_so = compile(gs_so_src, "main", "gs_5_1"),
+         local_root = compile(local_root_src, "LOCAL", "rootsig_1_1");
     if (!vs || !ps || !lonely || !cs || !cs_own || !cs_game || !game_root || !vs_gs || !gs || !vs_hs || !hs || !ds ||
-        !cs_full)
+        !cs_full || !gs_so || !local_root)
         return 2;
     Microsoft::WRL::ComPtr<ID3DBlob> cs_bare;
     if (FAILED(D3DStripShader(cs_full->GetBufferPointer(), cs_full->GetBufferSize(), D3DCOMPILER_STRIP_REFLECTION_DATA,
@@ -149,23 +164,26 @@ int wmain() {
                             {TESSERA_STAGE_CS, cs_own.Get()}, {TESSERA_STAGE_CS, cs_game.Get()},
                             {TESSERA_STAGE_GS, gs.Get()}, {TESSERA_STAGE_VS, vs_gs.Get()},
                             {TESSERA_STAGE_DS, ds.Get()}, {TESSERA_STAGE_HS, hs.Get()},
-                            {TESSERA_STAGE_VS, vs_hs.Get()}, {TESSERA_STAGE_CS, cs_bare.Get()}},
+                            {TESSERA_STAGE_VS, vs_hs.Get()}, {TESSERA_STAGE_CS, cs_bare.Get()},
+                            {TESSERA_STAGE_GS, gs_so.Get()}},
                      {{TESSERA_STAGE_PS, mesh_ps}, {TESSERA_STAGE_MS, mesh_ms_payload},
-                      {TESSERA_STAGE_MS, mesh_ms_alone}, {TESSERA_STAGE_AS, mesh_as}}) ||
-        !write_store(base + L".rs", {{TESSERA_STAGE_ROOT_SIGNATURE, game_root.Get()}}))
+                      {TESSERA_STAGE_MS, mesh_ms_alone}, {TESSERA_STAGE_AS, mesh_as},
+                      {TESSERA_STAGE_LIB, rt_global}, {TESSERA_STAGE_LIB, rt_local}}) ||
+        !write_store(base + L".rs", {{TESSERA_STAGE_ROOT_SIGNATURE, game_root.Get()},
+                                     {TESSERA_STAGE_ROOT_SIGNATURE, local_root.Get()}}))
         return 3;
     std::vector<uint8_t> store, index;
     if (!read_file(base + L".tshd", &store) || !read_file(base + L".tshi", &index)) return 4;
     const auto shaders = load_store(store, index);
-    if (shaders.size() != 16) return 5;
-    // The game's root signatures: cs_own's embedded one and the serialized GAME one.
+    if (shaders.size() != 19) return 5;
+    // The game's root signatures: cs_own's embedded one and the serialized GAME and LOCAL ones.
     {
         std::vector<uint8_t> rs_store, rs_index;
         if (!read_file(base + L".rs.tshd", &rs_store) || !read_file(base + L".rs.tshi", &rs_index)) return 11;
         d3d12_build::RootPool pool;
         pool.collect(device.dev.Get(), shaders, load_store(rs_store, rs_index));
-        if (pool.list.size() != 2) {
-            fprintf(stderr, "root signature pool: %zu, want 2\n", pool.list.size());
+        if (pool.list.size() != 3 || std::count_if(pool.list.begin(), pool.list.end(), [](auto& e) { return e.local; }) != 1) {
+            fprintf(stderr, "root signature pool: %zu, want 3 (one local)\n", pool.list.size());
             return 12;
         }
     }
@@ -175,11 +193,11 @@ int wmain() {
     if (!read_file(base + L".warp.twarm", &log)) return 7;
     std::unordered_set<uint64_t> pending;
     const auto results = outcomes(log, &pending);
-    // Without mesh shaders the four DXIL shaders are skipped.
-    const size_t want = mesh ? 16 : 12;
+    // Without mesh shaders the four DXIL mesh shaders are skipped, without ray tracing the two libraries.
+    const size_t want = 13 + (mesh ? 4 : 0) + (rt ? 2 : 0);
     size_t ok = 0;
     for (const auto& [hash, word] : results) ok += word == 'o';
-    if (ok != want || results.size() != 16 || !pending.empty()) {
+    if (ok != want || results.size() != 19 || !pending.empty()) {
         fwrite(log.data(), 1, log.size(), stderr);
         return 8;
     }
@@ -189,6 +207,6 @@ int wmain() {
     if (!read_file(base + L".warp.twarm", &again) || again.size() != log.size()) return 10;
     for (const wchar_t* suffix : {L".tshd", L".tshi", L".rs.tshd", L".rs.tshi", L".warp.twarm"})
         DeleteFileW((base + suffix).c_str());
-    printf("warm d3d12: %zu of %zu built\n", want, want);
+    printf("warm d3d12: %zu of %zu built\n", want, shaders.size());
     return 0;
 }
