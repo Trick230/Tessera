@@ -173,36 +173,68 @@ inline bool graphics_offsets(std::vector<uint8_t>& packet, GraphicsWire& wire, b
     return true;
 }
 // A graphics pipeline made from scanned modules without a recording (written
-// by crates/core/src/vulkan_synth.rs): vertex module and entry, fragment
-// module and entry (none: depth only), the layout, vertex attributes
-// (location, format) and colour formats by location (0: none). The rest of
-// the state is fixed by the replay.
+// by crates/core/src/vulkan_synth.rs): its stages (flag, module, entry), the
+// layout, vertex attributes (location, format), colour formats by location
+// and input attachment formats by index (0: none), then the topology and
+// patch control points. The rest of the state is fixed by the replay.
 inline constexpr uint32_t synth_packet = 3;  // 2 is device_packet
 struct SynthAttribute {
     uint32_t location;
     VkFormat format;
 };
+struct SynthStage {
+    VkShaderStageFlagBits flag;
+    std::vector<uint32_t> code;
+    std::string entry;
+};
 struct SynthGraphics {
-    std::vector<uint32_t> vertex, fragment;
-    std::string vertex_entry, fragment_entry;
+    std::vector<SynthStage> stages;
+    VkShaderStageFlags present = 0;
     Layout layout;
     std::vector<SynthAttribute> attributes;
-    std::vector<VkFormat> targets;
+    std::vector<VkFormat> targets, inputs;
+    uint32_t topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, points = 0;
 };
 static_assert(sizeof(SynthAttribute) == 8);
 
 inline bool decode_synth(std::span<const uint8_t> bytes, SynthGraphics& g) {
+    constexpr VkShaderStageFlags tessellation = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT
+        | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+    constexpr VkShaderStageFlags allowed = VK_SHADER_STAGE_VERTEX_BIT | tessellation | VK_SHADER_STAGE_GEOMETRY_BIT
+        | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
     Reader reader(bytes);
-    if (!reader.take<uint32_t>(g.vertex, word_limit) || g.vertex.size() < 5 || g.vertex[0] != spirv_magic
-        || !reader.take<char>(g.vertex_entry, entry_limit) || g.vertex_entry.empty()
-        || g.vertex_entry.find('\0') != std::string::npos
-        || !reader.take<uint32_t>(g.fragment, word_limit) || !reader.take<char>(g.fragment_entry, entry_limit)
-        || g.fragment_entry.find('\0') != std::string::npos
-        || !read_layout(reader, g.layout, false)
-        || !reader.take<SynthAttribute>(g.attributes, 32) || !reader.take<VkFormat>(g.targets, 8) || !reader.finished())
+    uint32_t count = 0;
+    if (!reader.value(count) || !count || count > 5) return false;
+    g.stages.resize(count);
+    for (auto& s : g.stages) {
+        uint32_t flag = 0;
+        if (!reader.value(flag) || !reader.take<uint32_t>(s.code, word_limit) || s.code.size() < 5
+            || s.code[0] != spirv_magic || !reader.take<char>(s.entry, entry_limit) || s.entry.empty()
+            || s.entry.find('\0') != std::string::npos)
+            return false;
+        if ((flag & (flag - 1)) || !(flag & allowed) || (g.present & flag)) return false;
+        g.present |= flag;
+        s.flag = static_cast<VkShaderStageFlagBits>(flag);
+    }
+    struct { uint32_t topology, points; } assembly{};
+    if (!read_layout(reader, g.layout, false) || !reader.take<SynthAttribute>(g.attributes, 32)
+        || !reader.take<VkFormat>(g.targets, 8) || !reader.take<VkFormat>(g.inputs, 8) || !reader.value(assembly)
+        || !reader.finished())
         return false;
-    if (!g.fragment.empty() && (g.fragment.size() < 5 || g.fragment[0] != spirv_magic || g.fragment_entry.empty()))
+    // A vertex shader or a mesh shader (with an optional task shader), not both;
+    // tessellation with both of its stages and patches.
+    const bool mesh = g.present & VK_SHADER_STAGE_MESH_BIT_EXT;
+    if (mesh == static_cast<bool>(g.present & VK_SHADER_STAGE_VERTEX_BIT)) return false;
+    if (mesh ? (g.present & (tessellation | VK_SHADER_STAGE_GEOMETRY_BIT)) || !g.attributes.empty()
+             : (g.present & VK_SHADER_STAGE_TASK_BIT_EXT) != 0)
         return false;
+    const bool tessellated = g.present & tessellation;
+    if (tessellated ? (g.present & tessellation) != tessellation || assembly.topology != VK_PRIMITIVE_TOPOLOGY_PATCH_LIST
+                          || !assembly.points || assembly.points > 32
+                    : assembly.topology > VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY)
+        return false;
+    g.topology = assembly.topology;
+    g.points = assembly.points;
     for (const auto& a : g.attributes)
         if (a.format < VK_FORMAT_R32_UINT || a.format > VK_FORMAT_R32G32B32A32_SFLOAT || a.location >= 32) return false;
     return true;
