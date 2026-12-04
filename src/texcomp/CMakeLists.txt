@@ -56,7 +56,7 @@ add_executable(tessera_texcomp main.cpp)
 target_include_directories(tessera_texcomp PRIVATE "${PROJECT_SOURCE_DIR}/include")
 target_include_directories(tessera_texcomp SYSTEM PRIVATE "${tessera_flip_SOURCE_DIR}/src/cpp")
 target_compile_options(tessera_texcomp PRIVATE /EHsc)
-target_link_libraries(tessera_texcomp PRIVATE DirectXTex d3d11)
+target_link_libraries(tessera_texcomp PRIVATE DirectXTex d3d11 dxgi)
 add_custom_command(TARGET tessera_texcomp POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${tessera_directxtex_SOURCE_DIR}/LICENSE"
           "$<TARGET_FILE_DIR:tessera_texcomp>/DirectXTex-LICENSE.txt"
