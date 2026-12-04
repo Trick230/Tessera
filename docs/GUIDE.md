@@ -99,20 +99,31 @@ focus, the primary monitor).
   for 600 frames after repeated 100 ms fence timeouts (loading screens). On D3D11 the frame's commands are
   also flushed before the present waits for its target, so the GPU works during that wait. The fence is
   freed with its swap chain. Needs D3D11.4 (Windows 10 1703) for D3D11; `limiter_gpu=0` turns it off.
-- `limiter_reflex=1` (off by default; D3D11 and D3D12 on NVIDIA, any limiter mode, also without `fps_limit`):
+- `limiter_reflex=1` (off by default; D3D11, D3D12 and Vulkan on NVIDIA, any limiter mode, also without `fps_limit`):
   for a game that does not use NVIDIA Reflex, the layer turns on the driver's Reflex low latency mode and boost
-  (`NvAPI_D3D_SetSleepMode` on the game's device, through the game's NVAPI or the driver's `nvapi64.dll`) and
-  calls `NvAPI_D3D_Sleep` at each frame start, right after the present and before the limiter's own hold. The
+  (`NvAPI_D3D_SetSleepMode` on the game's device, through the game's NVAPI or the driver's `nvapi64.dll` from
+  System32) and calls `NvAPI_D3D_Sleep` at each frame start, right after the present and before the limiter's
+  own hold. One swap chain sleeps at a time: the one the limiter paces, or another once it has not presented
+  for a second. The
   driver then keeps a GPU-bound game from queueing frames, so `limiter_gpu`'s hold is left out while it runs;
   the cap stays the limiter's (no Reflex interval). A game seen setting its own sleep mode or calling
   `NvAPI_D3D_Sleep` owns Reflex (on or off in its menu) and injection stops. The log shows `reflex: injected`,
-  `reflex: not available (...)` or `reflex: the game sets its own sleep mode`. Unmeasured: compare with
+  `reflex: not available (...)` or `reflex: the game sets its own sleep mode`. Only Reflex calls from modules in
+  the game's folder are seen: a game calling Reflex from a module elsewhere would sleep twice per frame, so
+  leave `limiter_reflex` off there.
+  Vulkan (Vulkan 1.1 instance or newer): when a device with swap chains offers `VK_NV_low_latency2` and the game does not
+  enable it itself, the layer adds it at device creation (with `VK_KHR_present_id` and timeline semaphores), creates swap chains with latency mode
+  on, calls `vkSetLatencySleepModeNV` (low latency + boost) and, at each frame start, `vkLatencySleepNV` and waits
+  on its semaphore (100 ms at most; three sleeps in a row that do not signal turn Reflex off for that device).
+  A swap chain the driver refuses with latency mode on is made again without it. A game that
+  enables the extension itself owns Reflex. If the device cannot be made with the additions, it is made again as
+  the game asked. The log shows `vulkan: device with ... reflex` and `vulkan: reflex injected`. Unmeasured: compare with
   `limiter_reflex=0` in `tools/global_test.ps1`.
 - Waits sleep on a high-resolution waitable timer and spin only for the last stretch, sized from the
   timer's measured wake-up lateness (97th percentile + 0.1 ms, between 0.2 and 4 ms). Between clock polls
   that stretch waits in a light state, about a microsecond at a time: `TPAUSE` on Intel CPUs with WAITPKG,
   `MWAITX` on AMD, `PAUSE` otherwise; it frees the core's other hardware thread and draws less power.
-- `limiter_vblank=1` (off by default; D3D11 and D3D12, limiter modes 0 and 1): on a fixed-refresh display with
+- `limiter_vblank=1` (off by default; D3D11, D3D12 and Vulkan, limiter modes 0 and 1): on a fixed-refresh display with
   V-Sync and the cap within 0.5% of the refresh rate (`fps_limit=59.94` on a 59.94 Hz display; 60 also
   locks), presents are locked to the display's vertical blanks, read from the scan line (D3DKMT). The interval
   becomes the refresh period and each present lands a lead before a blank (`limiter_vblank_lead_us`, default
@@ -120,20 +131,27 @@ focus, the primary monitor).
   so a frame neither waits most of a refresh in the queue nor misses its blank. A GPU tail after the present
   longer than the widest lead (three drains there in a row) ends the lock until the timing restarts. A missed blank leaves the
   V-Sync queue a refresh behind for good; seen through the swap chain's frame statistics, the next present
-  waits one more refresh so the queue drains. Without frame statistics (blit model windowed) it does not lock.
+  waits one more refresh so the queue drains. Without frame statistics (blit model windowed) it does not lock. Vulkan has no frame statistics: the
+  layer adds `VK_KHR_present_id` + `VK_KHR_present_wait` at device creation (Vulkan 1.1 instance, device that
+  offers both, game not turning them off), numbers the paced chain's presents (only reads the game's ids when
+  the game enables `VK_KHR_present_id` itself) and counts the ones not yet on
+  screen with `vkWaitForPresentKHR` without a timeout; FIFO present modes lock, mailbox does not (a per-present mode from
+  `VK_KHR_swapchain_maintenance1` counts). Without present wait only scan line sync works there. The log shows `vulkan: device with present wait`.
   Simulator (bench load, 59.94 Hz, V-Sync): latency 20.3 -> 13.8 ms mean, 30.0 -> 16.4 ms p99, missed
   blanks 0.26% -> 0.02%; with a GPU tail of 60-68% of a refresh, 26.4 -> 19.3 ms mean at the same 59.5 FPS
   (a tail of 80-88% unlocks and matches mode 1). Not used at a fraction of the refresh rate (72 on 144 Hz), where it measured worse.
   The log shows `limiter: vblank clock ok|unavailable`.
   Without V-Sync (the game presents with sync interval 0 and the present tears: tearing allowed in a
-  borderless window, or exclusive full screen), the same clock gives scan line sync instead: each present lands
+  borderless window covering its monitor, or exclusive full screen; Vulkan: immediate present mode in a window
+  covering its monitor; a smaller window is composed by the desktop and does not tear), the same clock gives scan line sync instead: each present lands
   at a fixed point of the refresh, `limiter_tearline_us` after the vertical blank starts (default 0; negative:
   before it, near the bottom of the picture), so the tear sits in the blank or at an edge instead of wandering
   over the picture, with no V-Sync queue. In mode 1 with `limiter_gpu` the layer waits for the GPU to finish
   the frame before that point (a flip happens only once the frame is done) and counts the GPU time in the
   frame's work, so the start hold leaves room for it. A frame not done by then is presented at once (one tear
   in the picture). Frames that do not fit a refresh (over a quarter of 32 late) end it until the timing
-  restarts. Simulator, 60 Hz, 1080p signal timing: frames with the tear in the picture 96% -> 4.5% at the
+  restarts. After a stutter the next targets go back to the refresh grid, so a few frames can be shorter than
+  the interval (simulator, 60 Hz: 78 in 40 s, all after stutters). Simulator, 60 Hz, 1080p signal timing: frames with the tear in the picture 96% -> 4.5% at the
   same latency (11.9 ms) and 0.08% missed intervals; 144 Hz: 95% -> 1.9%. Where the tear lands depends on
   the time from the present to the flip on each system: move it with `limiter_tearline_us`. The RTSS OSD
   shows `scan line` while it holds.
