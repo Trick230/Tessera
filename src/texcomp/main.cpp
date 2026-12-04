@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <windows.h>
 #include <d3d11.h>
+#include <dxgi1_6.h>
 
 #include <DirectXTex.h>
 #include <DirectXPackedVector.h>
@@ -133,9 +134,17 @@ ID3D11Device* gpu_device() {
         ID3D11Device* d = nullptr;
         if (g_cpu_only) return d;
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
-        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 3, D3D11_SDK_VERSION, &d,
-                                     nullptr, nullptr)))
+        // The high-performance GPU: on hybrid laptops adapter 0 is usually the iGPU.
+        IDXGIAdapter* adapter = nullptr;
+        IDXGIFactory6* f6 = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f6)))) {
+            f6->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter));
+            f6->Release();
+        }
+        const D3D_DRIVER_TYPE type = adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+        if (FAILED(D3D11CreateDevice(adapter, type, nullptr, 0, levels, 3, D3D11_SDK_VERSION, &d, nullptr, nullptr)))
             d = nullptr;
+        if (adapter) adapter->Release();
         return d;
     }();
     return device;
