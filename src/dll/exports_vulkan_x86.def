@@ -109,7 +109,7 @@ EXPORTS
     vkCreateDescriptorPool=stub_vkCreateDescriptorPool @107
     vkCreateDescriptorSetLayout=stub_vkCreateDescriptorSetLayout @108
     vkCreateDescriptorUpdateTemplate=stub_vkCreateDescriptorUpdateTemplate @109
-    vkCreateDevice=stub_vkCreateDevice @110
+    vkCreateDevice=_Tessera_vkCreateDevice@16 @110
     vkCreateDisplayModeKHR=stub_vkCreateDisplayModeKHR @111
     vkCreateDisplayPlaneSurfaceKHR=stub_vkCreateDisplayPlaneSurfaceKHR @112
     vkCreateEvent=stub_vkCreateEvent @113
@@ -119,7 +119,7 @@ EXPORTS
     vkCreateHeadlessSurfaceEXT=stub_vkCreateHeadlessSurfaceEXT @117
     vkCreateImage=stub_vkCreateImage @118
     vkCreateImageView=stub_vkCreateImageView @119
-    vkCreateInstance=stub_vkCreateInstance @120
+    vkCreateInstance=_Tessera_vkCreateInstance@12 @120
     vkCreatePipelineCache=stub_vkCreatePipelineCache @121
     vkCreatePipelineLayout=stub_vkCreatePipelineLayout @122
     vkCreatePrivateDataSlot=stub_vkCreatePrivateDataSlot @123
@@ -131,7 +131,7 @@ EXPORTS
     vkCreateSemaphore=stub_vkCreateSemaphore @129
     vkCreateShaderModule=stub_vkCreateShaderModule @130
     vkCreateSharedSwapchainsKHR=stub_vkCreateSharedSwapchainsKHR @131
-    vkCreateSwapchainKHR=stub_vkCreateSwapchainKHR @132
+    vkCreateSwapchainKHR=_Tessera_vkCreateSwapchainKHR@16 @132
     vkCreateWin32SurfaceKHR=stub_vkCreateWin32SurfaceKHR @133
     vkDestroyBuffer=stub_vkDestroyBuffer @134
     vkDestroyBufferView=stub_vkDestroyBufferView @135
@@ -157,7 +157,7 @@ EXPORTS
     vkDestroySemaphore=stub_vkDestroySemaphore @155
     vkDestroyShaderModule=stub_vkDestroyShaderModule @156
     vkDestroySurfaceKHR=stub_vkDestroySurfaceKHR @157
-    vkDestroySwapchainKHR=stub_vkDestroySwapchainKHR @158
+    vkDestroySwapchainKHR=_Tessera_vkDestroySwapchainKHR@16 @158
     vkDeviceWaitIdle=stub_vkDeviceWaitIdle @159
     vkEndCommandBuffer=stub_vkEndCommandBuffer @160
     vkEnumerateDeviceExtensionProperties=stub_vkEnumerateDeviceExtensionProperties @161

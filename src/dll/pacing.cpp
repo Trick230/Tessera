@@ -29,9 +29,10 @@ namespace {
 // {3b8e6d21-7c4f-4a95-9e0d-1f6a2c8b5e73}
 constexpr GUID kPacingGuid = {0x3b8e6d21, 0x7c4f, 0x4a95, {0x9e, 0x0d, 0x1f, 0x6a, 0x2c, 0x8b, 0x5e, 0x73}};
 
-// limiter_reflex: the one chain whose device runs with injected Reflex (its
-// presents call NvAPI_D3D_Sleep); cleared when that chain is destroyed.
+// limiter_reflex: the chain whose presents call NvAPI_D3D_Sleep on its
+// device (Reflex injected there); cleared when that chain is destroyed.
 std::atomic<IDXGISwapChain*> g_reflex_sc{nullptr};
+std::atomic<uint64_t> g_reflex_seen{0};  // GetTickCount64 of its last sleep
 
 struct ChainFence : IUnknown {
     std::atomic<IDXGISwapChain*> sc{nullptr};  // owner; null when the slot is free
@@ -205,6 +206,10 @@ DisplayInfo g_display[4];
 std::atomic<int> g_display_at{-1};
 std::atomic<bool> g_display_busy{false};
 std::atomic<int> g_display_count{0};
+// The paced window's client area covers its monitor (checked with the
+// display): only then can a windowed tearing present skip the compositor
+// (independent flip) and tear. True until a window was checked.
+std::atomic<bool> g_window_covers{true};
 std::atomic<int> g_auto_rate{0};
 
 DWORD mode_hz(const MONITORINFOEXW& mi) {
@@ -317,6 +322,14 @@ void display_update(HWND hwnd, bool full) {
         g_auto_rate.store(59000, std::memory_order_relaxed);
         logf("limiter: auto cap 59.000 fps (no monitor info yet)");
     }
+    RECT rc;
+    POINT tl{0, 0};
+    if (config().limiter_vblank && hwnd && mi.rcMonitor.right > mi.rcMonitor.left && GetClientRect(hwnd, &rc) &&
+        ClientToScreen(hwnd, &tl)) {
+        const bool covers = tl.x <= mi.rcMonitor.left && tl.y <= mi.rcMonitor.top &&
+                            tl.x + rc.right >= mi.rcMonitor.right && tl.y + rc.bottom >= mi.rcMonitor.bottom;
+        g_window_covers.store(covers, std::memory_order_relaxed);
+    }
     g_display_busy.store(false, std::memory_order_release);
 }
 
@@ -411,13 +424,28 @@ void pace_fg_prepare() {
     if (rate > 0) limiter::game_frame_start(rate, config().limiter_mode);
 }
 
-// Vulkan: no vblank clock (no frame statistics to see a missed blank).
-uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu) {
+// Vulkan: the vblank clock with the chain's own pending count (present
+// wait), when the layer could give it one.
+uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu, const VkPacing* vk) {
     track_display(chain, nullptr, nullptr);
     const int rate = cap_mhz();
+    if (rate <= 0) return 0;
     if (!gpu_feedback()) gpu = nullptr;
-    const uint32_t waited = rate > 0 ? limiter::before_present(chain, rate, config().limiter_mode, gpu) : 0;
-    if (rate > 0) osd_present(chain, waited);
+    limiter::VblankClock clock = g_vblank_clock;
+    const limiter::VblankClock* vb = nullptr;
+    if (config().limiter_vblank && vk && (vk->tearing || vk->pending)) {
+        limiter::set_vblank_lead(config().limiter_vblank_lead_us);
+        limiter::set_tearline(config().limiter_tearline_us);
+        clock.self = vk->self;
+        clock.pending = vk->pending;
+        // An immediate present tears only in a window covering its monitor
+        // (independent flip); else the compositor shows it at a blank.
+        clock.tearing = vk->tearing && g_window_covers.load(std::memory_order_relaxed);
+        if (vk->tearing && !clock.tearing) clock.pending = nullptr;  // composed: no queue it can see
+        vb = &clock;
+    }
+    const uint32_t waited = limiter::before_present(chain, rate, config().limiter_mode, gpu, vb);
+    osd_present(chain, waited);
     return waited;
 }
 
@@ -439,11 +467,13 @@ uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     if (config().limiter_vblank) {
         limiter::set_vblank_lead(config().limiter_vblank_lead_us);
         limiter::set_tearline(config().limiter_tearline_us);
-        // Without V-Sync a flip model present tears only with ALLOW_TEARING
-        // (else the compositor shows it at a blank); exclusive full screen always.
+        // Without V-Sync a flip model present tears only with ALLOW_TEARING in
+        // a window covering its monitor (independent flip; else the compositor
+        // shows it at a blank); exclusive full screen always.
         if (sync == 0) {
             BOOL fs = FALSE;
-            clock.tearing = (flags & DXGI_PRESENT_ALLOW_TEARING) || (SUCCEEDED(sc->GetFullscreenState(&fs, nullptr)) && fs);
+            clock.tearing = ((flags & DXGI_PRESENT_ALLOW_TEARING) && g_window_covers.load(std::memory_order_relaxed)) ||
+                            (SUCCEEDED(sc->GetFullscreenState(&fs, nullptr)) && fs);
         }
         vb = &clock;
     }
@@ -453,16 +483,25 @@ uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     return waited;
 }
 
-// limiter_reflex, at the frame start (after the present): the first chain
-// presenting on a device that takes it gets Reflex, once per chain; its
-// presents then sleep in the driver. True when this present did.
+// limiter_reflex, at the frame start (after the present): one chain at a
+// time sleeps in the driver; its device gets Reflex the first time. The
+// chain the limiter paces takes it over, and so does any chain once the
+// current one has been silent for a second (the same rule as the limiter's
+// primary, which also covers games without a cap). True when this present
+// slept.
 static bool reflex_frame_start(IDXGISwapChain* sc) {
     if (!config().limiter_reflex || reflex_game_owned()) return false;
+    const uint64_t now = GetTickCount64();
     IDXGISwapChain* cur = g_reflex_sc.load(std::memory_order_acquire);
-    ChainFence* f = cur && cur != sc ? nullptr : chain_of(sc);
+    if (cur != sc) {
+        const void* paced = limiter::primary();
+        const bool take = !cur || (paced == sc && paced != cur) ||
+                          now - g_reflex_seen.load(std::memory_order_relaxed) > 1000;
+        if (!take) return false;
+    }
+    ChainFence* f = chain_of(sc);
     if (!f) return false;
-    if (!cur) {
-        if (f->reflex_tried) return false;
+    if (!f->reflex_tried) {
         f->reflex_tried = true;
         IUnknown* dev = f->dev11;
         ID3D12Device* d12 = nullptr;
@@ -470,11 +509,11 @@ static bool reflex_frame_start(IDXGISwapChain* sc) {
             d12->Release();  // the queue holds it
             dev = d12;
         }
-        if (!dev || !reflex_inject(dev)) return false;
-        f->reflex_dev = dev;
-        IDXGISwapChain* none = nullptr;
-        if (!g_reflex_sc.compare_exchange_strong(none, sc)) return false;
+        if (dev && reflex_inject(dev)) f->reflex_dev = dev;
     }
+    if (!f->reflex_dev) return false;
+    if (cur != sc && !g_reflex_sc.compare_exchange_strong(cur, sc)) return false;
+    g_reflex_seen.store(now, std::memory_order_relaxed);
     reflex_sleep(f->reflex_dev);
     return true;
 }
