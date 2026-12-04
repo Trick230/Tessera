@@ -297,7 +297,7 @@ pub fn add_scanned_vulkan(exe: &Path) -> io::Result<u64> {
     let mut archive = zip::ZipArchive::new(File::open(&export)?).map_err(io::Error::other)?;
     let mut out = header.clone();
     let mut module = Vec::new();
-    // Vertex and fragment modules, paired once all are read.
+    // Graphics modules (vertex, tessellation, geometry, fragment, task, mesh), paired once all are read.
     let mut graphics = Vec::new();
     let mut graphics_bytes = 0usize;
     let mut full = false;
@@ -320,7 +320,7 @@ pub fn add_scanned_vulkan(exe: &Path) -> io::Result<u64> {
         // Graphics packets need the mixed format (a packet kind).
         if mixed && graphics_bytes + module.len() <= MAX_VULKAN / 2 {
             if let Some(code) = crate::vulkan_synth::words(&module).filter(|code| {
-                code.len() <= crate::vulkan_synth::WORD_LIMIT && crate::vulkan_synth::reflect_module(code).is_some_and(|m| m.entries.iter().any(|e| matches!(e.model, 0 | 4)))
+                code.len() <= crate::vulkan_synth::WORD_LIMIT && crate::vulkan_synth::reflect_module(code).is_some_and(|m| m.entries.iter().any(|e| matches!(e.model, 0..=4 | 5364 | 5365)))
             }) {
                 graphics_bytes += module.len();
                 graphics.push(code);

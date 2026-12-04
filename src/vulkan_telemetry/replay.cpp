@@ -46,6 +46,8 @@ struct Context {
     PFN_vkGetDeviceProcAddr get_device{};
     bool descriptor_indexing{};
     bool graphics{};
+    // Stages the device was created with (pipelines made from scanned modules).
+    bool tessellation{}, geometry{}, mesh{}, task{};
     VkPhysicalDeviceProperties selected{};
 
     ~Context() {
@@ -90,12 +92,27 @@ struct Context {
         const VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, chain, 0, 1, &queue, 0, nullptr,
             static_cast<uint32_t>(names.size()), names.data(), recorded.core ? &recorded.features : nullptr};
         if (make_device(physical, &info, nullptr, &device) != VK_SUCCESS) return false;
+        tessellation = recorded.core && recorded.features.tessellationShader;
+        geometry = recorded.core && recorded.features.geometryShader;
+        const bool mesh_extension = std::any_of(names.begin(), names.end(),
+            [](const char* n) { return !std::strcmp(n, VK_EXT_MESH_SHADER_EXTENSION_NAME); });
+        for (const auto& bytes : recorded.structs) {
+            const auto* base = reinterpret_cast<const VkBaseInStructure*>(bytes.data());
+            if (!mesh_extension || base->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT
+                || bytes.size() < sizeof(VkPhysicalDeviceMeshShaderFeaturesEXT)) continue;
+            const auto* features = reinterpret_cast<const VkPhysicalDeviceMeshShaderFeaturesEXT*>(bytes.data());
+            mesh = features->meshShader;
+            task = features->taskShader;
+        }
         fprintf(stderr, "replaying with the recorded Vulkan device state (%zu extension(s), %zu feature structure(s))\n",
             names.size(), recorded.structs.size());
         return true;
     }
 
-    bool initialize(const Header& header, const wchar_t* checkpoint, DeviceRecipe* recorded, bool automatic = false) {
+    // want_mesh: the recording has mesh pipelines made from scanned modules;
+    // a device made here then enables VK_EXT_mesh_shader when the GPU has it.
+    bool initialize(const Header& header, const wchar_t* checkpoint, DeviceRecipe* recorded, bool automatic = false,
+                    bool want_mesh = false) {
         loader = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!loader) return false;
         get_instance = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));
@@ -178,12 +195,40 @@ struct Context {
             query.pNext = &features11;
             features2(physical, &query);
         }
+        VkPhysicalDeviceMeshShaderFeaturesEXT mesh_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+        const char* mesh_name = VK_EXT_MESH_SHADER_EXTENSION_NAME;
+        bool add_mesh = false;
+        if (want_mesh && descriptor_indexing) {
+            const auto list = instance_fn<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
+            uint32_t extensions = 0;
+            std::vector<VkExtensionProperties> supported;
+            if (list && list(physical, nullptr, &extensions, nullptr) == VK_SUCCESS && extensions <= 4096) {
+                supported.resize(extensions);
+                if (list(physical, nullptr, &extensions, supported.data()) != VK_SUCCESS) supported.clear();
+            }
+            if (std::any_of(supported.begin(), supported.end(),
+                    [&](const VkExtensionProperties& p) { return !std::strcmp(p.extensionName, mesh_name); })) {
+                VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mesh_features};
+                features2(physical, &query);
+                // Only the two stages: the other mesh features change nothing the scan builds.
+                mesh_features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT, nullptr,
+                    mesh_features.taskShader, mesh_features.meshShader};
+                add_mesh = mesh_features.meshShader;
+                if (add_mesh) features12.pNext = &mesh_features;
+            }
+        }
         const VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             descriptor_indexing ? &features11 : nullptr, 0, 1, &queue, 0,
-            nullptr, 0, nullptr, &available};
+            nullptr, add_mesh ? 1u : 0u, add_mesh ? &mesh_name : nullptr, &available};
         // Features such as robustness change driver codegen and cache keys: replay the game's own set.
         if (recorded && create_recorded(physical, make_device, queue, *recorded)) descriptor_indexing = true;
         else if (recorded) fprintf(stderr, "the recorded Vulkan device state was rejected; replaying with all features\n");
+        if (!device) {
+            tessellation = available.tessellationShader;
+            geometry = available.geometryShader;
+            mesh = add_mesh;
+            task = add_mesh && mesh_features.taskShader;
+        }
         // A recording without a device (made from the shader scan) takes the selected one's identity.
         Header identity = header;
         if (automatic) {
@@ -298,51 +343,61 @@ VkResult replay(const Context& context, const Recipe& recipe) {
 }
 
 // A pipeline from scanned modules: one subpass with the colour targets the
-// fragment shader writes and a 32-bit depth target; triangle lists, back-face
+// fragment shader writes, the input attachments it reads and a 32-bit depth
+// target; the packet's topology (patches of its control points), back-face
 // culling, reversed-Z depth test and write, no blending, dynamic viewport and
-// scissor; attributes packed in binding 0.
+// scissor; attributes packed in binding 0. Stages the device lacks are not
+// built (VK_ERROR_FEATURE_NOT_PRESENT).
 VkResult replay_synth(const Context& context, const SynthGraphics& g) {
     if (!context.graphics) return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (((g.present & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT))
+            && !context.tessellation)
+        || ((g.present & VK_SHADER_STAGE_GEOMETRY_BIT) && !context.geometry)
+        || ((g.present & VK_SHADER_STAGE_MESH_BIT_EXT) && !context.mesh)
+        || ((g.present & VK_SHADER_STAGE_TASK_BIT_EXT) && !context.task))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     PipelineObjects objects{context, {}, {}, {}, {}};
     auto status = make_layout(context, objects, g.layout);
     if (status != VK_SUCCESS) return status;
     std::vector<VkAttachmentDescription> attachments;
-    std::vector<VkAttachmentReference> colors;
-    for (const VkFormat format : g.targets) {
+    auto attach = [&](VkFormat format, std::vector<VkAttachmentReference>& refs, VkImageLayout layout) {
         if (format == VK_FORMAT_UNDEFINED) {
-            colors.push_back({VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED});
-            continue;
+            refs.push_back({VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED});
+            return;
         }
-        colors.push_back({static_cast<uint32_t>(attachments.size()), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
-        attachments.push_back({0, format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
-            VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
-    }
+        refs.push_back({static_cast<uint32_t>(attachments.size()), layout});
+        attachments.push_back({0, format, VK_SAMPLE_COUNT_1_BIT, layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+            ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+            VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+            ? VK_IMAGE_LAYOUT_UNDEFINED : layout, layout});
+    };
+    std::vector<VkAttachmentReference> colors, inputs;
+    for (const VkFormat format : g.targets) attach(format, colors, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    for (const VkFormat format : g.inputs) attach(format, inputs, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     const VkAttachmentReference depth{static_cast<uint32_t>(attachments.size()),
         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     attachments.push_back({0, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR,
         VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL});
-    const VkSubpassDescription subpass{0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, nullptr,
-        static_cast<uint32_t>(colors.size()), colors.data(), nullptr, &depth, 0, nullptr};
+    const VkSubpassDescription subpass{0, VK_PIPELINE_BIND_POINT_GRAPHICS, static_cast<uint32_t>(inputs.size()),
+        inputs.data(), static_cast<uint32_t>(colors.size()), colors.data(), nullptr, &depth, 0, nullptr};
     const VkRenderPassCreateInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0,
         static_cast<uint32_t>(attachments.size()), attachments.data(), 1, &subpass, 0, nullptr};
     status = context.fn<PFN_vkCreateRenderPass>("vkCreateRenderPass")(context.device, &pass, nullptr, &objects.render_pass);
     if (status != VK_SUCCESS) return status;
     const auto make_shader = context.fn<PFN_vkCreateShaderModule>("vkCreateShaderModule");
-    const bool fragment = !g.fragment.empty();
-    objects.shaders.resize(fragment ? 2 : 1);
-    VkPipelineShaderStageCreateInfo stages[2]{};
-    const std::vector<uint32_t>* code[2] = {&g.vertex, &g.fragment};
-    const std::string* entry[2] = {&g.vertex_entry, &g.fragment_entry};
-    for (size_t i = 0; i < objects.shaders.size(); ++i) {
+    objects.shaders.resize(g.stages.size());
+    std::vector<VkPipelineShaderStageCreateInfo> stages(g.stages.size());
+    for (size_t i = 0; i < g.stages.size(); ++i) {
+        const auto& s = g.stages[i];
         const VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
-            code[i]->size() * sizeof(uint32_t), code[i]->data()};
+            s.code.size() * sizeof(uint32_t), s.code.data()};
         status = make_shader(context.device, &module, nullptr, &objects.shaders[i]);
         if (status != VK_SUCCESS) return status;
-        stages[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-            i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT, objects.shaders[i], entry[i]->c_str(), nullptr};
+        stages[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, s.flag, objects.shaders[i],
+            s.entry.c_str(), nullptr};
     }
+    const bool mesh = g.present & VK_SHADER_STAGE_MESH_BIT_EXT;
     std::vector<VkVertexInputAttributeDescription> attributes;
     uint32_t offset = 0;
     for (const auto& a : g.attributes) {
@@ -353,7 +408,9 @@ VkResult replay_synth(const Context& context, const SynthGraphics& g) {
     const VkPipelineVertexInputStateCreateInfo vertex_input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         nullptr, 0, attributes.empty() ? 0u : 1u, &binding, static_cast<uint32_t>(attributes.size()), attributes.data()};
     const VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-        nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+        nullptr, 0, static_cast<VkPrimitiveTopology>(g.topology), VK_FALSE};
+    const VkPipelineTessellationStateCreateInfo tessellation{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+        nullptr, 0, g.points};
     const VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0,
         1, nullptr, 1, nullptr};
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
@@ -375,9 +432,9 @@ VkResult replay_synth(const Context& context, const SynthGraphics& g) {
     const VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0,
         2, dynamic_states};
     const VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 0,
-        static_cast<uint32_t>(objects.shaders.size()), stages, &vertex_input, &assembly, nullptr, &viewport, &raster,
-        &samples, &depth_state, colors.empty() ? nullptr : &blend_state, &dynamic, objects.layout, objects.render_pass, 0,
-        VK_NULL_HANDLE, -1};
+        static_cast<uint32_t>(stages.size()), stages.data(), mesh ? nullptr : &vertex_input, mesh ? nullptr : &assembly,
+        g.points ? &tessellation : nullptr, &viewport, &raster, &samples, &depth_state,
+        colors.empty() ? nullptr : &blend_state, &dynamic, objects.layout, objects.render_pass, 0, VK_NULL_HANDLE, -1};
     return context.fn<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(
         context.device, context.cache, 1, &info, nullptr, &objects.pipeline);
 }
@@ -528,7 +585,23 @@ int run(const wchar_t* recording, const wchar_t* output, const wchar_t* checkpoi
     // Recordings made from the shader scan name no device: any GPU of the system replays them.
     static constexpr uint8_t no_uuid[VK_UUID_SIZE]{};
     const bool any_device = !header.vendor && !header.device && !std::memcmp(header.cache_uuid, no_uuid, VK_UUID_SIZE);
-    if (!context.initialize(header, checkpoint, has_device ? &recorded : nullptr, any_device)) {
+    // Mesh pipelines made from scanned modules (a synth packet whose first
+    // stage is a task or mesh shader) need VK_EXT_mesh_shader on a device made here.
+    bool want_mesh = false;
+    if (mixed && !has_device) {
+        uint32_t head[6]{};
+        for (uint64_t at = sizeof(header); !want_mesh && !_fseeki64(file, static_cast<int64_t>(at), SEEK_SET);) {
+            uint32_t size = 0;
+            if (fread(&size, 1, sizeof(size), file) != sizeof(size) || !size || size > packet_limit) break;
+            const size_t got = fread(head, 1, std::min<size_t>(size, sizeof(head)), file);
+            // kind, then the stage count and first stage flag, each written as {1, value}.
+            want_mesh = got == sizeof(head) && head[0] == synth_packet
+                && (head[4] == VK_SHADER_STAGE_TASK_BIT_EXT || head[4] == VK_SHADER_STAGE_MESH_BIT_EXT);
+            at += sizeof(size) + size;
+        }
+        if (_fseeki64(file, sizeof(header), SEEK_SET)) return 1;
+    }
+    if (!context.initialize(header, checkpoint, has_device ? &recorded : nullptr, any_device, want_mesh)) {
         fprintf(stderr, "cannot create a compatible Vulkan device or pipeline cache\n");
         return 1;
     }
