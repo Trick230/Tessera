@@ -136,15 +136,22 @@ int wmain() {
         "[numthreads(1, 1, 1)] void main(uint i : SV_DispatchThreadID) { u[i] = t.SampleLevel(s, 0.5, 0); }";
     const char* game_root_src =
         "#define GAME \"RootFlags(0), CBV(b0), DescriptorTable(SRV(t0, space = 1, numDescriptors = 8), UAV(u0, numDescriptors = 4))\"\n";
-    const char* local_root_src = "#define LOCAL \"RootFlags(LOCAL_ROOT_SIGNATURE), RootConstants(num32BitConstants = 4, b1)\"\n";
     auto vs = compile(vs_src, "main", "vs_5_1"), ps = compile(ps_src, "main", "ps_5_1"),
          lonely = compile(lonely_src, "main", "ps_5_1"), cs = compile(cs_src, "main", "cs_5_1"),
          cs_own = compile(cs_own_src, "main", "cs_5_1"), cs_game = compile(cs_game_src, "main", "cs_5_1"),
          game_root = compile(game_root_src, "GAME", "rootsig_1_1"), vs_gs = compile(vs_gs_src, "main", "vs_5_1"),
          gs = compile(gs_src, "main", "gs_5_1"), vs_hs = compile(vs_hs_src, "main", "vs_5_1"),
          hs = compile(hs_src, "main", "hs_5_1"), ds = compile(ds_src, "main", "ds_5_1"),
-         cs_full = compile(cs_bare_src, "main", "cs_5_1"), gs_so = compile(gs_so_src, "main", "gs_5_1"),
-         local_root = compile(local_root_src, "LOCAL", "rootsig_1_1");
+         cs_full = compile(cs_bare_src, "main", "cs_5_1"), gs_so = compile(gs_so_src, "main", "gs_5_1");
+    // A local root signature (fxc's rootsig profiles have no LOCAL flag): four root constants at b1.
+    Microsoft::WRL::ComPtr<ID3DBlob> local_root, local_errors;
+    {
+        D3D12_ROOT_PARAMETER1 constants{D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS};
+        constants.Constants = {1, 0, 4};
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{D3D_ROOT_SIGNATURE_VERSION_1_1};
+        desc.Desc_1_1 = {1, &constants, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE};
+        if (FAILED(D3D12SerializeVersionedRootSignature(&desc, &local_root, &local_errors))) local_root = nullptr;
+    }
     if (!vs || !ps || !lonely || !cs || !cs_own || !cs_game || !game_root || !vs_gs || !gs || !vs_hs || !hs || !ds ||
         !cs_full || !gs_so || !local_root)
         return 2;
