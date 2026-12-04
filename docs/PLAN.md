@@ -229,7 +229,7 @@ garbage collection, game logic spikes, DRM, the CPU side of traversal.
 Test games: a VRAM-heavy D3D11 game (phases 0–5) — FF7 Remake forced to D3D11 with `-dx11` so far;
 FF7 Remake (D3D12) in phase 6.
 
-### Status (2026-12-03)
+### Status (2026-12-04)
 
 Phases 0-5 were built side by side in D3D11 (the author asked to start the optimizations before the
 phase 0 gate was formally closed), with pipeline recording for D3D12 and Vulkan added after. Everything
@@ -248,14 +248,19 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   baker caches; recompiled games' embedded shaders and disk caches), bytecode exported per API. S5 `tessera_warm.exe` (watchdog that never kills,
   incremental warm-up, geometry shaders, pixel shaders paired with compatible game vertex shaders), S6,
   coverage meter, NVIDIA cache status and per-game cache clearing.
-- Pregame pipelines without a recording (2026-12-03, unmeasured on a real GPU): D3D12 builds every
+- Pregame pipelines without a recording (2026-12-04, unmeasured on a real GPU): D3D12 builds every
   scanned vertex, pixel, geometry, hull, domain, mesh, amplification and compute shader on several threads, with the game's root
   signatures (embedded or serialized in its files) or one made from the shader's bindings (declarations when reflection is stripped), pixel and geometry
   shaders paired with a linking game vertex shader, domain shaders with a linking hull shader of the same
-  domain and its vertex shader, domain and mesh shaders with a pixel shader they feed when one links.
+  domain and its vertex shader, domain and mesh shaders with a pixel shader they feed when one links;
+  geometry shaders with stream output (all stream 0 outputs, one buffer) and DXIL libraries as complete
+  ray tracing collections (hit groups, configs from the runtime data, game global and local root signatures).
   Vulkan: compute pipelines from the SPIR-V's own layout, and graphics pipelines pairing each fragment
-  shader with a vertex shader that feeds it (or a generated one; lone vertex shaders depth only), fixed
-  state; both join the recording replay (graphics replayed 3 of 3 on lavapipe with the validation layer).
+  shader with a vertex shader that feeds it (or a generated one; lone vertex shaders depth only), plus
+  geometry, tessellation (linking control shader, patches of its output vertices) and mesh (with the task
+  shader writing its payload) pipelines with the fragment shader they feed, fragment shaders reading input
+  attachments, specialization constants at their defaults; fixed state; all join the recording replay
+  (8 of 8 kinds replayed on lavapipe with the validation layer).
   D3D12 verified on WARP in the smoke test; whether inferred state hits the driver cache needs a game test.
 - Phase 3 (off by default): M3/M4/M5/M10 mip residency (tiled tier 2 only), M11 working-set meter (on),
   C3, deferred contexts, device replacement takeover, opt-in feature level 11_1 (`d3d11_prefer_11_1`).
@@ -276,7 +281,9 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
 - D3D12 games: the layer built as `dxgi.dll` (`tessera_dxgi.dll`) hooks swap chains from DXGI factories;
   limiter, P5/P6 and session recording only (not the phase 6 layer; no M1). Vulkan-only games: built as
   `vulkan-1.dll` (`tessera_vulkan.dll`), wraps `vkQueuePresentKHR`; limiter, P5 and session recording.
-  Same bench numbers on all three APIs (mean ~10.9 ms, p99 16.4 ms, 0 misses).
+  Same bench numbers on all three APIs (mean ~10.9 ms, p99 16.4 ms, 0 misses). Proxy exports checked
+  against Windows builds 20348 and 26100 (none missing; the Vulkan list equals the Khronos loader's
+  `vulkan-1.def`); exports a build lacks fail with an error code (x86 too, where the stack size is known).
 - Also (all off by default, simulated): GPU-completion hold when GPU-bound, fractional and automatic
   VRR caps, TPAUSE/MWAITX spin, vblank lock on fixed-refresh displays, RTSS OSD numbers, and the game
   thread's frame start held through its latency SDK (`limiter_game_sleep`: Reflex on D3D11/D3D12/Vulkan,
@@ -332,12 +339,10 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
 0. Shaders, towards a first session without compilation stutter: measure how many of a game's D3D12
    and Vulkan pipelines the pregame build hits (first-session frame times; **Play and verify cache**), per
    vendor, and which inferred state changes the driver's key (target and depth formats, input layout,
-   MSAA); build a few state variants only where measured to matter. Exact states from the game's files:
-   Unreal `.upipelinecache` (S2) and Unity variant collections. Still unbuilt without a recording: stream
-   output (SO declaration from the output signature), ray tracing libraries as collections, Vulkan
-   tessellation/geometry/mesh stages, fragment shaders reading input attachments (subpass inputs) and
-   specialization constants, OpenGL (GLSL) and D3D9 warm-up. A test
-   for mesh pipelines (needs DXIL test shaders); a Godot game with baked shaders and one with an encrypted
+   MSAA, stream output declarations, ray tracing payload and recursion depth, specialization constant
+   values); build a few state variants only where measured to matter. Exact states from the game's files:
+   Unreal `.upipelinecache` (S2) and Unity variant collections. Still unbuilt without a recording: OpenGL
+   (GLSL) and D3D9 warm-up, Vulkan ray tracing. A Godot game with baked shaders and one with an encrypted
    pack.
 1. Limiter: measure on real games (PresentMon head-to-head against RTSS, the NVIDIA limiter, Steam and
    Special K; `limiter_game_sleep` with Reflex, Anti-Lag 2, XeLL, their markers and with frame generation) before any
@@ -358,12 +363,10 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
    needs a hybrid CPU. Dedup for `DEFAULT` textures would need independent identities (copy-on-write).
 7. Phase 6, native D3D12 layer: proxy and installer with correct device/queue/Present/Agility handling;
    PSO and root signature capture and replay; then residency, C8 back-off, DXIL feedback and prediction.
-8. Smaller open items: export coverage of the dxgi/vulkan proxies on other Windows builds and a game test
-   on each API; high-performance
-   adapter pick in `tessera_texcomp` on hybrid laptops; ARM64 hosts and moving a build tree on Linux are
-   untested.
+8. Smaller open items: a game test of the dxgi/vulkan proxies on each API; ARM64 hosts and moving a build
+   tree on Linux are untested.
 9. Deferred with reasons: mip-by-mip eviction (needs per-mip tile layout), LZ4 of evicted mips (decode on
-   the bind would stall; needs predictive restore first), S2 `.upipelinecache` import, AGS (AMD), safe mode
+   the bind would stall; needs predictive restore first), AGS (AMD), safe mode
    does not cover a crash in the IAT patch before the first device, Vulkan dynamic rendering / pipeline
    libraries, Oodle per-thread scratch (measured, no gain), steering the lead from Reflex latency markers (markers are used only as a frame start when the game does not sleep; frame generation pairing from
    frame starts already gives 26.0 ms at fg120 in the simulator, the lost marker version 35.9; steering the
