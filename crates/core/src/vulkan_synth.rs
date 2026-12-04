@@ -123,6 +123,8 @@ pub struct Entry {
     pub modes: Vec<(u32, u32)>,
     /// Task payload bytes a mesh shader reads or a task shader writes (0: none).
     pub payload: u32,
+    /// Length of the per-vertex input arrays (a tessellation control shader's input patch size).
+    pub input_vertices: u32,
     /// An input or output this reflection cannot describe (a 64-bit or
     /// 16-bit vertex attribute, a struct, a component decoration).
     pub opaque: bool,
@@ -281,7 +283,7 @@ pub fn reflect_module(code: &[u32]) -> Option<Module> {
             let Some(&Type::Image { component, .. }) = types.get(&pointee) else { return None };
             let first = attachment_index.get(&id).copied().unwrap_or(0);
             let scalar = scalars.get(&component).map_or(0, |s| s.0);
-            for i in 0..count.min(8) { attachments.push((first + i, scalar)); }
+            for i in 0..count.min(8) { attachments.push((first.saturating_add(i), scalar)); }
         }
         bindings.push(Binding { set: s, binding: b, kind, count, runtime });
     }
@@ -327,7 +329,7 @@ pub fn reflect_module(code: &[u32]) -> Option<Module> {
     let entries = entries.into_iter().filter(|(_, _, name, _)| !name.is_empty() && name.len() <= ENTRY_LIMIT)
         .map(|(model, function, name, interface)| {
             let (mut inputs, mut outputs, mut opaque) = (Vec::new(), Vec::new(), false);
-            let (mut patch_inputs, mut patch_outputs, mut payload) = (Vec::new(), Vec::new(), 0);
+            let (mut patch_inputs, mut patch_outputs, mut payload, mut input_vertices) = (Vec::new(), Vec::new(), 0, 0);
             for &(pointer, id, class) in &variables {
                 if !interface.contains(&id) { continue; }
                 let Some(&Type::Pointer(mut pointee)) = types.get(&pointer) else { continue };
@@ -346,7 +348,11 @@ pub fn reflect_module(code: &[u32]) -> Option<Module> {
                 };
                 if arrayed {
                     match types.get(&pointee) {
-                        Some(&Type::Array(element, _)) | Some(&Type::RuntimeArray(element)) => pointee = element,
+                        Some(&Type::Array(element, length)) => {
+                            if class == 1 { input_vertices = constants.get(&length).copied().unwrap_or(0); }
+                            pointee = element;
+                        }
+                        Some(&Type::RuntimeArray(element)) => pointee = element,
                         _ => { opaque = true; continue; }
                     }
                 }
@@ -368,7 +374,7 @@ pub fn reflect_module(code: &[u32]) -> Option<Module> {
             }
             for list in [&mut inputs, &mut outputs, &mut patch_inputs, &mut patch_outputs] { list.sort_unstable(); }
             let modes = modes.get(&function).cloned().unwrap_or_default();
-            Entry { model, name, inputs, outputs, patch_inputs, patch_outputs, modes, payload, opaque }
+            Entry { model, name, inputs, outputs, patch_inputs, patch_outputs, modes, payload, input_vertices, opaque }
         })
         .collect();
     Some(Module { entries, bindings, push_constants, attachments })
@@ -730,6 +736,7 @@ pub fn graphics_packets(modules: &[Vec<u32>], mut emit: impl FnMut(Vec<u8>) -> b
     let mut memo: std::collections::HashMap<Vec<Slot>, Option<usize>> = std::collections::HashMap::new();
     let mut feeders: std::collections::HashMap<Vec<Slot>, Option<Vec<u32>>> = std::collections::HashMap::new();
     let mut fragment_memo: std::collections::HashMap<Vec<Slot>, Option<usize>> = std::collections::HashMap::new();
+    let mut pair_memo: std::collections::HashMap<Vec<Slot>, Option<usize>> = std::collections::HashMap::new();
     // The first vertex shader whose outputs feed `wanted`, memoised by those inputs.
     let mut vertex_for = |wanted: &[Slot]| -> Option<usize> {
         if memo.len() >= PAIR_LIMIT && !memo.contains_key(wanted) { return None; }
@@ -744,7 +751,14 @@ pub fn graphics_packets(modules: &[Vec<u32>], mut emit: impl FnMut(Vec<u8>) -> b
     for f in &fragments {
         let fe = entry(f);
         let fragment = (STAGE_FRAGMENT, &modules[f.module][..], fe.name.as_str());
-        let paired = vertex_for(&fe.inputs).and_then(|i| layout(&[vertices[i], *f]).map(|l| (i, l)));
+        // The first vertex shader that feeds it and whose bindings agree with its own
+        // (memoised by inputs, then checked for this fragment shader).
+        let found = if pair_memo.len() >= PAIR_LIMIT && !pair_memo.contains_key(&fe.inputs) { None } else {
+            *pair_memo.entry(fe.inputs.clone()).or_insert_with(|| vertices.iter().position(|v| {
+                links(&entry(v).outputs, &fe.inputs) && layout(&[*v, *f]).is_some()
+            }))
+        };
+        let paired = found.and_then(|i| layout(&[vertices[i], *f]).map(|l| (i, l)));
         if let Some((i, (bindings, push))) = paired {
             used[i] = true;
             let v = &vertices[i];
@@ -763,31 +777,39 @@ pub fn graphics_packets(modules: &[Vec<u32>], mut emit: impl FnMut(Vec<u8>) -> b
     // vertex shader must feed (None: mesh pipelines take no vertex shader).
     let mut build = |front: &[Stage], last: Stage, fed: Option<&[Slot]>, topology: u32, points: u32,
                      used: &mut Vec<bool>| -> bool {
-        let mut parts: Vec<Stage> = Vec::new();
-        let mut generated: Option<Vec<u32>> = None;
+        let fragment = fragment_for(&entry(&last).outputs).map(|i| fragments[i]);
+        // The linking game vertex shader, else a generated one (it binds nothing), when
+        // the stages' bindings disagree with the game's; each with the fragment shader,
+        // then depth only.
+        let candidate = fed.and_then(|wanted| vertex_for(wanted));
+        let fronts: Vec<Option<usize>> = match fed {
+            None => vec![None],
+            Some(_) => candidate.into_iter().map(Some).chain([None]).collect(),
+        };
+        let mut chosen = None;
         let mut vertex: Option<usize> = None;
-        if let Some(wanted) = fed {
-            vertex = vertex_for(wanted);
-            if vertex.is_none() {
-                match feeders.entry(wanted.to_vec()).or_insert_with(|| feeder(wanted)) {
-                    Some(code) => generated = Some(code.clone()),
-                    None => return true,
+        'search: for front_vertex in fronts {
+            let mut parts: Vec<Stage> = Vec::new();
+            if let Some(i) = front_vertex { parts.push(vertices[i]); }
+            parts.extend_from_slice(front);
+            parts.push(last);
+            for f in [fragment, None] {
+                let mut all = parts.clone();
+                all.extend(f);
+                if let Some(l) = layout(&all) {
+                    chosen = Some((all, f, l));
+                    vertex = front_vertex;
+                    break 'search;
                 }
+                if f.is_none() { break; }
             }
         }
-        if let Some(i) = vertex { parts.push(vertices[i]); }
-        parts.extend_from_slice(front);
-        parts.push(last);
-        let fragment = fragment_for(&entry(&last).outputs).map(|i| fragments[i]);
-        let mut chosen = None;
-        for f in [fragment, None] {
-            let mut all = parts.clone();
-            all.extend(f);
-            if let Some(l) = layout(&all) {
-                chosen = Some((all, f, l));
-                break;
+        let mut generated: Option<Vec<u32>> = None;
+        if let (Some(wanted), None, Some(_)) = (fed, vertex, &chosen) {
+            match feeders.entry(wanted.to_vec()).or_insert_with(|| feeder(wanted)) {
+                Some(code) => generated = Some(code.clone()),
+                None => return true,
             }
-            if f.is_none() { break; }
         }
         let Some((all, f, (bindings, push))) = chosen else { return true };
         if let Some(i) = vertex { used[i] = true; }
@@ -814,7 +836,13 @@ pub fn graphics_packets(modules: &[Vec<u32>], mut emit: impl FnMut(Vec<u8>) -> b
                 && links(&ce.outputs, &ee.inputs) && links(&ce.patch_outputs, &ee.patch_inputs)
         });
         let Some(&c) = control else { continue };
-        let points = entry(&c).modes.iter().find(|m| m.0 == 26).map_or(0, |m| m.1);
+        // The input patch size when the control shader declares one (GLSL sizes its
+        // inputs gl_MaxPatchVertices, 32), else its output vertices.
+        let ce = entry(&c);
+        let points = match ce.input_vertices {
+            n @ 1..=31 => n,
+            _ => ce.modes.iter().find(|m| m.0 == 26).map_or(0, |m| m.1),
+        };
         if !build(&[c], e, Some(&entry(&c).inputs), TOPOLOGY_PATCHES, points, &mut used) { return; }
     }
     let tasks = stages(5364);
@@ -1146,7 +1174,7 @@ mod tests {
         assert_eq!((flags_of(&g), words_of(&g), g.topology), (vec![STAGE_VERTEX, 0x8, STAGE_FRAGMENT],
             vec![vs.len(), gs.len(), fs.len()], 3));
         // Tessellation: the control shader of the same domain whose per-vertex and per-patch
-        // outputs cover the evaluation shader's inputs; patches of its output vertices.
+        // outputs cover the evaluation shader's inputs; patches of its input patch size.
         let tcs = stage(1, &[(26, 4)], &[(1, 0, true, false), (3, 0, true, false), (3, 5, false, true)], 0, false);
         let quads = stage(1, &[(26, 3), (24, 0)], &[(1, 0, true, false), (3, 0, true, false), (3, 5, false, true)], 0, false);
         let tes = stage(2, &[(22, 0)], &[(1, 0, true, false), (1, 5, false, true), (3, 2, false, false)], 0, false);
@@ -1154,7 +1182,7 @@ mod tests {
         assert_eq!(r.len(), 1);
         let t = read(&r[0]);
         assert_eq!((flags_of(&t), words_of(&t), t.topology, t.points),
-            (vec![STAGE_VERTEX, 0x2, 0x4], vec![vs.len(), tcs.len(), tes.len()], 10, 4));
+            (vec![STAGE_VERTEX, 0x2, 0x4], vec![vs.len(), tcs.len(), tes.len()], 10, 3)); // its input patch size
         assert!(t.targets.is_empty()); // nothing reads location 2: depth only
         // Mesh: with the task shader writing its payload; one reading a payload no task writes is left out.
         let task = stage(5364, &[], &[], 2, false);
