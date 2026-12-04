@@ -106,6 +106,7 @@ struct SigElem {
     std::string name;
     uint32_t index, sv, type, reg;
     uint8_t mask;
+    uint32_t stream = 0;  // OSG1/ISG1 only (geometry shader output streams)
 };
 
 // Parses ISGN/OSGN (24-byte elements) or ISG1/OSG1 (32-byte, with stream and
@@ -137,6 +138,7 @@ bool signature(const uint8_t* b, size_t n, const char* fourcc, const char* fourc
             const size_t len = strnlen(name, size - f[0]);
             if (len == size - f[0]) return false;
             out->push_back({std::string(name, len), f[1], f[2], f[3], f[4], e[20]});
+            if (v1) memcpy(&out->back().stream, d + 8 + k * stride, 4);
         }
         return true;
     }
