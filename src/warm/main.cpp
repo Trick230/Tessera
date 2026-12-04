@@ -106,10 +106,10 @@ struct SigElem {
     std::string name;
     uint32_t index, sv, type, reg;
     uint8_t mask;
-    uint32_t stream = 0;  // OSG1/ISG1 only (geometry shader output streams)
+    uint32_t stream = 0;  // OSG1/OSG5 only (geometry shader output streams)
 };
 
-// Parses ISGN/OSGN (24-byte elements) or ISG1/OSG1 (32-byte, with stream and
+// Parses ISGN/OSGN (24-byte elements), OSG5 (28-byte, with stream) or ISG1/OSG1 (32-byte, with stream and
 // min precision). Empty when the chunk is missing or malformed.
 bool signature(const uint8_t* b, size_t n, const char* fourcc, const char* fourcc1, std::vector<SigElem>* out) {
     if (n < 32 || memcmp(b, "DXBC", 4) != 0) return false;
@@ -122,12 +122,14 @@ bool signature(const uint8_t* b, size_t n, const char* fourcc, const char* fourc
         if (off + 8ull > n) return false;
         memcpy(&size, b + off + 4, 4);
         const bool v1 = memcmp(b + off, fourcc1, 4) == 0;
-        if (!v1 && memcmp(b + off, fourcc, 4) != 0) continue;
+        // OSG5: a DXBC geometry shader's outputs, with their stream (28-byte elements).
+        const bool v5 = !v1 && !memcmp(fourcc, "OSGN", 4) && !memcmp(b + off, "OSG5", 4);
+        if (!v1 && !v5 && memcmp(b + off, fourcc, 4) != 0) continue;
         const uint8_t* d = b + off + 8;
         if (off + 8ull + size > n || size < 8) return false;
         uint32_t count = 0;
         memcpy(&count, d, 4);
-        const size_t stride = v1 ? 32 : 24, base = v1 ? 4 : 0;
+        const size_t stride = v1 ? 32 : v5 ? 28 : 24, base = v1 || v5 ? 4 : 0;
         if (8 + count * stride > size) return false;
         for (uint32_t k = 0; k < count; ++k) {
             const uint8_t* e = d + 8 + k * stride + base;
@@ -138,7 +140,7 @@ bool signature(const uint8_t* b, size_t n, const char* fourcc, const char* fourc
             const size_t len = strnlen(name, size - f[0]);
             if (len == size - f[0]) return false;
             out->push_back({std::string(name, len), f[1], f[2], f[3], f[4], e[20]});
-            if (v1) memcpy(&out->back().stream, d + 8 + k * stride, 4);
+            if (v1 || v5) memcpy(&out->back().stream, d + 8 + k * stride, 4);
         }
         return true;
     }
