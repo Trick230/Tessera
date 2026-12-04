@@ -477,7 +477,8 @@ uint32_t payload_of(const Shader& s) {
 // and whether the library declares its own subobjects (configs, root
 // signatures, hit groups in HLSL).
 struct Library {
-    std::vector<std::wstring> closest, any, intersection;
+    // Export names with the attribute bytes they read (0 for intersection shaders).
+    std::vector<std::pair<std::wstring, uint32_t>> closest, any, intersection;
     uint32_t payload = 0, attributes = 0;
     bool entries = false, subobjects = false;
 };
@@ -527,7 +528,7 @@ bool library_of(const Shader& s, Library* out) {
         const size_t len = strnlen(name, strings.size() - f[1]);
         if (!len || len == strings.size() - f[1]) return false;
         std::wstring wide(name, name + len);
-        (kind == 8 ? out->intersection : kind == 9 ? out->any : out->closest).push_back(std::move(wide));
+        (kind == 8 ? out->intersection : kind == 9 ? out->any : out->closest).emplace_back(std::move(wide), f[6]);
     }
     return true;
 }
@@ -583,6 +584,8 @@ struct Builder {
     ID3D12Device* dev;
     Microsoft::WRL::ComPtr<ID3D12Device2> dev2;  // set when the device runs mesh shaders
     Microsoft::WRL::ComPtr<ID3D12Device5> dev5;  // set when the device runs ray tracing
+    std::mutex rt_lock;
+    std::pair<ID3D12RootSignature*, ID3D12RootSignature*> rt_roots{};  // global, local the last collection took
     const std::vector<Shader>& shaders;
     RootPool roots;
     std::vector<std::vector<SigElem>> inputs, outputs, patches;  // patches: patch constants (HS out, DS in)
@@ -836,18 +839,21 @@ struct Builder {
         // one buffer, as most games declare it; no rasterized stream.
         D3D12_SO_DECLARATION_ENTRY so[D3D12_SO_STREAM_COUNT * D3D12_SO_OUTPUT_COMPONENT_COUNT];
         UINT so_stride = 0;
-        const bool stream = gs && (gs->stage == TESSERA_STAGE_GS_SO || !positions(static_cast<uint32_t>(gs - shaders.data())));
+        // Without outputs (a geometry shader writing only UAVs) it is built depth only.
+        bool stream = gs && (gs->stage == TESSERA_STAGE_GS_SO || !positions(static_cast<uint32_t>(gs - shaders.data())));
         if (stream) {
             UINT count = 0;
             for (const SigElem& e : outputs[gs - shaders.data()]) {
                 const int c = components(e.mask);
-                if (!c || count == std::size(so)) continue;
+                if (!c || e.stream != 0 || count == std::size(so)) continue;
                 so[count++] = {0, e.name.c_str(), e.index, 0, static_cast<BYTE>(c), 0};
                 so_stride += static_cast<UINT>(c) * sizeof(uint32_t);
             }
-            if (!count) return E_INVALIDARG;
-            d.StreamOutput = {so, count, &so_stride, 1, D3D12_SO_NO_RASTERIZED_STREAM};
-            ps = nullptr;
+            stream = count != 0;
+            if (stream) {
+                d.StreamOutput = {so, count, &so_stride, 1, D3D12_SO_NO_RASTERIZED_STREAM};
+                ps = nullptr;
+            }
         }
         if (ps) {
             const auto& out = outputs[ps - shaders.data()];
@@ -930,12 +936,19 @@ struct Builder {
         std::vector<D3D12_HIT_GROUP_DESC> groups;
         std::vector<std::wstring> names;
         names.reserve(lib.closest.size() + lib.any.size() + lib.intersection.size());
-        auto group = [&](const std::wstring& shader, int kind) {
+        // Hit shaders reading the built-in triangle attributes (8 bytes) go in a
+        // triangle group; others in a procedural group with the first
+        // intersection shader (none: left out); intersection shaders alone.
+        const wchar_t* first_intersection = lib.intersection.empty() ? nullptr : lib.intersection[0].first.c_str();
+        auto group = [&](const std::pair<std::wstring, uint32_t>& shader, int kind) {
+            const bool procedural = kind == 2 || shader.second != 8;
+            if (procedural && !first_intersection) return;
             names.push_back(L"tessera_hit_" + std::to_wstring(names.size()));
-            D3D12_HIT_GROUP_DESC g{names.back().c_str(), kind == 2 ? D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE
+            D3D12_HIT_GROUP_DESC g{names.back().c_str(), procedural ? D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE
                                                                     : D3D12_HIT_GROUP_TYPE_TRIANGLES};
             (kind == 0 ? g.ClosestHitShaderImport : kind == 1 ? g.AnyHitShaderImport : g.IntersectionShaderImport) =
-                shader.c_str();
+                shader.first.c_str();
+            if (procedural) g.IntersectionShaderImport = first_intersection;
             groups.push_back(g);
         };
         for (const auto& x : lib.closest) group(x, 0);
@@ -962,6 +975,18 @@ struct Builder {
         };
         HRESULT hr = E_INVALIDARG;
         if (lib.subobjects && (hr = create(false, nullptr, nullptr)) != E_INVALIDARG) return hr;
+        // The root signatures the last library was accepted with, first.
+        std::pair<ID3D12RootSignature*, ID3D12RootSignature*> last;
+        {
+            std::lock_guard<std::mutex> g(rt_lock);
+            last = rt_roots;
+        }
+        auto accepted = [&](ID3D12RootSignature* g, ID3D12RootSignature* l) {
+            if (FAILED(hr)) return;
+            std::lock_guard<std::mutex> lock(rt_lock);
+            rt_roots = {g, l};
+        };
+        if ((last.first || last.second) && (hr = create(true, last.first, last.second)) != E_INVALIDARG) return hr;
         if ((hr = create(true, nullptr, nullptr)) != E_INVALIDARG) return hr;
         // Bounded: the most used root signatures of each kind.
         constexpr size_t most = 16;
@@ -971,10 +996,10 @@ struct Builder {
             if (to.size() < most + (e.local ? 0 : 1)) to.push_back(e.root.Get());
         }
         for (size_t i = 1; i < globals.size(); ++i)
-            if ((hr = create(true, globals[i], nullptr)) != E_INVALIDARG) return hr;
+            if ((hr = create(true, globals[i], nullptr)) != E_INVALIDARG) return accepted(globals[i], nullptr), hr;
         for (ID3D12RootSignature* l : locals)
             for (ID3D12RootSignature* g : globals)
-                if ((hr = create(true, g, l)) != E_INVALIDARG) return hr;
+                if ((hr = create(true, g, l)) != E_INVALIDARG) return accepted(g, l), hr;
         return hr;
     }
 

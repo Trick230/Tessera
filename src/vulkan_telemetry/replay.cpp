@@ -98,6 +98,13 @@ struct Context {
             [](const char* n) { return !std::strcmp(n, VK_EXT_MESH_SHADER_EXTENSION_NAME); });
         for (const auto& bytes : recorded.structs) {
             const auto* base = reinterpret_cast<const VkBaseInStructure*>(bytes.data());
+            // Core features given as VkPhysicalDeviceFeatures2 (pEnabledFeatures null).
+            if (base->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 && bytes.size() >= sizeof(VkPhysicalDeviceFeatures2)) {
+                const auto* features2 = reinterpret_cast<const VkPhysicalDeviceFeatures2*>(bytes.data());
+                tessellation = tessellation || features2->features.tessellationShader;
+                geometry = geometry || features2->features.geometryShader;
+                continue;
+            }
             if (!mesh_extension || base->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT
                 || bytes.size() < sizeof(VkPhysicalDeviceMeshShaderFeaturesEXT)) continue;
             const auto* features = reinterpret_cast<const VkPhysicalDeviceMeshShaderFeaturesEXT*>(bytes.data());
