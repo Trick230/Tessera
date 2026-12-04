@@ -65,6 +65,7 @@ struct Binding {
 struct Bindings {
     std::vector<Binding> list;
     bool resource_heap = false, sampler_heap = false, known = false;
+    bool stream_output = false;  // a geometry shader writing stream output
 };
 
 // PSVResourceType: 1 sampler, 2 CBV, 3-5 SRV, 6-9 UAV.
@@ -267,6 +268,7 @@ Microsoft::WRL::ComPtr<ID3DBlob> synthesize(const Bindings& b, bool graphics) {
     if (graphics) flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     if (b.resource_heap) flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
     if (b.sampler_heap) flags |= D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    if (b.stream_output) flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;
     desc.Desc_1_1.Flags = flags;
     Microsoft::WRL::ComPtr<ID3DBlob> blob, errors;
     if (FAILED(D3D12SerializeVersionedRootSignature(&desc, &blob, &errors))) return nullptr;
@@ -278,6 +280,7 @@ Bindings merged(const Bindings& a, const Bindings& b) {
     out.list.insert(out.list.end(), b.list.begin(), b.list.end());
     normalize(&out.list);
     out.resource_heap |= b.resource_heap;
+    out.stream_output |= b.stream_output;
     out.sampler_heap |= b.sampler_heap;
     out.known = a.known && b.known;
     return out;
@@ -291,8 +294,8 @@ uint64_t fnv(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
 
 uint64_t key_of(const Bindings& b, bool graphics) {
     uint64_t h = fnv(&graphics, 1);
-    const uint8_t heaps[2] = {b.resource_heap, b.sampler_heap};
-    h = fnv(heaps, 2, h);
+    const uint8_t heaps[3] = {b.resource_heap, b.sampler_heap, b.stream_output};
+    h = fnv(heaps, 3, h);
     for (const Binding& x : b.list) h = fnv(&x, sizeof x, h);
     return h;
 }
@@ -302,6 +305,7 @@ struct RootPool {
     struct Entry {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         uint32_t uses = 0;
+        bool local = false;  // D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE (ray tracing shader tables)
     };
     std::vector<Entry> list;
     std::mutex lock;
@@ -330,6 +334,11 @@ struct RootPool {
             Entry e;
             if (SUCCEEDED(dev->CreateRootSignature(0, blob.data(), blob.size(), IID_PPV_ARGS(&e.root)))) {
                 e.uses = uses;
+                // RTS0 header: version, parameters, offset, samplers, offset, flags.
+                const auto rts = part(blob.data(), blob.size(), "RTS0");
+                uint32_t flags = 0;
+                if (rts.size() >= 24) memcpy(&flags, rts.data() + 20, 4);
+                e.local = flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE;
                 list.push_back(std::move(e));
             }
         }
@@ -463,6 +472,66 @@ uint32_t payload_of(const Shader& s) {
     return size;
 }
 
+// What a DXIL library's runtime data (RDAT) says about its ray tracing
+// entry points: export names by kind, the largest payload and hit attributes,
+// and whether the library declares its own subobjects (configs, root
+// signatures, hit groups in HLSL).
+struct Library {
+    std::vector<std::wstring> closest, any, intersection;
+    uint32_t payload = 0, attributes = 0;
+    bool entries = false, subobjects = false;
+};
+
+bool library_of(const Shader& s, Library* out) {
+    const auto rdat = part(s.code, s.size, "RDAT");
+    auto u32 = [&](size_t at, uint32_t* v) {
+        if (at + 4 > rdat.size()) return false;
+        memcpy(v, rdat.data() + at, 4);
+        return true;
+    };
+    uint32_t version = 0, count = 0;
+    if (!u32(0, &version) || !u32(4, &count) || version != 0x10 || count > 64) return false;
+    std::span<const uint8_t> strings, functions;
+    uint32_t stride = 0, records = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t at = 0, type = 0, size = 0;
+        if (!u32(8 + 4ull * i, &at) || !u32(at, &type) || !u32(at + 4ull, &size) || at + 8ull + size > rdat.size())
+            return false;
+        const auto data = rdat.subspan(at + 8, size);
+        if (type == 1) strings = data;  // string buffer
+        if ((type == 4 || type == 6) && size >= 8) {  // function and subobject tables: count, stride, records
+            uint32_t n = 0;
+            memcpy(&n, data.data(), 4);
+            if (type == 6) out->subobjects = n != 0;
+            if (type == 4) {
+                records = n;
+                memcpy(&stride, data.data() + 4, 4);
+                functions = data.subspan(8);
+            }
+        }
+    }
+    // RuntimeDataFunctionInfo: Name, UnmangledName, Resources, FunctionDependencies,
+    // ShaderKind, PayloadSizeInBytes, AttributeSizeInBytes, ...
+    if (stride < 28 || static_cast<uint64_t>(records) * stride > functions.size()) return records == 0;
+    for (uint32_t r = 0; r < records; ++r) {
+        uint32_t f[7];
+        memcpy(f, functions.data() + static_cast<size_t>(r) * stride, sizeof f);
+        const uint32_t kind = f[4];
+        if (kind < 7 || kind > 12) continue;  // ray generation, intersection, any hit, closest hit, miss, callable
+        out->entries = true;
+        if (kind >= 8 && kind <= 11) out->payload = std::max(out->payload, kind == 8 ? 0u : f[5]);
+        if (kind >= 8 && kind <= 10) out->attributes = std::max(out->attributes, f[6]);
+        if (kind < 8 || kind > 10) continue;
+        if (f[1] >= strings.size()) return false;
+        const char* name = reinterpret_cast<const char*>(strings.data() + f[1]);
+        const size_t len = strnlen(name, strings.size() - f[1]);
+        if (!len || len == strings.size() - f[1]) return false;
+        std::wstring wide(name, name + len);
+        (kind == 8 ? out->intersection : kind == 9 ? out->any : out->closest).push_back(std::move(wide));
+    }
+    return true;
+}
+
 D3D12_PRIMITIVE_TOPOLOGY_TYPE mesh_topology(const Shader& s) {
     const auto psv = part(s.code, s.size, "PSV0");
     uint32_t info = 0;
@@ -503,7 +572,7 @@ void targets(const std::vector<SigElem>& outputs, D3D12_GRAPHICS_PIPELINE_STATE_
 }
 
 struct Job {
-    enum Kind : uint8_t { pair, vertex, geometry, tessellation, mesh, compute, skip } kind;
+    enum Kind : uint8_t { pair, vertex, geometry, tessellation, mesh, compute, library, skip } kind;
     uint32_t shader;           // index of the shader this job settles
     int32_t partner = -1;      // pair, geometry, tessellation: vertex shader index; -2: generated feeder
     int32_t hull = -1;         // tessellation: hull shader index; mesh: amplification shader index
@@ -513,6 +582,7 @@ struct Job {
 struct Builder {
     ID3D12Device* dev;
     Microsoft::WRL::ComPtr<ID3D12Device2> dev2;  // set when the device runs mesh shaders
+    Microsoft::WRL::ComPtr<ID3D12Device5> dev5;  // set when the device runs ray tracing
     const std::vector<Shader>& shaders;
     RootPool roots;
     std::vector<std::vector<SigElem>> inputs, outputs, patches;  // patches: patch constants (HS out, DS in)
@@ -628,7 +698,7 @@ struct Builder {
         for (uint32_t i = 0; i < n; ++i)
             if (shaders[i].stage == TESSERA_STAGE_VS) any_vertex.push_back(i);
         for (uint32_t i = 0; i < n; ++i) {
-            if (shaders[i].stage != TESSERA_STAGE_GS) continue;
+            if (shaders[i].stage != TESSERA_STAGE_GS && shaders[i].stage != TESSERA_STAGE_GS_SO) continue;
             const int32_t p = gs_topology(shaders[i]) == D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED
                                   ? -1 : partner(i, any_vertex, gs_partner_for);
             jobs.push_back({p == -1 ? Job::skip : Job::geometry, i, p});
@@ -701,6 +771,10 @@ struct Builder {
             }
             jobs.push_back(job);
         }
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5{};
+        if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof options5)) &&
+            options5.RaytracingTier != D3D12_RAYTRACING_TIER_NOT_SUPPORTED)
+            dev->QueryInterface(IID_PPV_ARGS(&dev5));
         for (uint32_t v = 0; v < n; ++v) {
             const uint16_t stage = shaders[v].stage;
             if (stage == TESSERA_STAGE_VS) {
@@ -709,10 +783,12 @@ struct Builder {
                 jobs.push_back({positions(v) ? Job::vertex : Job::skip, v});
             } else if (stage == TESSERA_STAGE_CS) {
                 jobs.push_back({Job::compute, v});
+            } else if (stage == TESSERA_STAGE_LIB) {
+                jobs.push_back({dev5 ? Job::library : Job::skip, v});
             } else if (stage == TESSERA_STAGE_HS || stage == TESSERA_STAGE_AS) {
                 jobs.push_back({Job::skip, v});  // unless a domain or mesh shader's job built it
-            } else if (stage != TESSERA_STAGE_PS && stage != TESSERA_STAGE_GS && stage != TESSERA_STAGE_DS &&
-                       stage != TESSERA_STAGE_MS) {
+            } else if (stage != TESSERA_STAGE_PS && stage != TESSERA_STAGE_GS && stage != TESSERA_STAGE_GS_SO &&
+                       stage != TESSERA_STAGE_DS && stage != TESSERA_STAGE_MS) {
                 jobs.push_back({Job::skip, v});  // libraries
             }
         }
@@ -755,6 +831,24 @@ struct Builder {
         d.PrimitiveTopologyType = hs ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH
                                 : gs ? gs_topology(*gs) : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         d.SampleDesc.Count = 1;
+        // A geometry shader marked for stream output, or one without a
+        // position (nothing to rasterize), writes every output of stream 0 to
+        // one buffer, as most games declare it; no rasterized stream.
+        D3D12_SO_DECLARATION_ENTRY so[D3D12_SO_STREAM_COUNT * D3D12_SO_OUTPUT_COMPONENT_COUNT];
+        UINT so_stride = 0;
+        const bool stream = gs && (gs->stage == TESSERA_STAGE_GS_SO || !positions(static_cast<uint32_t>(gs - shaders.data())));
+        if (stream) {
+            UINT count = 0;
+            for (const SigElem& e : outputs[gs - shaders.data()]) {
+                const int c = components(e.mask);
+                if (!c || count == std::size(so)) continue;
+                so[count++] = {0, e.name.c_str(), e.index, 0, static_cast<BYTE>(c), 0};
+                so_stride += static_cast<UINT>(c) * sizeof(uint32_t);
+            }
+            if (!count) return E_INVALIDARG;
+            d.StreamOutput = {so, count, &so_stride, 1, D3D12_SO_NO_RASTERIZED_STREAM};
+            ps = nullptr;
+        }
         if (ps) {
             const auto& out = outputs[ps - shaders.data()];
             targets(out, &d);
@@ -775,6 +869,7 @@ struct Builder {
         if (ps) b = merged(b, binds[ps - shaders.data()]);
         for (const Shader* s : {gs, hs, ds})
             if (s) b = merged(b, binds[s - shaders.data()]);
+        b.stream_output = stream;
         return roots.build(dev, b, true, create);
     }
 
@@ -820,6 +915,67 @@ struct Builder {
         if (as) b = merged(b, binds[as - shaders.data()]);
         if (ps) b = merged(b, binds[ps - shaders.data()]);
         return roots.build(dev, b, true, create);
+    }
+
+    // A DXIL library as a complete collection, so the driver compiles its
+    // ray tracing shaders now (an incomplete one would wait for the game's
+    // pipeline): a hit group per hit shader, the shader and pipeline configs
+    // its runtime data allows, and the game's root signatures until one is
+    // accepted (global, then global with a local one). A library declaring
+    // its own subobjects is tried alone first.
+    HRESULT library(const Shader& s) {
+        Library lib;
+        if (!library_of(s, &lib) || !lib.entries) return E_INVALIDARG;
+        D3D12_DXIL_LIBRARY_DESC code{{s.code, s.size}, 0, nullptr};
+        std::vector<D3D12_HIT_GROUP_DESC> groups;
+        std::vector<std::wstring> names;
+        names.reserve(lib.closest.size() + lib.any.size() + lib.intersection.size());
+        auto group = [&](const std::wstring& shader, int kind) {
+            names.push_back(L"tessera_hit_" + std::to_wstring(names.size()));
+            D3D12_HIT_GROUP_DESC g{names.back().c_str(), kind == 2 ? D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE
+                                                                    : D3D12_HIT_GROUP_TYPE_TRIANGLES};
+            (kind == 0 ? g.ClosestHitShaderImport : kind == 1 ? g.AnyHitShaderImport : g.IntersectionShaderImport) =
+                shader.c_str();
+            groups.push_back(g);
+        };
+        for (const auto& x : lib.closest) group(x, 0);
+        for (const auto& x : lib.any) group(x, 1);
+        for (const auto& x : lib.intersection) group(x, 2);
+        const D3D12_RAYTRACING_SHADER_CONFIG config{std::max(lib.payload, 4u),
+            std::clamp(lib.attributes, 8u, static_cast<uint32_t>(D3D12_RAYTRACING_MAX_ATTRIBUTE_SIZE_IN_BYTES))};
+        const D3D12_RAYTRACING_PIPELINE_CONFIG depth{1};
+        auto create = [&](bool configs, ID3D12RootSignature* global, ID3D12RootSignature* local) {
+            std::vector<D3D12_STATE_SUBOBJECT> sub;
+            sub.push_back({D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &code});
+            for (const auto& g : groups) sub.push_back({D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &g});
+            const D3D12_GLOBAL_ROOT_SIGNATURE g{global};
+            const D3D12_LOCAL_ROOT_SIGNATURE l{local};
+            if (configs) {
+                sub.push_back({D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &config});
+                sub.push_back({D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &depth});
+            }
+            if (global) sub.push_back({D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &g});
+            if (local) sub.push_back({D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE, &l});
+            const D3D12_STATE_OBJECT_DESC d{D3D12_STATE_OBJECT_TYPE_COLLECTION, static_cast<UINT>(sub.size()), sub.data()};
+            Microsoft::WRL::ComPtr<ID3D12StateObject> state;
+            return dev5->CreateStateObject(&d, IID_PPV_ARGS(&state));
+        };
+        HRESULT hr = E_INVALIDARG;
+        if (lib.subobjects && (hr = create(false, nullptr, nullptr)) != E_INVALIDARG) return hr;
+        if ((hr = create(true, nullptr, nullptr)) != E_INVALIDARG) return hr;
+        // Bounded: the most used root signatures of each kind.
+        constexpr size_t most = 16;
+        std::vector<ID3D12RootSignature*> globals{nullptr}, locals;
+        for (const auto& e : roots.list) {
+            auto& to = e.local ? locals : globals;
+            if (to.size() < most + (e.local ? 0 : 1)) to.push_back(e.root.Get());
+        }
+        for (size_t i = 1; i < globals.size(); ++i)
+            if ((hr = create(true, globals[i], nullptr)) != E_INVALIDARG) return hr;
+        for (ID3D12RootSignature* l : locals)
+            for (ID3D12RootSignature* g : globals)
+                if ((hr = create(true, g, l)) != E_INVALIDARG) return hr;
+        return hr;
     }
 
     // *with_pixel: the job built its pixel shader too (not depth only).
@@ -883,6 +1039,8 @@ struct Builder {
                 }
                 return roots.build(dev, binds[job.shader], false, create);
             }
+            case Job::library:
+                return library(s);
             default:
                 return S_FALSE;
         }
