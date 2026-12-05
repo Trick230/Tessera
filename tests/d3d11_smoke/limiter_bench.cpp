@@ -412,11 +412,15 @@ namespace {
 constexpr UINT kOsdW = 320, kOsdH = 180;
 
 bool osd_pixels_ok(const uint8_t* px, UINT pitch, const uint8_t outside[4]) {
-    const uint8_t* in = px + pitch * 10 + 4 * 10;  // inside the box (margin 8): background
+    // The box at margin 12 (1080p scale and below): its background 6 pixels
+    // in; its top left corner pixel, cut by the rounding, keeps the game's.
+    const uint8_t* in = px + pitch * 18 + 4 * 18;
+    const uint8_t* corner = px + pitch * 12 + 4 * 12;
     const uint8_t* out = px + pitch * (kOsdH - 2) + 4 * (kOsdW - 2);
-    std::printf("box pixel %u %u %u %u, outside %u %u %u %u\n", in[0], in[1], in[2], in[3], out[0], out[1], out[2],
-                out[3]);
-    return in[0] == 16 && in[1] == 16 && in[2] == 16 && in[3] == 255 && std::memcmp(out, outside, 4) == 0;
+    std::printf("box pixel %u %u %u %u, corner %u %u %u %u, outside %u %u %u %u\n", in[0], in[1], in[2], in[3],
+                corner[0], corner[1], corner[2], corner[3], out[0], out[1], out[2], out[3]);
+    return in[0] == 16 && in[1] == 17 && in[2] == 21 && in[3] == 255 && std::memcmp(out, outside, 4) == 0 &&
+           std::memcmp(corner, outside, 4) == 0;
 }
 
 // Saves the readback as a 24-bit BMP (RGBA rows), for a look at the box.

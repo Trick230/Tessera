@@ -57,5 +57,5 @@ foreach(layer tessera_d3d11 tessera_dxgi tessera_vulkan)
   target_compile_options(${layer} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/EHs-c- /GR- /Zi>)
   target_link_options(${layer} PRIVATE /DEBUG /OPT:REF /OPT:ICF)
   # winmm: timeBeginPeriod (P5). Only system libraries.
-  target_link_libraries(${layer} PRIVATE winmm)
+  target_link_libraries(${layer} PRIVATE winmm gdi32)
 endforeach()

@@ -1302,11 +1302,17 @@ static uint64_t vk_osd_draw(VkHandle queue, const VkPresentInfoKHR* info) {
                 VkImageBarrier bar{kStImageBarrier, nullptr, kAccessMemoryWrite, kAccessTransferWrite, kLayoutPresent,
                                    kLayoutTransferDst,
                                    UINT32_MAX, UINT32_MAX, c->image[idx], 1, 0, 1, 0, 1};
-                const VkBufferImageCopy region{0, 0, 0, 1, 0, 0, 1, b.x, b.y, 0,
-                                               static_cast<uint32_t>(b.w), static_cast<uint32_t>(b.h), 1};
+                // The box's rectangles (rounded corners stay the game's), rows b.w texels apart.
+                tessera::overlay::Rect rc[tessera::overlay::kMaxRects];
+                const int nr = tessera::overlay::rects(rc);
+                VkBufferImageCopy region[tessera::overlay::kMaxRects];
+                for (int i = 0; i < nr; ++i)
+                    region[i] = {(static_cast<uint64_t>(rc[i].y) * b.w + rc[i].x) * bpp,
+                                 static_cast<uint32_t>(b.w), 0, 1, 0, 0, 1, b.x + rc[i].x, b.y + rc[i].y, 0,
+                                 static_cast<uint32_t>(rc[i].w), static_cast<uint32_t>(rc[i].h), 1};
                 if (g_fn.reset_cmd(cb, 0) == kSuccess && g_fn.begin(cb, &bi) == kSuccess) {
                     g_fn.barrier(cb, kStageAll, kStageTransfer, 0, 0, nullptr, 0, nullptr, 1, &bar);
-                    g_fn.copy(cb, c->buf[src], c->image[idx], kLayoutTransferDst, 1, &region);
+                    g_fn.copy(cb, c->buf[src], c->image[idx], kLayoutTransferDst, static_cast<uint32_t>(nr), region);
                     bar.src_access = kAccessTransferWrite;
                     bar.dst_access = 0;
                     bar.old_layout = kLayoutTransferDst;
