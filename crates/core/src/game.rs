@@ -160,7 +160,7 @@ pub fn find_main_exe(root: &Path, hint: Option<&Path>) -> Option<PathBuf> {
         let size = e.metadata().map(|m| m.len()).unwrap_or(0);
         let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().to_ascii_lowercase();
         // Launchers are only picked when nothing else exists.
-        let score = if name.contains("launcher") {
+        let score = if name.contains("launcher") || name.contains("bootstrapper") {
             0
         } else if rel.contains("binaries\\win64") && !name.contains("-win64-") {
             3
