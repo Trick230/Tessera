@@ -86,6 +86,10 @@ pub fn analyze(entry: GameEntry) -> GameInfo {
         scan.imported = ApiSet::default();
         scan.referenced = apis;
     }
+    // A packed or encrypted Unreal executable hides its imports: its own log names the RHI.
+    if let (Engine::Unreal { .. }, Some(p), true) = (engine, exe.as_deref(), scan.all().is_empty()) {
+        scan.referenced = engine::unreal_logged_rhi(p);
+    }
     let install = exe
         .as_deref()
         .and_then(Path::parent)
