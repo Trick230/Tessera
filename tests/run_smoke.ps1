@@ -199,7 +199,7 @@ $env:TESSERA_DATA_DIR = $data
 & $exe --exports | Write-Host
 Check "proxy exports work by name and ordinal on cold and cached calls" ($LASTEXITCODE -eq 0)
 
-# M2 is off by default; the session check expects its priority flags.
+# M2 is off by default; the session check expects its priority flags (none on NVIDIA, where it stays off).
 $ini = Join-Path (Split-Path $exe) "tessera.ini"
 Set-Content -Path $ini -Value "[tessera]`nresidency=1" -Encoding ascii
 try {

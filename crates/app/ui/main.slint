@@ -1090,7 +1090,7 @@ component Detail inherits Rectangle {
                     if root.settings.d3d11: PropRow {
                         label: "Memory priority";
                         help: root.settings.priority-blocked
-                            ? "Can crash NVIDIA driver 621.14. Leave this off."
+                            ? "Not available on NVIDIA GPUs: it hangs or crashes the driver."
                             : "Gives render targets and large buffers higher priority when VRAM runs short.";
                         residency := Toggle {
                             checked: root.settings.residency;

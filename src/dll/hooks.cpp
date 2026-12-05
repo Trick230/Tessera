@@ -247,9 +247,14 @@ constexpr UINT kSharedMisc = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SH
 // M2: render targets, depth, UAVs and GPU buffers of the game go to maximum
 // eviction priority, so under VRAM pressure the OS pages out sampled
 // textures first. Shared, staging and dynamic resources are left alone.
-// Returns TESSERA_FLAG_PRIORITY when applied.
+// Returns TESSERA_FLAG_PRIORITY when applied. Never on NVIDIA: there
+// SetEvictionPriority hangs or crashes the driver (FF7R: 7 of 7 runs on 621.14,
+// again on 621.40, 2026-12-05).
+std::atomic<bool> g_priority_unsafe{false};
+
 uint32_t raise_priority(ID3D11Resource* res, D3D11_USAGE usage, UINT misc, bool target) {
-    if (!config().residency || !target || (misc & kSharedMisc)) return 0;
+    if (!config().residency || g_priority_unsafe.load(std::memory_order_relaxed) || !target || (misc & kSharedMisc))
+        return 0;
     if (usage != D3D11_USAGE_DEFAULT && usage != D3D11_USAGE_IMMUTABLE) return 0;
     res->SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
     return TESSERA_FLAG_PRIORITY;
@@ -734,6 +739,22 @@ void on_device(ID3D11Device* dev, UINT create_flags) {
 
     const bool ok = vt_hook(g_create_buffer, dev) && vt_hook(g_create_tex2d, dev) && vt_hook(g_create_srv, dev);
     logf("device fl 0x%x flags 0x%x tiled tier %u, device hooks %s", r.a, create_flags, r.b, ok ? "ok" : "FAILED");
+    if (config().residency && !g_priority_unsafe.load(std::memory_order_relaxed)) {
+        IDXGIDevice* dxgi = nullptr;
+        IDXGIAdapter* adapter = nullptr;
+        DXGI_ADAPTER_DESC ad = {};
+        if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dxgi)))) {
+            if (SUCCEEDED(dxgi->GetAdapter(&adapter))) {
+                adapter->GetDesc(&ad);
+                adapter->Release();
+            }
+            dxgi->Release();
+        }
+        if (ad.VendorId == 0x10DE) {
+            g_priority_unsafe.store(true, std::memory_order_relaxed);
+            logf("residency: off on NVIDIA (SetEvictionPriority hangs or crashes the driver)");
+        }
+    }
     memory_on_device(dev);
     workset_on_device(dev);
     rtpool_on_device(dev, ok);
