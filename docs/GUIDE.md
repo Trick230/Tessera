@@ -232,10 +232,10 @@ administrator rights, PresentMon's display times (`MsBetweenDisplayChange`) are 
 
 ### On-screen display (`osd`)
 
-`osd=1` (off by default) shows the frame rate, the frame time and a graph of the recent frame times (one pixel
-each; spikes over twice the average in orange, the area under the line filled) in a small dark box with rounded
-corners in a corner of the game. It works on D3D11, D3D12 and
-Vulkan, on the game's main swap chain only, and with or without an FPS limit.
+`osd=1` (off by default) shows the frame rate, the frame time and a graph of the recent frame times, taken
+when each frame leaves for the screen, after the limiter's wait (one pixel each; spikes over twice the average in
+orange, the area under the line filled) in a small dark box with rounded corners in a corner of the game. It
+works on D3D11, D3D12 and Vulkan, on the game's main swap chain only, and with or without an FPS limit.
 
 - `osd_key` (default `shift+f12`) shows or hides it while the game window has focus: `shift`, `ctrl` and
   `alt` joined with `+` to one key (`f1`-`f24`, `a`-`z`, `0`-`9`, `insert`, `home`, `end`, `pageup`,

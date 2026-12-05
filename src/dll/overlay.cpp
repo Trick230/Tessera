@@ -352,7 +352,7 @@ bool hotkey_pressed() {
 }
 }  // namespace
 
-bool frame(int width, int height, Box& box) {
+void present_mark() {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     if (!g_freq) {
@@ -372,6 +372,17 @@ bool frame(int width, int height, Box& box) {
         }
     }
     g_last = now.QuadPart;
+}
+
+bool frame(int width, int height, Box& box) {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (!g_freq) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        g_freq = f.QuadPart;
+        g_text_at = now.QuadPart;
+    }
     const int64_t since = now.QuadPart - g_text_at;
     if (since >= g_freq / 2) {
         if (g_text_frames > 0) {
