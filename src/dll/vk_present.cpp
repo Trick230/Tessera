@@ -578,11 +578,12 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
     ++t_depth;
     // D6: the box goes into the image before the limiter's wait; the present
     // then waits for our copy instead of the game's semaphores.
-    const uint64_t osd_sem =
-        tessera::config().osd && tessera::pacing_main_chain(chain) ? vk_osd_draw(queue, info) : 0;
+    const bool osd = tessera::config().osd && tessera::pacing_main_chain(chain);
+    const uint64_t osd_sem = osd ? vk_osd_draw(queue, info) : 0;
     AcquireSRWLockExclusive(&g_ring_lock);
     const uint32_t waited = tessera::pace_before_present_any(chain, ring_for(queue), vc ? &vp : nullptr);
     ReleaseSRWLockExclusive(&g_ring_lock);
+    if (osd) tessera::overlay::present_mark();  // the frame time as presented, after the limiter
     const bool traced = tessera::pacing_trace_chain(chain);
     tessera::session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed), fflags, traced);
     // Present ids for present wait: the game's when it gives them, else ours

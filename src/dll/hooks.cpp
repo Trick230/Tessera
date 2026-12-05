@@ -560,9 +560,11 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags
     }
     using F = decltype(&hk_Present);
     bool traced = false;
-    if (frame && config().osd && pacing_main_chain(self)) overlay_present_dxgi(self);
+    const bool osd = frame && config().osd && pacing_main_chain(self);
+    if (osd) overlay_present_dxgi(self);
     if (frame) {
         const uint32_t waited = pace_before_present(self, sync, flags);
+        if (osd) overlay::present_mark();  // the frame time as presented, after the limiter
         traced = pacing_trace_chain(self);
         pacing_trace_gpu(self, session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed), frame_flags(sync, flags), traced));
     }
@@ -598,9 +600,11 @@ HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* self, UINT sync, UINT fla
     }
     using F = decltype(&hk_Present1);
     bool traced = false;
-    if (frame && config().osd && pacing_main_chain(self)) overlay_present_dxgi(self);
+    const bool osd = frame && config().osd && pacing_main_chain(self);
+    if (osd) overlay_present_dxgi(self);
     if (frame) {
         const uint32_t waited = pace_before_present(self, sync, flags);
+        if (osd) overlay::present_mark();  // the frame time as presented, after the limiter
         traced = pacing_trace_chain(self);
         pacing_trace_gpu(self, session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed), frame_flags(sync, flags), traced));
     }

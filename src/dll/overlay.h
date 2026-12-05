@@ -22,12 +22,18 @@ struct Rect {
     int x, y, w, h;  // inside the box
 };
 
-// Once per present of the main chain, before drawing: takes the frame
-// time, polls the toggle key. True when the box is to be drawn this frame
-// on a `width` x `height` back buffer (`box` filled; it fits inside). The
-// picture is redone at most 60 times a second (the graph scrolls; text and
-// scale twice a second); in between the last one is copied again.
+// Once per present of the main chain, before drawing: polls the toggle
+// key and takes in the frame times present_mark() saw. True when the box is
+// to be drawn this frame on a `width` x `height` back buffer (`box` filled;
+// it fits inside). The picture is redone at most 60 times a second (the
+// graph scrolls; text and scale twice a second); in between the last one is
+// copied again.
 bool frame(int width, int height, Box& box);
+
+// Right before the real present, after the limiter's wait: takes the frame
+// time there, as the frames leave (the box drawn before the wait shows the
+// frames up to the previous one).
+void present_mark();
 
 // Changes whenever the picture does (never 0): write() it again only then.
 uint32_t version();
