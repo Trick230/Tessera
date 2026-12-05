@@ -28,10 +28,8 @@ impl Facts {
         static HYBRID: OnceLock<bool> = OnceLock::new();
         Self {
             tier,
-            priority_blocked: gpus.iter().any(|gpu| {
-                gpu.vendor == driver::Vendor::Nvidia
-                    && matches!(gpu.driver_version.as_str(), "32.0.16.2114" | "621.14")
-            }),
+            // The layer never applies it on NVIDIA (driver hangs and crashes).
+            priority_blocked: gpus.iter().any(|gpu| gpu.vendor == driver::Vendor::Nvidia),
             hybrid: *HYBRID.get_or_init(has_hybrid_cpu),
             trace: streams::has_trace(exe),
             compressor: crate::app_dir().join(quality::TEXCOMP_EXE).is_file(),

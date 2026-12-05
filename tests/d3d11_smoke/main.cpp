@@ -453,7 +453,21 @@ int verify(const wchar_t* dir, int fps) {
     // textures. C3: everything here is created by the exe, nothing foreign.
     std::printf("priority buffers %d tex %d, foreign %d, paced frames %zu\n", prio_buffers, prio_tex, foreign,
                 paced.size());
-    if (prio_buffers < 5 || prio_tex != 1 || foreign != 0) return fail("residency / module flags");
+    // M2 never applies on NVIDIA (SetEvictionPriority hangs the driver there).
+    UINT vendor = 0;
+    {
+        IDXGIFactory1* fac = nullptr;
+        IDXGIAdapter1* ad = nullptr;
+        DXGI_ADAPTER_DESC1 desc = {};
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) {
+            if (SUCCEEDED(fac->EnumAdapters1(0, &ad))) ad->GetDesc1(&desc), ad->Release();
+            fac->Release();
+        }
+        vendor = desc.VendorId;
+    }
+    const bool m2 = vendor != 0x10DE;
+    if ((m2 ? prio_buffers < 5 || prio_tex != 1 : prio_buffers || prio_tex) || foreign != 0)
+        return fail("residency / module flags");
     std::printf("vram samples %d, budget %u MB, usage %u MB, cap %u MB\n", vram, budget_mb, usage_mb, cap_mb);
     if (vram < 1 || budget_mb == 0) return fail("no VRAM budget samples");
     if (fps > 0 && cap_mb != 2048) return fail("budget cap not in the log");
