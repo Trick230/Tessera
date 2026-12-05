@@ -189,6 +189,10 @@ focus, the primary monitor).
 - `limiter_mode=0` waits just before the present: steady, up to one interval of added latency.
 - `limiter_mode=2` waits only at the frame start: lowest latency, uneven cadence.
 
+The app's Settings tab sets these keys for an installed game: Limiter mode, Follow the GPU (`limiter_gpu`), Hold
+the game thread (`limiter_game_sleep`), Lock to refresh (`limiter_vblank`, with its lead and tear line), NVIDIA
+Reflex (`limiter_reflex`) and Limiter in RTSS overlay (`rtss_osd`); most show only while an FPS limit is set.
+
 When the limiter is on it is in charge: it never yields to Reflex, NVAPI or Vulkan low-latency modes,
 frame generation (Smooth Motion, XeSS-FG, FidelityFX), RTSS or the NVIDIA limiter.
 
