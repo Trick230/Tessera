@@ -421,13 +421,18 @@ bool vblank_target(const VblankClock* vb, int64_t base, bool restart, int64_t& t
     int64_t vt = 0, per = 0;
     // Tearing: no V-Sync queue, so pending presents and GPU tails do not apply.
     const bool tear = vb && vb->tearing;
-    if (!vb || (tear ? g_tear_off : g_vb_blind || g_vb_off) || !vb->sample(vb->self, &vt, &per) || per <= 0)
+    if (!vb || (tear ? g_tear_off : g_vb_off) || !vb->sample(vb->self, &vt, &per) || per <= 0)
         return false;
     g_vb_per = per;
     // A cap at the refresh rate or a whole fraction of it (60 on 240 Hz:
     // every fourth blank), within 0.5%.
     const int64_t n = std::max<int64_t>(1, (g_interval + per / 2) / per);
     if (std::abs(g_interval - n * per) * 200 > g_interval) return false;
+    // Without frame statistics (borderless windows report DXGI_ERROR_UNSUPPORTED)
+    // a missed blank cannot be seen. At the refresh rate it would leave the
+    // queue a refresh behind for good: no lock. At a fraction the next present
+    // comes refreshes later, so a miss costs that one frame only.
+    if (!tear && g_vb_blind && n == 1) return false;
     g_vb_step = n * per;
     int64_t t = base + g_vb_step;
     if (!g_vb_lead) g_vb_lead = us_to_qpc(g_vblank_lead.load(std::memory_order_relaxed));
@@ -559,7 +564,7 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
                     g_target += g_vb_per;
                     wait_until(g_target);
                     release = qpc();
-                } else if (g_vb_locked && ++g_vb_clean >= 120) {
+                } else if (g_vb_locked && pending == 0 && ++g_vb_clean >= 120) {  // blind: the lead stays
                     g_vb_lead = std::max(us_to_qpc(500), g_vb_lead - us_to_qpc(100));
                     g_vb_clean = 0;
                 }

@@ -33,6 +33,7 @@ pub const REC_DISPLAY: u16 = 18;
 pub const FRAME_SYNC_MASK: u32 = 0xFF;
 pub const FRAME_SYNC_KNOWN: u32 = 0x100;
 pub const FRAME_TEARING: u32 = 0x200;
+pub const FRAME_VBLANK_LOCKED: u32 = 0x400;
 pub const REC_END: u16 = 0xFFFF;
 
 pub const CALL_PRESENT_THREAD: u32 = 0x8000_0000;

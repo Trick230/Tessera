@@ -132,7 +132,7 @@ focus, the primary monitor).
   so a frame neither waits most of a refresh in the queue nor misses its blank. A GPU tail after the present
   longer than the widest lead (three drains there in a row) ends the lock until the timing restarts. A missed blank leaves the
   V-Sync queue a refresh behind for good; seen through the swap chain's frame statistics, the next present
-  waits one more refresh so the queue drains. Without frame statistics (blit model windowed) it does not lock. Vulkan has no frame statistics: the
+  waits one more refresh so the queue drains. Without frame statistics (blit model windowed, borderless flip windows) a missed blank cannot be seen: a cap at the refresh rate does not lock, a whole fraction of it locks with the lead fixed (a miss costs that one frame only). Vulkan has no frame statistics: the
   layer adds `VK_KHR_present_id` + `VK_KHR_present_wait` at device creation (Vulkan 1.1 instance, device that
   offers both, game not turning them off), numbers the paced chain's presents (only reads the game's ids when
   the game enables `VK_KHR_present_id` itself) and counts the ones not yet on
