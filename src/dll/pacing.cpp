@@ -546,7 +546,13 @@ uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
             // V-Sync forced by the NVIDIA driver (on, Fast Sync) shows a tearing present at a blank: no
             // tear to place, so lock like V-Sync (a lead before the blank).
             // (Read for any sync 0 present, so it is known by the time it tears.)
-            if (nvidia_driver_vsync() == 1) clock.tearing = false;
+            // Its frame statistics are not the queue the driver keeps (they
+            // read as frames left pending, and the lock drained and gave up),
+            // so lock as without them: a fraction of the refresh only.
+            if (nvidia_driver_vsync() == 1 && clock.tearing) {
+                clock.tearing = false;
+                clock.pending = nullptr;
+            }
         }
         vb = &clock;
     }

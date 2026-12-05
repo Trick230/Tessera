@@ -535,12 +535,14 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
                 // The frame's work reaches the GPU before the alignment wait,
                 // not when the real present runs after it.
                 if (gpu && !g_gpu_off) gpu->submit(gpu->self);
-                // Scan line sync: the flip happens once the GPU is done, so
-                // the frame is ready when its GPU work is (waited for, at most
-                // one interval past the target), and its work counts to then:
-                // the start hold leaves room for the GPU too.
+                // Locked to the vblank grid (scan line sync or V-Sync): the
+                // flip happens once the GPU is done, so the frame is ready when
+                // its GPU work is (waited for, at most one interval past the
+                // target), and its work counts to then: the start hold leaves
+                // room for the GPU too. Without it a GPU tail longer than the
+                // lead misses its blank (V-Sync: the lock then gives up).
                 int64_t ready = now;
-                if (tear && g_vb_locked && g_target && gpu && !g_gpu_off && gpu->value) {
+                if (g_vb_locked && g_target && gpu && !g_gpu_off && gpu->value) {
                     const int64_t left = g_target + g_interval - now;
                     if (left > 0 && !gpu->done(gpu->self, gpu->value))
                         gpu->wait(gpu->self, gpu->value, static_cast<uint32_t>(left * 1000 / g_freq + 1));
