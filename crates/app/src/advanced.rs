@@ -68,7 +68,6 @@ impl Facts {
             tearline: install::nearest(&install::TEARLINE_US, current.limiter_tearline_us) as i32,
             limiter_game_sleep: current.limiter_game_sleep,
             limiter_reflex: current.limiter_reflex,
-            rtss_osd: current.rtss_osd,
             osd: current.osd,
             osd_corner: current.osd_corner as i32,
             d3d11_call_diagnostics: current.d3d11_call_diagnostics,
