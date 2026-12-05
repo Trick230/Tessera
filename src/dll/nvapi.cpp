@@ -488,4 +488,120 @@ void activate_stream_imports() {
         FreeLibrary(held);
     }
 }
+
+// ---- The driver's V-Sync override for this game (limiter_vblank): forced on,
+// Fast Sync or a flip interval show tearing presents at a blank instead, so
+// scan line sync would cost a refresh. Read-only, once, on a thread of its
+// own (DRS loads the driver's profile database).
+namespace {
+constexpr unsigned kDrsCreateSession = 0x0694D52E;
+constexpr unsigned kDrsDestroySession = 0xDAD9CFF8;
+constexpr unsigned kDrsLoadSettings = 0x375DBD6B;
+constexpr unsigned kDrsGetBaseProfile = 0xDA8466A0;
+constexpr unsigned kDrsFindApplicationByName = 0xEEE566B2;
+constexpr unsigned kDrsGetSetting = 0x73BF8338;
+constexpr uint32_t kVsyncModeId = 0x00A879CF;     // VSYNCMODE_ID
+constexpr uint32_t kVsyncModeOff = 0x08416747;    // VSYNCMODE_FORCEOFF
+constexpr uint32_t kVsyncModeApp = 0x60925292;    // VSYNCMODE_PASSIVE (the application's)
+constexpr uint32_t kVsyncTearControlId = 0x005A375C;  // VSYNCTEARCONTROL_ID
+constexpr uint32_t kVsyncTearControlOn = 0x99941284;  // VSYNCTEARCONTROL_ENABLE (Adaptive)
+// Any other value syncs: FORCEON 0x47814940, VIRTUAL ("Fast") 0x18888888, FLIPINTERVAL2..4.
+constexpr int kSettingNotFound = -160;            // NVAPI_SETTING_NOT_FOUND
+// NVDRS_SETTING_V1: version, name[2048] (u16), id, type, location,
+// isCurrentPredefined, isPredefinedValid, predefined value (4100), current value (4100).
+constexpr size_t kSettingSize = 12320;
+constexpr size_t kSettingCurrent = 4 + 4096 + 5 * 4 + 4100;
+// NVDRS_APPLICATION_V1: version, isPredefined, appName, userFriendlyName, launcher (u16[2048] each).
+constexpr size_t kAppSize = 4 + 4 + 3 * 4096;
+using DrsSession = NvStatus(__cdecl*)(void*);
+using DrsCreate = NvStatus(__cdecl*)(void**);
+using DrsBase = NvStatus(__cdecl*)(void*, void**);
+using DrsFindApp = NvStatus(__cdecl*)(void*, const wchar_t*, void**, void*);
+using DrsGetSetting = NvStatus(__cdecl*)(void*, void*, uint32_t, void*);
+alignas(8) uint8_t g_drs_setting[kSettingSize];  // the DRS thread's only
+alignas(8) uint8_t g_drs_app[kAppSize];
+wchar_t g_drs_name[2048];
+std::atomic<int> g_driver_vsync{-1};
+INIT_ONCE g_driver_vsync_once = INIT_ONCE_STATIC_INIT;
+
+// A DWORD setting of the profile: 1 found (value in *v), 0 not set there, -1 error.
+int drs_dword(DrsGetSetting get, void* session, void* profile, uint32_t id, uint32_t* v) {
+    std::memset(g_drs_setting, 0, sizeof g_drs_setting);
+    const uint32_t version = static_cast<uint32_t>(kSettingSize) | (1u << 16);
+    std::memcpy(g_drs_setting, &version, 4);
+    const NvStatus st = get(session, profile, id, g_drs_setting);
+    if (st == kSettingNotFound) return 0;
+    if (st != 0) return -1;
+    std::memcpy(v, g_drs_setting + kSettingCurrent, 4);
+    return 1;
+}
+
+DWORD WINAPI driver_vsync_main(void*) {
+    InitOnceExecuteOnce(&g_own_nvapi_once, load_own_nvapi, nullptr, nullptr);
+    const QueryInterface qi = g_own_qi;
+    int result = -1;
+    const char* where = "no NVAPI";
+    uint32_t value = 0;
+    if (qi) {
+        const auto create = reinterpret_cast<DrsCreate>(qi(kDrsCreateSession));
+        const auto destroy = reinterpret_cast<DrsSession>(qi(kDrsDestroySession));
+        const auto load = reinterpret_cast<DrsSession>(qi(kDrsLoadSettings));
+        const auto base = reinterpret_cast<DrsBase>(qi(kDrsGetBaseProfile));
+        const auto find = reinterpret_cast<DrsFindApp>(qi(kDrsFindApplicationByName));
+        const auto get = reinterpret_cast<DrsGetSetting>(qi(kDrsGetSetting));
+        void* session = nullptr;
+        where = "no DRS";
+        if (create && destroy && load && base && find && get && create(&session) == 0) {
+            if (load(session) == 0) {
+                // The game's profile first (matched by its full path, as the
+                // driver applies it), then the base one.
+                const DWORD n = GetModuleFileNameW(nullptr, g_drs_name, 2048);
+                if (n == 0 || n >= 2048) g_drs_name[0] = 0;
+                std::memset(g_drs_app, 0, sizeof g_drs_app);
+                const uint32_t aversion = static_cast<uint32_t>(kAppSize) | (1u << 16);
+                std::memcpy(g_drs_app, &aversion, 4);
+                void* profile = nullptr;
+                void* used = nullptr;
+                int got = 0;
+                if (g_drs_name[0] && find(session, g_drs_name, &profile, g_drs_app) == 0 && profile) {
+                    got = drs_dword(get, session, profile, kVsyncModeId, &value);
+                    used = profile;
+                    where = "game profile";
+                }
+                void* global = nullptr;
+                if (got == 0 && base(session, &global) == 0 && global) {
+                    got = drs_dword(get, session, global, kVsyncModeId, &value);
+                    used = global;
+                    where = "base profile";
+                }
+                // Adaptive (VSYNCTEARCONTROL enabled with FORCEON or FLIPINTERVAL2)
+                // turns V-Sync off below the refresh rate: those presents tear.
+                uint32_t tear = 0;
+                const bool adaptive = got == 1 && drs_dword(get, session, used, kVsyncTearControlId, &tear) == 1 &&
+                                      tear == kVsyncTearControlOn;
+                result = got < 0 ? -1
+                         : got == 1 && value != kVsyncModeOff && value != kVsyncModeApp && !adaptive ? 1
+                                                                                                    : 0;
+                if (got == 0) where = "not set";
+                if (adaptive) where = "adaptive";
+            }
+            destroy(session);
+        }
+    }
+    g_driver_vsync.store(result, std::memory_order_release);
+    logf("nvidia: vertical sync %s (%s, value 0x%08x)", result == 1 ? "forced by the driver" : result == 0 ? "the application's" : "unknown",
+         where, value);
+    return 0;
+}
+
+BOOL CALLBACK start_driver_vsync(PINIT_ONCE, void*, void**) {
+    if (HANDLE t = CreateThread(nullptr, 0, driver_vsync_main, nullptr, 0, nullptr)) CloseHandle(t);
+    return TRUE;
+}
+}  // namespace
+
+int nvidia_driver_vsync() {
+    InitOnceExecuteOnce(&g_driver_vsync_once, start_driver_vsync, nullptr, nullptr);
+    return g_driver_vsync.load(std::memory_order_acquire);
+}
 }  // namespace tessera

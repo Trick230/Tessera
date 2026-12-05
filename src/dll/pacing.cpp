@@ -543,6 +543,10 @@ uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
             BOOL fs = FALSE;
             clock.tearing = ((flags & DXGI_PRESENT_ALLOW_TEARING) && g_window_covers.load(std::memory_order_relaxed)) ||
                             (SUCCEEDED(sc->GetFullscreenState(&fs, nullptr)) && fs);
+            // V-Sync forced by the NVIDIA driver (on, Fast Sync) shows a tearing present at a blank: no
+            // tear to place, so lock like V-Sync (a lead before the blank).
+            // (Read for any sync 0 present, so it is known by the time it tears.)
+            if (nvidia_driver_vsync() == 1) clock.tearing = false;
         }
         vb = &clock;
     }
