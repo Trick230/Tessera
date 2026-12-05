@@ -124,9 +124,10 @@ focus, the primary monitor).
   that stretch waits in a light state, about a microsecond at a time: `TPAUSE` on Intel CPUs with WAITPKG,
   `MWAITX` on AMD, `PAUSE` otherwise; it frees the core's other hardware thread and draws less power.
 - `limiter_vblank=1` (off by default; D3D11, D3D12 and Vulkan, limiter modes 0 and 1): on a fixed-refresh display with
-  V-Sync and the cap within 0.5% of the refresh rate (`fps_limit=59.94` on a 59.94 Hz display; 60 also
-  locks), presents are locked to the display's vertical blanks, read from the scan line (D3DKMT). The interval
-  becomes the refresh period and each present lands a lead before a blank (`limiter_vblank_lead_us`, default
+  V-Sync and the cap within 0.5% of the refresh rate or of a whole fraction of it (`fps_limit=59.94` on a
+  59.94 Hz display, 60 also locks; 60 on 240 Hz, every fourth blank), presents are locked to the display's
+  vertical blanks, read from the scan line (D3DKMT). The interval becomes that whole number of refresh periods
+  and each present lands a lead before a blank (`limiter_vblank_lead_us`, default
   2000, then adapted: +0.5 ms after a missed blank, -0.1 ms per 120 clean frames, 0.5 ms to 3/4 of a refresh),
   so a frame neither waits most of a refresh in the queue nor misses its blank. A GPU tail after the present
   longer than the widest lead (three drains there in a row) ends the lock until the timing restarts. A missed blank leaves the

@@ -177,6 +177,7 @@ bool g_vb_off = false;              // the GPU tail outgrew the widest lead: no 
 int g_vb_maxed = 0;                 // consecutive drains with the lead at its widest
 bool g_vb_locked = false;           // the last target was on the vblank grid
 int64_t g_vb_per = 0;               // the display's refresh period
+int64_t g_vb_step = 0;              // the locked interval: a whole number of refreshes
 int64_t g_primary_last = 0;  // last release of the primary chain
 int g_rate = 0;  // millihertz
 int g_mode = -1;
@@ -423,10 +424,12 @@ bool vblank_target(const VblankClock* vb, int64_t base, bool restart, int64_t& t
     if (!vb || (tear ? g_tear_off : g_vb_blind || g_vb_off) || !vb->sample(vb->self, &vt, &per) || per <= 0)
         return false;
     g_vb_per = per;
-    // Only a cap at the refresh rate: at a fraction of it (72 on 144 Hz) the
-    // simulator showed more misses and latency than the plain cadence.
-    if (std::abs(g_interval - per) * 200 > g_interval) return false;
-    int64_t t = base + per;
+    // A cap at the refresh rate or a whole fraction of it (60 on 240 Hz:
+    // every fourth blank), within 0.5%.
+    const int64_t n = std::max<int64_t>(1, (g_interval + per / 2) / per);
+    if (std::abs(g_interval - n * per) * 200 > g_interval) return false;
+    g_vb_step = n * per;
+    int64_t t = base + g_vb_step;
     if (!g_vb_lead) g_vb_lead = us_to_qpc(g_vblank_lead.load(std::memory_order_relaxed));
     const int64_t want = tear ? vt + std::clamp<int64_t>(us_to_qpc(g_tearline.load(std::memory_order_relaxed)), -per / 2, per / 2)
                               : vt - g_vb_lead;
@@ -538,7 +541,7 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
             // Unknown (no frame statistics): a missed blank could not be seen
             // and drained, so no lock.
             // Frame statistics only for a cap the grid can take (last period seen).
-            const bool vb_fit = g_vb_per && std::abs(g_interval - g_vb_per) * 200 <= g_interval;
+            const bool vb_fit = g_vb_step && std::abs(g_interval - g_vb_step) * 200 <= g_interval;
             if (vb && !tear && vb_fit && g_target && release - g_target <= us_to_qpc(200)) {
                 const int pending = vb->pending ? vb->pending(vb->self, chain) : -1;
                 g_vb_blind = pending < 0;
@@ -587,7 +590,7 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
         g_primary_last = g_last_release = release;
         g_in_frame = true;
         if (mode == kLowLatency) {  // for game_frame_start
-            g_pub_interval.store(g_vb_locked && g_vb_per ? g_vb_per : g_interval, std::memory_order_relaxed);
+            g_pub_interval.store(g_vb_locked && g_vb_step ? g_vb_step : g_interval, std::memory_order_relaxed);
             g_pub_rate.store(g_rate, std::memory_order_relaxed);
             g_pub_target.store(g_target, std::memory_order_release);
         }
