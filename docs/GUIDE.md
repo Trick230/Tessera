@@ -243,7 +243,9 @@ Vulkan, on the game's main swap chain only, and with or without an FPS limit.
 
 Cost: the box (160x50 pixels at 1080p, scaled with the height) is drawn on the CPU with a built-in font and
 copied into the frame right before the present: one GPU copy, no shaders and no change to the game's pipeline
-state. D3D11 copies from a texture of its own; D3D12 and Vulkan record one copy on the present queue (Vulkan:
+state. The picture is redone only when it changes: text and scale twice a second, the graph scrolled at most 60
+times a second; other frames copy the last one again. D3D11 copies from a texture of its own; D3D12 and Vulkan
+submit one copy on the present queue, recorded once per back buffer and reused (Vulkan:
 the swap chain is made with transfer destination usage, and the present waits on the copy instead of the
 game's semaphores). A frame whose copy slot is still in use goes without the box instead of waiting. Formats:
 8-bit RGBA/BGRA, 10-bit RGB (on an output in HDR10 mode, or a Vulkan HDR10 colour space, encoded as ST.2084 at about 200 nits) and 16-bit float; others log `osd: not drawn` and show nothing. The log shows

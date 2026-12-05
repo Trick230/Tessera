@@ -1074,6 +1074,7 @@ struct SpareSem {
 SpareSem g_spare[64];
 
 constexpr int kOsdImages = 8;
+constexpr int kOsdBufs = 3;
 struct OsdChain {
     VkSwapchainKHR sc = 0;  // 0: free slot
     VkHandle device = nullptr;
@@ -1087,14 +1088,24 @@ struct OsdChain {
     uint32_t n_images = 0;
     VkImage image[kOsdImages] = {};
     VkPool pool = 0;
-    VkHandle cb[kOsdImages] = {};
+    // One command buffer per image and staging buffer, recorded once and
+    // submitted again while the box and the buffer stay the same.
+    VkHandle cb[kOsdImages * kOsdBufs] = {};
+    uint64_t cb_key[kOsdImages * kOsdBufs] = {};  // box when recorded (0: not recorded)
+    VkBufferH cb_buf[kOsdImages * kOsdBufs] = {};
     VkFence fence[kOsdImages] = {};
     uint64_t sem[kOsdImages] = {};
     bool pending[kOsdImages] = {};  // a submission of ours will signal fence[i]
-    VkBufferH buf[kOsdImages] = {};
-    VkMemory mem[kOsdImages] = {};
-    void* map[kOsdImages] = {};
-    uint64_t buf_size[kOsdImages] = {};
+    // Staging buffers: a new picture goes into one that no pending copy
+    // reads (readers[j]: images whose submission copies from buffer j).
+    VkBufferH buf[kOsdBufs] = {};
+    VkMemory mem[kOsdBufs] = {};
+    void* map[kOsdBufs] = {};
+    uint64_t buf_size[kOsdBufs] = {};
+    uint32_t readers[kOsdBufs] = {};
+    int cur = -1;       // buffer holding the picture
+    int cur_w = 0;      // its width in pixels
+    uint32_t ver = 0;   // its overlay::version()
 };
 OsdChain g_osd[4];
 
@@ -1138,8 +1149,10 @@ void osd_free(OsdChain& c, bool device_gone) {
                 if (slot) *slot = {c.device, c.sem[i]};
                 else f.destroy_sem(c.device, c.sem[i], nullptr);
             }
-            if (c.buf[i]) f.destroy_buffer(c.device, c.buf[i], nullptr);
-            if (c.mem[i]) f.free_mem(c.device, c.mem[i], nullptr);
+        }
+        for (int j = 0; j < kOsdBufs; ++j) {
+            if (c.buf[j]) f.destroy_buffer(c.device, c.buf[j], nullptr);
+            if (c.mem[j]) f.free_mem(c.device, c.mem[j], nullptr);
         }
         if (c.pool) f.destroy_pool(c.device, c.pool, nullptr);
     }
@@ -1176,13 +1189,14 @@ bool osd_make(OsdChain& c, uint32_t family) {
     c.family = family;
     const VkCmdPoolInfo pi{kStCmdPool, nullptr, 2, family};  // RESET_COMMAND_BUFFER
     if (g_fn.create_pool(c.device, &pi, nullptr, &c.pool) != kSuccess) return false;
-    const VkCmdAllocInfo ai{kStCmdAlloc, nullptr, c.pool, 0, c.n_images};
+    const VkCmdAllocInfo ai{kStCmdAlloc, nullptr, c.pool, 0, c.n_images * kOsdBufs};
     if (g_fn.alloc_cmd(c.device, &ai, c.cb) != kSuccess) return false;
+    // Dispatchable command buffers take the device's dispatch pointer from the loader.
+    for (uint32_t i = 0; i < c.n_images * kOsdBufs; ++i)
+        *reinterpret_cast<void**>(c.cb[i]) = *reinterpret_cast<void**>(c.device);
     const VkFenceCreateInfo fi{kFenceCreateInfo, nullptr, 1};  // signalled: the first use does not wait
     const VkSemaphoreCreateInfo si{kStSemaphoreCreate, nullptr, 0};
     for (uint32_t i = 0; i < c.n_images; ++i) {
-        // Dispatchable command buffers take the device's dispatch pointer from the loader.
-        *reinterpret_cast<void**>(c.cb[i]) = *reinterpret_cast<void**>(c.device);
         if (g_fn.create_fence(c.device, &fi, nullptr, &c.fence[i]) != kSuccess) return false;
         for (SpareSem& sp : g_spare)
             if (sp.sem && sp.device == c.device) {
@@ -1199,6 +1213,10 @@ bool osd_make(OsdChain& c, uint32_t family) {
 bool osd_buffer(OsdChain& c, uint32_t i, uint64_t size) {
     if (c.buf_size[i] >= size) return true;
     const OsdFns& g_fn = c.fn;
+    // Command buffers recorded with the old buffer: recorded again (a new
+    // buffer may get the same handle).
+    for (uint32_t k = 0; k < kOsdImages * kOsdBufs; ++k)
+        if (c.buf[i] && c.cb_buf[k] == c.buf[i]) c.cb_key[k] = 0;
     if (c.buf[i]) g_fn.destroy_buffer(c.device, c.buf[i], nullptr);
     if (c.mem[i]) g_fn.free_mem(c.device, c.mem[i], nullptr);
     c.buf[i] = c.mem[i] = 0;
@@ -1251,35 +1269,66 @@ static uint64_t vk_osd_draw(VkHandle queue, const VkPresentInfoKHR* info) {
         info->waitSemaphoreCount <= 8 && c->fn.fence_status(c->device, c->fence[idx]) == kSuccess) {
         const OsdFns& g_fn = c->fn;
         c->pending[idx] = false;
+        // Image idx's last copy is done: it reads no buffer any more.
+        for (uint32_t& r : c->readers) r &= ~(1u << idx);
         const uint32_t bpp = kind == tessera::overlay::kRGBA16F ? 8 : 4;
         const uint64_t size = static_cast<uint64_t>(b.w) * b.h * bpp;
-        if (osd_buffer(*c, idx, size)) {
-            tessera::overlay::write(kind, c->map[idx], static_cast<size_t>(b.w) * bpp, c->pq);
-            const VkHandle cb = c->cb[idx];
-            const VkCmdBeginInfo bi{kStCmdBegin, nullptr, 1, nullptr};  // one time submit
-            // From every earlier command on the queue: a game may present without
-            // semaphores, its render pass ordered only by submission order.
-            VkImageBarrier bar{kStImageBarrier, nullptr, kAccessMemoryWrite, kAccessTransferWrite, kLayoutPresent,
-                               kLayoutTransferDst,
-                               UINT32_MAX, UINT32_MAX, c->image[idx], 1, 0, 1, 0, 1};
-            const VkBufferImageCopy region{0, 0, 0, 1, 0, 0, 1, b.x, b.y, 0,
-                                           static_cast<uint32_t>(b.w), static_cast<uint32_t>(b.h), 1};
-            if (g_fn.reset_cmd(cb, 0) == kSuccess && g_fn.begin(cb, &bi) == kSuccess) {
-                g_fn.barrier(cb, kStageAll, kStageTransfer, 0, 0, nullptr, 0, nullptr, 1, &bar);
-                g_fn.copy(cb, c->buf[idx], c->image[idx], kLayoutTransferDst, 1, &region);
-                bar.src_access = kAccessTransferWrite;
-                bar.dst_access = 0;
-                bar.old_layout = kLayoutTransferDst;
-                bar.new_layout = kLayoutPresent;
-                g_fn.barrier(cb, kStageTransfer, kStageBottom, 0, 0, nullptr, 0, nullptr, 1, &bar);
+        int src = c->cur_w == b.w ? c->cur : -1;
+        if (c->cur < 0 || c->ver != tessera::overlay::version()) {
+            // A buffer whose readers have all finished; none: the last picture.
+            const int j = (c->cur + 1) % kOsdBufs;
+            for (uint32_t i = 0; i < c->n_images; ++i)
+                if ((c->readers[j] & (1u << i)) && (!c->pending[i] || g_fn.fence_status(c->device, c->fence[i]) == kSuccess))
+                    c->readers[j] &= ~(1u << i);
+            if (!c->readers[j] && osd_buffer(*c, static_cast<uint32_t>(j), size)) {
+                tessera::overlay::write(kind, c->map[j], static_cast<size_t>(b.w) * bpp, c->pq);
+                c->cur = src = j;
+                c->cur_w = b.w;
+                c->ver = tessera::overlay::version();
+            }
+        }
+        if (src >= 0) {
+            // Image idx's fence is signalled: none of its command buffers is in use.
+            const uint32_t k = idx * kOsdBufs + static_cast<uint32_t>(src);
+            const VkHandle cb = c->cb[k];
+            const uint64_t key = 1ull | static_cast<uint64_t>(b.x & 0xFFFF) << 1 | static_cast<uint64_t>(b.y & 0xFFFF) << 17 |
+                                 static_cast<uint64_t>(b.w & 0xFFF) << 33 | static_cast<uint64_t>(b.h & 0xFFF) << 45;
+            bool ready = c->cb_key[k] == key && c->cb_buf[k] == c->buf[src];
+            if (!ready) {
+                c->cb_key[k] = 0;
+                const VkCmdBeginInfo bi{kStCmdBegin, nullptr, 0, nullptr};  // submitted many times
+                // From every earlier command on the queue: a game may present without
+                // semaphores, its render pass ordered only by submission order.
+                VkImageBarrier bar{kStImageBarrier, nullptr, kAccessMemoryWrite, kAccessTransferWrite, kLayoutPresent,
+                                   kLayoutTransferDst,
+                                   UINT32_MAX, UINT32_MAX, c->image[idx], 1, 0, 1, 0, 1};
+                const VkBufferImageCopy region{0, 0, 0, 1, 0, 0, 1, b.x, b.y, 0,
+                                               static_cast<uint32_t>(b.w), static_cast<uint32_t>(b.h), 1};
+                if (g_fn.reset_cmd(cb, 0) == kSuccess && g_fn.begin(cb, &bi) == kSuccess) {
+                    g_fn.barrier(cb, kStageAll, kStageTransfer, 0, 0, nullptr, 0, nullptr, 1, &bar);
+                    g_fn.copy(cb, c->buf[src], c->image[idx], kLayoutTransferDst, 1, &region);
+                    bar.src_access = kAccessTransferWrite;
+                    bar.dst_access = 0;
+                    bar.old_layout = kLayoutTransferDst;
+                    bar.new_layout = kLayoutPresent;
+                    g_fn.barrier(cb, kStageTransfer, kStageBottom, 0, 0, nullptr, 0, nullptr, 1, &bar);
+                    if (g_fn.end(cb) == kSuccess) {
+                        c->cb_key[k] = key;
+                        c->cb_buf[k] = c->buf[src];
+                        ready = true;
+                    }
+                }
+            }
+            if (ready) {
                 uint32_t stages[8];
                 for (uint32_t i = 0; i < info->waitSemaphoreCount; ++i) stages[i] = kStageAll;
                 const VkSubmitInfo si{kStSubmit, nullptr, info->waitSemaphoreCount, info->pWaitSemaphores, stages,
                                       1, &cb, 1, &c->sem[idx]};
-                if (g_fn.end(cb) == kSuccess && g_fn.reset_fences(c->device, 1, &c->fence[idx]) == kSuccess) {
+                if (g_fn.reset_fences(c->device, 1, &c->fence[idx]) == kSuccess) {
                     if (g_fn.submit(queue, 1, &si, c->fence[idx]) == kSuccess) {
                         sem = c->sem[idx];
                         c->pending[idx] = true;
+                        c->readers[src] |= 1u << idx;
                     } else {
                         c->bad = true;
                         tessera::logf("osd: vkQueueSubmit failed, off for this swap chain");
