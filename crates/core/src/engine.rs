@@ -62,3 +62,40 @@ fn has_io_store(root: &Path) -> bool {
     }
     false
 }
+
+/// The RHI an Unreal game loaded last time, from its own log
+/// (`%LOCALAPPDATA%\<Project>\Saved\Logs\<Project>.log`), for executables that
+/// hide their imports (packed or encrypted).
+pub fn unreal_logged_rhi(exe: &Path) -> crate::pe::ApiSet {
+    let project = exe.ancestors().nth(3).and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    let (Some(project), Some(local)) = (project, std::env::var_os("LOCALAPPDATA")) else {
+        return crate::pe::ApiSet::default();
+    };
+    let log = Path::new(&local).join(project).join("Saved").join("Logs").join(format!("{project}.log"));
+    std::fs::read(log).map(|text| rhi_from_log(&String::from_utf8_lossy(&text))).unwrap_or_default()
+}
+
+fn rhi_from_log(text: &str) -> crate::pe::ApiSet {
+    use crate::pe::ApiSet;
+    let line = text.lines().find(|l| l.contains("LogRHI") && l.contains("Loading RHI module"));
+    match line.and_then(|l| l.rsplit(' ').next()).map(str::trim) {
+        Some("D3D12RHI") => ApiSet(ApiSet::D3D12),
+        Some("D3D11RHI") => ApiSet(ApiSet::D3D11),
+        Some("VulkanRHI") => ApiSet(ApiSet::VULKAN),
+        _ => ApiSet::default(),
+    }
+}
+
+#[cfg(test)]
+mod rhi_tests {
+    use super::*;
+    use crate::pe::ApiSet;
+
+    #[test]
+    fn unreal_log_names_the_loaded_rhi() {
+        let log = "LogRHI: Using Default RHI: D3D12\nLogRHI: Loading RHI module D3D12RHI\n";
+        assert!(rhi_from_log(log).has(ApiSet::D3D12));
+        assert!(rhi_from_log("LogRHI: Loading RHI module D3D11RHI\r\n").has(ApiSet::D3D11));
+        assert!(rhi_from_log("nothing here").is_empty());
+    }
+}
