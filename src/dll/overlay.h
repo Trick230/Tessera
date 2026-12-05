@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // D6: the layer's own on-screen display (osd=1): frame rate, frame time and
-// a frame time graph in a small opaque box. The box is drawn on the CPU (a
-// built-in 5x7 font) and copied into the back buffer right before the real
-// present: one GPU copy, no shaders, no change to the game's pipeline state,
-// never a wait (a frame whose upload slot is still busy goes without it).
+// a frame time graph in a small opaque box with rounded corners. The box is
+// drawn on the CPU (Segoe UI glyphs made once with GDI) and copied into the
+// back buffer right before the real present: GPU copies only, no shaders, no
+// change to the game's pipeline state, never a wait (a frame whose copy is
+// still busy goes without it).
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,9 @@ enum PixelKind { kNone, kRGBA8, kBGRA8, kRGB10A2, kRGBA16F };
 
 struct Box {
     int x, y, w, h;  // in back buffer pixels
+};
+struct Rect {
+    int x, y, w, h;  // inside the box
 };
 
 // Once per present of the main chain, before drawing: takes the frame
@@ -32,8 +36,13 @@ uint32_t version();
 // a 10-bit HDR10 (ST.2084) target, the colours encoded at about 200 nits.
 void write(PixelKind kind, void* dst, size_t pitch, bool pq = false);
 
-// Largest box in bytes at 8 bytes a pixel (scale 4).
-constexpr size_t kMaxBytes = 640 * 208 * 8;
+// The parts of the box to copy (rounded corners leave the game's pixels):
+// at most kMaxRects, returns how many. Valid after frame() returned true.
+constexpr int kMaxRects = 32;
+int rects(Rect* out);
+
+// Largest box in bytes at 8 bytes a pixel (scale 3).
+constexpr size_t kMaxBytes = 600 * 216 * 8;
 }  // namespace overlay
 
 // DXGI (D3D11 and D3D12 swap chains): draws the box into the back buffer
