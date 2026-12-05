@@ -50,6 +50,14 @@ void pace_marker_frame_start();
 // P1: a new swap chain and the device (D3D11) or queue (D3D12) it was made
 // for: gives it a GPU fence for the limiter, freed with the swap chain.
 void pacing_track(IDXGISwapChain* sc, IUnknown* dev);
+// D5 (frame_trace): whether this present's chain is the one traced: the
+// limiter's paced chain, else the first presenting one (replaced after a
+// second of silence). Other chains (overlays, SDKs) get no fence and no index.
+bool pacing_trace_chain(const void* chain);
+// D5 (frame_trace): right before the real Present of `sc`, after the
+// limiter's wait: marks the end of the frame's GPU work with a fence of the
+// chain's own, timestamped by the session's trace thread as frame `index`.
+void pacing_trace_gpu(IDXGISwapChain* sc, uint64_t index);
 // P3: applies max_frame_latency to a new swap chain's device, unless the
 // game manages latency itself with a waitable swap chain.
 void pacing_on_swapchain(IDXGISwapChain* sc);

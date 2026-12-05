@@ -48,6 +48,14 @@ export struct SessionInfo {
     // Plain-language reading of the session.
     causes: string,
     advice: string,
+    // D5 frame trace: SVG path commands in a 1000 x 100 view box (0 at the
+    // bottom, trace-top at the top), the scale and a reading.
+    trace: bool,
+    trace-cpu: string,
+    trace-display: string,
+    trace-anim: string,
+    trace-top: string,
+    trace-summary: string,
     // Details.
     frames: string,
     frametime: string,
@@ -580,6 +588,44 @@ component Tab inherits Rectangle {
     }
 }
 
+// D5: frame times over the session, three lines on one millisecond scale.
+component TraceGraph inherits Rectangle {
+    in property <string> cpu;
+    in property <string> display;
+    in property <string> anim;
+    in property <string> top;
+    height: 150px;
+    background: Theme.fill-sunk;
+    border-radius: Theme.r-card;
+    clip: true;
+    Rectangle { y: parent.height / 2; height: 1px; background: Theme.line; }
+    Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 1000; viewbox-height: 100;
+        commands: root.anim; stroke: Theme.warn; stroke-width: 1px; fill: transparent;
+    }
+    Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 1000; viewbox-height: 100;
+        commands: root.cpu; stroke: Theme.graphite; stroke-width: 1px; fill: transparent;
+    }
+    Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 1000; viewbox-height: 100;
+        commands: root.display; stroke: Theme.accent; stroke-width: 1.5px; fill: transparent;
+    }
+    Text { x: 6px; y: 4px; text: root.top; color: Theme.faint; font-size: 11px; }
+}
+
+component LegendItem inherits HorizontalLayout {
+    in property <string> text;
+    in property <color> color;
+    spacing: 6px;
+    alignment: start;
+    Rectangle { width: 12px; height: 2px; y: (parent.height - self.height) / 2; background: root.color; }
+    Text { text: root.text; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
+}
+
 component InfoRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> value;
@@ -912,6 +958,24 @@ component Detail inherits Rectangle {
                             label: "VRAM"; value: root.session.vram; sub: root.session.vram-sub;
                             flagged: !root.session.vram-good;
                         }
+                    }
+                    if root.session.trace: VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 18px;
+                            alignment: start;
+                            Caps { text: "Frame times"; }
+                            LegendItem { text: "On screen"; color: Theme.accent; }
+                            LegendItem { text: "CPU (what RTSS shows)"; color: Theme.graphite; }
+                            LegendItem { text: "Animation error"; color: Theme.warn; }
+                        }
+                        TraceGraph {
+                            cpu: root.session.trace-cpu;
+                            display: root.session.trace-display;
+                            anim: root.session.trace-anim;
+                            top: root.session.trace-top;
+                        }
+                        Text { text: root.session.trace-summary; color: Theme.dim; font-size: 13px; wrap: word-wrap; }
                     }
                     if root.session.causes != "" || root.session.advice != "": HorizontalLayout {
                         spacing: 12px;

@@ -559,19 +559,23 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
     ReleaseSRWLockShared(&g_vk_lock);
     const bool ids = vc && vc->dev && vc->dev->wait_present;
     tessera::VkPacing vp{vc, nullptr, false};
+    uint32_t fflags = 0;  // D5: V-Sync unknown without the chain's facts
     if (vc) {
         // VK_EXT/KHR_swapchain_maintenance1 can change the mode per present.
         int32_t mode = vc->mode;
         if (const auto* pm = reinterpret_cast<const VkPresentModeInfo*>(find_in(info->pNext, kStPresentModeInfo)))
             if (pm->swapchainCount && pm->pPresentModes) mode = pm->pPresentModes[0];
         vp.tearing = mode == kModeImmediate;
+        fflags = TESSERA_FRAME_SYNC_KNOWN | (mode == kModeFifo || mode == kModeFifoRelaxed ? 1u : 0u) |
+                 (vp.tearing ? TESSERA_FRAME_TEARING : 0u);
         if (ids && (mode == kModeFifo || mode == kModeFifoRelaxed)) vp.pending = vk_pending;
     }
     ++t_depth;
     AcquireSRWLockExclusive(&g_ring_lock);
     const uint32_t waited = tessera::pace_before_present_any(chain, ring_for(queue), vc ? &vp : nullptr);
     ReleaseSRWLockExclusive(&g_ring_lock);
-    tessera::session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed));
+    const bool traced = tessera::pacing_trace_chain(chain);
+    tessera::session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed), fflags, traced);
     // Present ids for present wait: the game's when it gives them, else ours
     // on the first swap chain (0, no id, on the others).
     const VkPresentInfoKHR* use = info;
@@ -600,6 +604,7 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
         g_start_wait.store(tessera::pace_after_present_any(chain, slept ? nullptr : ring_for(queue)),
                            std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&g_ring_lock);
+        if (traced) tessera::session_frame_start();
     }
     --t_depth;
     return r;
