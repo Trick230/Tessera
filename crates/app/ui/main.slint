@@ -104,7 +104,6 @@ export struct AdvancedOptions {
     tearline: int,
     limiter-game-sleep: bool,
     limiter-reflex: bool,
-    rtss-osd: bool,
     osd: bool,
     osd-corner: int,
     d3d11-call-diagnostics: bool,
@@ -968,7 +967,7 @@ component Detail inherits Rectangle {
                             alignment: start;
                             Caps { text: "Frame times"; }
                             LegendItem { text: "On screen"; color: Theme.accent; }
-                            LegendItem { text: "CPU (what RTSS shows)"; color: Theme.graphite; }
+                            LegendItem { text: "CPU (present to present)"; color: Theme.graphite; }
                             LegendItem { text: "Animation error"; color: Theme.warn; }
                         }
                         TraceGraph {
@@ -1135,13 +1134,6 @@ component Detail inherits Rectangle {
                         checked: root.settings.advanced.limiter-reflex;
                         enabled: !root.busy;
                         changed(value) => { root.advanced-changed("limiter_reflex", value ? 1 : 0); }
-                    }
-                    if root.settings.fps-index > 0: OptionSwitch {
-                        label: "Limiter in RTSS overlay";
-                        help: "While RivaTuner Statistics Server runs, its on-screen display shows the cap, frame rate and waits.";
-                        checked: root.settings.advanced.rtss-osd;
-                        enabled: !root.busy;
-                        changed(value) => { root.advanced-changed("rtss_osd", value ? 1 : 0); }
                     }
                     OptionSwitch {
                         label: "On-screen display";

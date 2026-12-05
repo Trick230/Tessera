@@ -251,7 +251,6 @@ pub struct AdvancedSettings {
     pub limiter_tearline_us: i32,
     pub limiter_game_sleep: bool,
     pub limiter_reflex: bool,
-    pub rtss_osd: bool,
     /// The layer's own on-screen display and its corner (0 top left, 1 top
     /// right, 2 bottom left, 3 bottom right).
     pub osd: bool,
@@ -278,7 +277,6 @@ impl Default for AdvancedSettings {
             limiter_tearline_us: 0,
             limiter_game_sleep: false,
             limiter_reflex: false,
-            rtss_osd: false,
             osd: false,
             osd_corner: 0,
             d3d11_call_diagnostics: false,
@@ -317,7 +315,6 @@ pub fn advanced_settings(dir: &Path) -> AdvancedSettings {
             "limiter_tearline_us" => out.limiter_tearline_us = signed.unwrap_or(0).clamp(-8000, 8000) as i32,
             "limiter_game_sleep" => out.limiter_game_sleep = value != 0,
             "limiter_reflex" => out.limiter_reflex = value != 0,
-            "rtss_osd" => out.rtss_osd = value != 0,
             "osd" => out.osd = value != 0,
             "osd_corner" => out.osd_corner = value.min(3),
             "d3d11_call_diagnostics" => out.d3d11_call_diagnostics = value != 0,
@@ -362,7 +359,7 @@ pub fn save_advanced_setting(dir: &Path, key: &str, value: u32, stream_levels: O
         "limiter_vblank_lead_us" | "limiter_tearline_us" => u32::MAX,
         "max_frame_latency" => 16,
         "limiter_mode" => 2,
-        "limiter_gpu" | "limiter_vblank" | "limiter_game_sleep" | "limiter_reflex" | "rtss_osd" | "osd" => 1,
+        "limiter_gpu" | "limiter_vblank" | "limiter_game_sleep" | "limiter_reflex" | "osd" => 1,
         "osd_corner" => 3,
         "stream_io" | "texture_quality" => 2,
         "present_cpu_sets" | "mip_residency" | "mip_prediction" | "mip_streaming" |
@@ -658,10 +655,10 @@ mod tests {
         let s = advanced_settings(t.path());
         assert_eq!((s.limiter_mode, s.limiter_gpu, s.limiter_vblank, s.limiter_vblank_lead_us, s.limiter_tearline_us),
                    (1, true, false, 2000, 0));
-        fs::write(t.path().join(INI), "[tessera]\nlimiter_mode=0\nlimiter_gpu=0\nlimiter_vblank=1\nlimiter_vblank_lead_us=99999\nlimiter_tearline_us=-1200\nrtss_osd=1\n").unwrap();
+        fs::write(t.path().join(INI), "[tessera]\nlimiter_mode=0\nlimiter_gpu=0\nlimiter_vblank=1\nlimiter_vblank_lead_us=99999\nlimiter_tearline_us=-1200\n").unwrap();
         let s = advanced_settings(t.path());
-        assert_eq!((s.limiter_mode, s.limiter_gpu, s.limiter_vblank, s.limiter_vblank_lead_us, s.limiter_tearline_us, s.rtss_osd),
-                   (0, false, true, 8000, -1200, true));
+        assert_eq!((s.limiter_mode, s.limiter_gpu, s.limiter_vblank, s.limiter_vblank_lead_us, s.limiter_tearline_us),
+                   (0, false, true, 8000, -1200));
         assert_eq!(TEARLINE_US[nearest(&TEARLINE_US, s.limiter_tearline_us)], -1000);
         assert_eq!(VBLANK_LEAD_US[nearest(&VBLANK_LEAD_US, s.limiter_vblank_lead_us)], 4000);
     }

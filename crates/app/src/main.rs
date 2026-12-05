@@ -306,7 +306,7 @@ fn trace_view(info: &mut SessionInfo, t: &session::FrameTrace) {
         num(t.display_p99_ms, 1)
     );
     if t.hidden_stutters > 0 {
-        text.push_str(&format!(" {} of them do not show on a CPU graph like RTSS's.", t.hidden_stutters));
+        text.push_str(&format!(" {} of them do not show on a CPU frame time graph.", t.hidden_stutters));
     }
     if t.absorbed_spikes > 0 {
         text.push_str(&format!(" {} CPU spikes never reached the screen (the frame queue covered them).", t.absorbed_spikes));
