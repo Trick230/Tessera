@@ -237,16 +237,25 @@ when each frame leaves for the screen, after the limiter's wait (one pixel each;
 orange, the area under the line filled) in a small dark box with rounded corners in a corner of the game. It
 works on D3D11, D3D12 and Vulkan, on the game's main swap chain only, and with or without an FPS limit.
 
+A row under the graph shows, each with a usage bar:
+- GPU: the busiest engine of the adapter the game renders on, as Task Manager counts it (all processes).
+- CPU: the whole system's CPU use.
+- VRAM: the game's own local video memory use; the bar is that use against the budget Windows gives the game.
+
+These are read twice a second (gdi32's D3DKMT statistics and `GetSystemTimes`) on a thread of the layer's
+own, started when the box first shows, never on the frame's path.
+
 - `osd_key` (default `shift+f12`) shows or hides it while the game window has focus: `shift`, `ctrl` and
   `alt` joined with `+` to one key (`f1`-`f24`, `a`-`z`, `0`-`9`, `insert`, `home`, `end`, `pageup`,
   `pagedown`, `scrolllock`, `pause`); `none` turns the key off.
 - `osd_corner`: 0 top left (default), 1 top right, 2 bottom left, 3 bottom right.
 
-Cost: the box (about 200x70 pixels at 1080p, drawn at the size the height asks for, up to 3x) is drawn on the
-CPU and copied into the frame right before the present: a few GPU copies (one per band of the rounded outline;
-the text uses Segoe UI glyphs made once with GDI when the box first shows or the resolution changes, about
-0.7 ms), no shaders and no change to the game's pipeline
-state. The picture is redone only when it changes: text and scale twice a second, the graph scrolled at most 60
+Cost: the box (about 276x100 pixels at 1080p, drawn at the size the height asks for, up to 2.5x) is drawn on
+the CPU and copied into the frame right before the present: a few GPU copies (one per band of the rounded
+outline), no shaders and no change to the game's pipeline state. The text uses Bahnschrift glyphs (Segoe UI
+where it is missing), made once with GDI when the box first shows or the resolution changes, with digits of
+one width so numbers stay put as they change. Measured CPU per frame: D3D11 15-25 us, D3D12 78-86 us,
+Vulkan 14-16 us. The picture is redone only when it changes: text and scale twice a second, the graph scrolled at most 60
 times a second; other frames copy the last one again. D3D11 copies from a texture of its own; D3D12 and Vulkan
 submit one copy on the present queue, recorded once per back buffer and reused (Vulkan:
 the swap chain is made with transfer destination usage, and the present waits on the copy instead of the

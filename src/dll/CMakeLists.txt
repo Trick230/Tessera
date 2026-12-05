@@ -32,6 +32,7 @@ set(layer_sources
   low_latency.cpp
   osd.cpp
   overlay.cpp
+  sysstats.cpp
   prediction.cpp
   memory.cpp
   mip_feedback.cpp

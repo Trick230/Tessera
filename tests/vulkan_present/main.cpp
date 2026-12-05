@@ -328,9 +328,9 @@ int wmain(int argc, wchar_t** argv) {
         const auto* px = static_cast<const uint8_t*>(p) + (VkDeviceSize{extent.width} * 18 + 18) * 4;
         std::printf("box pixel %u %u %u %u (format %d, %ux%u, image %u of %u)\n", px[0], px[1], px[2], px[3],
                     fmt.format, extent.width, extent.height, idx, ni);
-        // Background 16, 17, 21 in the surface's byte order.
+        // Background 13, 15, 20 in the surface's byte order.
         const bool bgra = fmt.format == VK_FORMAT_B8G8R8A8_UNORM || fmt.format == VK_FORMAT_B8G8R8A8_SRGB;
-        osd_rc = px[0] == (bgra ? 21 : 16) && px[1] == 17 && px[2] == (bgra ? 16 : 21) && px[3] == 255 ? 0 : 1;
+        osd_rc = px[0] == (bgra ? 20 : 13) && px[1] == 15 && px[2] == (bgra ? 13 : 20) && px[3] == 255 ? 0 : 1;
         std::printf(osd_rc ? "FAIL: box not in the image\n" : "OK: box drawn\n");
         vkDestroyBuffer(dev, buf, nullptr);
         vkFreeMemory(dev, mem, nullptr);
