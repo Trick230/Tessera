@@ -11,6 +11,7 @@
 #include <cwchar>
 
 #include "config.h"
+#include "overlay.h"
 #include "dedup.h"
 #include "log.h"
 #include "memory.h"
@@ -367,6 +368,7 @@ void session_frame_start() {
 }
 
 void session_display(int refresh_mhz) {
+    overlay::set_refresh(refresh_mhz);
     if (!g_enabled) return;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
@@ -428,6 +430,7 @@ DWORD WINAPI trace_main(void*) {
             r.a = exact ? 1u : 0u;
             r.bytes = s.index;
             session_push(r);
+            if (config().osd) overlay::gpu_done(s.index, now.QuadPart, exact);
             last_wake = now.QuadPart;
         } else {
             HANDLE fresh = CreateEventW(nullptr, TRUE, FALSE, nullptr);

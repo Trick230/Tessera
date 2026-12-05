@@ -15,6 +15,7 @@
 #include <new>
 
 #include "config.h"
+#include "tessera/session_format.h"
 #include "log.h"
 #include "pacing.h"
 #include "sysstats.h"
@@ -31,7 +32,7 @@ constexpr int kMaxRows = 40;  // corner rows with an inset, top and bottom
 
 // Palette: the picture holds indices; write() turns them into pixels.
 enum : uint8_t {
-    kBack, kBorder, kGrid, kLine, kSpike, kTrack, kGpu, kCpu, kVram,
+    kBack, kBorder, kGrid, kLine, kSpike, kTrack, kGpu, kCpu, kVram, kCpuTrace,
     kFill = 16,       // + 0..15: area under the line, faint at the bottom to stronger at the top
     kSpikeFill = 32,  // the same under spikes
     kText = 48,       // + 0..31: text coverage from the background to the full colour
@@ -63,6 +64,7 @@ void palette(uint8_t (&rgb)[kInks][3]) {
         rgb[kGpu][c] = kGpuRgb[c];
         rgb[kCpu][c] = kCpuRgb[c];
         rgb[kVram][c] = kVramRgb[c];
+        rgb[kCpuTrace][c] = mix(kBackRgb[c], kLabelRgb[c], 55, 100);
         for (int i = 0; i < 16; ++i) {
             rgb[kFill + i][c] = mix(kBackRgb[c], kLineRgb[c], 3 + i * 27 / 15, 100);
             rgb[kSpikeFill + i][c] = mix(kBackRgb[c], kSpikeRgb[c], 5 + i * 30 / 15, 100);
@@ -179,12 +181,35 @@ int g_pad = 10, g_gx = 0, g_gy = 0, g_gw = 0, g_gh = 0;  // padding, graph recta
 int g_cy = 0, g_by = 0, g_bh = 2;  // bottom row: the values' top, the bars' top and height
 bool g_fonts = false;
 
-// Frame times of the main chain, in microseconds (one graph column each).
+// Frame times of the main chain, in microseconds (one graph column each):
+// on screen (the line) and present to present (the faint line under it).
 constexpr int kRing = 1024;
-uint32_t g_ring[kRing];
+uint32_t g_ring[kRing], g_cring[kRing];
 int g_count = 0, g_at = 0;
-int64_t g_last = 0;
 int64_t g_freq = 0;
+// Frames waiting for their GPU finish, oldest first (present thread only).
+struct Pending {
+    uint64_t index;
+    int64_t present, done;
+    int sync;   // refreshes, 0 none or unknown
+    bool gpu;   // a GPU finish is coming
+    bool have;  // it came (exact)
+};
+constexpr int kPending = 16;
+Pending g_pend[kPending];
+int g_pend_head = 0, g_pend_n = 0;
+// GPU finishes from the trace thread: one writer, read by the present thread.
+struct GpuNote {
+    uint64_t index;
+    int64_t qpc;
+    bool exact;
+};
+constexpr uint32_t kNotes = 64;
+GpuNote g_notes[kNotes];
+std::atomic<uint32_t> g_note_put{0};
+uint32_t g_note_get = 0;
+std::atomic<int> g_refresh_mhz{0};
+int64_t g_p_present = 0, g_p_shown = 0, g_lag = 0;  // previous frame; GPU finish after the present
 // Text, refreshed twice a second from the frames since the last refresh.
 int64_t g_text_at = 0;
 int g_text_frames = 0;
@@ -276,6 +301,17 @@ void draw_column(int x, int back) {
     const int bottom = g_gy + g_gh;
     for (int yy = b + 1; yy < bottom; ++yy)
         g_img[yy][x] = static_cast<uint8_t>((spike ? kSpikeFill : kFill) + 15 - (yy - b - 1) * 15 / (bottom - b));
+    // Present to present (what a CPU-side graph shows), faint, under the on-screen line.
+    {
+        const int yc = graph_y(g_cring[(g_at - 1 - back + 2 * kRing) % kRing]);
+        int ca = back + 1 < n ? graph_y(g_cring[(g_at - 2 - back + 2 * kRing) % kRing]) : yc, cb = yc;
+        if (ca > cb) {
+            const int t = ca;
+            ca = cb;
+            cb = t;
+        }
+        for (int yy = ca; yy <= cb && yy < bottom; ++yy) g_img[yy][x] = kCpuTrace;
+    }
     const int thick = g_f >= 1.5 ? 1 : 0;  // a two-pixel line from 1620p up
     for (int yy = a; yy <= b + thick && yy < g_gy + g_gh; ++yy) g_img[yy][x] = spike ? kSpike : kLine;
 }
@@ -432,7 +468,43 @@ bool hotkey_pressed() {
 }
 }  // namespace
 
-void present_mark() {
+namespace {
+uint32_t to_us(int64_t ticks) {
+    const int64_t us = ticks * 1000000 / g_freq;
+    return us < 0 ? 0u : us > 0x7FFFFFFF ? 0x7FFFFFFFu : static_cast<uint32_t>(us);
+}
+
+// The frame's time on screen, as the app's Session tab estimates it.
+void resolve(const Pending& f) {
+    int64_t ready = f.present + g_lag;
+    if (f.have) {
+        g_lag = f.done > f.present ? f.done - f.present : 0;
+        ready = f.done > f.present ? f.done : f.present;
+    }
+    // A longer gap (loading, alt-tab) is not a frame: the graph starts over from here.
+    if (!g_p_present || f.present < g_p_present || f.present - g_p_present > g_freq) {
+        g_p_present = f.present;
+        g_p_shown = ready;
+        return;
+    }
+    const int mhz = g_refresh_mhz.load(std::memory_order_relaxed);
+    int64_t shown = ready > g_p_shown ? ready : g_p_shown;
+    if (f.sync > 0 && mhz > 0) {
+        const int64_t floor = g_p_shown + static_cast<int64_t>(f.sync * (g_freq * 1000.0 / mhz));
+        shown = floor > shown ? floor : shown;
+    }
+    g_ring[g_at] = to_us(shown - g_p_shown);
+    g_cring[g_at] = to_us(f.present - g_p_present);
+    g_at = (g_at + 1) % kRing;
+    if (g_count < kRing) ++g_count;
+    ++g_text_frames;
+    if (g_new_frames < kMaxW) ++g_new_frames;
+    g_p_present = f.present;
+    g_p_shown = shown;
+}
+}  // namespace
+
+void present_mark(uint64_t index, uint32_t flags, bool gpu) {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     if (!g_freq) {
@@ -441,18 +513,45 @@ void present_mark() {
         g_freq = f.QuadPart;
         g_text_at = now.QuadPart;
     }
-    if (g_last) {
-        const int64_t d = now.QuadPart - g_last;
-        if (d > 0 && d < g_freq) {  // a longer gap (loading, alt-tab) is not a frame
-            g_ring[g_at] = static_cast<uint32_t>(d * 1000000 / g_freq);
-            g_at = (g_at + 1) % kRing;
-            if (g_count < kRing) ++g_count;
-            ++g_text_frames;
-            if (g_new_frames < kMaxW) ++g_new_frames;
+    if (g_pend_n == kPending) {  // never left waiting longer than this
+        resolve(g_pend[g_pend_head]);
+        g_pend_head = (g_pend_head + 1) % kPending;
+        --g_pend_n;
+    }
+    Pending& p = g_pend[(g_pend_head + g_pend_n++) % kPending];
+    p = {index, now.QuadPart, 0, (flags & TESSERA_FRAME_SYNC_KNOWN) ? static_cast<int>(flags & TESSERA_FRAME_SYNC_MASK) : 0,
+         gpu && index, false};
+    // GPU finishes so far (after adding this frame: its own may already be in).
+    const uint32_t put = g_note_put.load(std::memory_order_acquire);
+    if (put - g_note_get > kNotes) g_note_get = put - kNotes;
+    for (; g_note_get != put; ++g_note_get) {
+        const GpuNote& n = g_notes[g_note_get % kNotes];
+        for (int i = 0; i < g_pend_n; ++i) {
+            Pending& q = g_pend[(g_pend_head + i) % kPending];
+            if (q.index == n.index && q.gpu) {
+                q.have = n.exact;
+                q.done = n.qpc;
+                q.gpu = false;  // known: exact, or not (the lag stands in)
+            }
         }
     }
-    g_last = now.QuadPart;
+    // Oldest first, each once its GPU finish is in (or late: six frames or a quarter second).
+    while (g_pend_n > 0) {
+        const Pending& f = g_pend[g_pend_head];
+        if (f.gpu && g_pend_n <= 6 && now.QuadPart - f.present < g_freq / 4) break;
+        resolve(f);
+        g_pend_head = (g_pend_head + 1) % kPending;
+        --g_pend_n;
+    }
 }
+
+void gpu_done(uint64_t index, int64_t qpc, bool exact) {
+    const uint32_t put = g_note_put.load(std::memory_order_relaxed);
+    g_notes[put % kNotes] = {index, qpc, exact};
+    g_note_put.store(put + 1, std::memory_order_release);
+}
+
+void set_refresh(int mhz) { g_refresh_mhz.store(mhz > 0 ? mhz : 0, std::memory_order_relaxed); }
 
 bool frame(int width, int height, Box& box) {
     LARGE_INTEGER now;

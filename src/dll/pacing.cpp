@@ -603,18 +603,22 @@ bool pacing_main_chain(const void* chain) {
     return true;
 }
 
-void pacing_trace_gpu(IDXGISwapChain* sc, uint64_t index) {
-    if (!index || !config().frame_trace) return;
+bool pacing_trace_gpu(IDXGISwapChain* sc, uint64_t index) {
+    if (!index || !config().frame_trace) return false;
     ChainFence* f = chain_of(sc);
-    if (!f || f->tbad || (!f->tmade && !trace_make(*f))) return;
+    if (!f || f->tbad || (!f->tmade && !trace_make(*f))) return false;
     const uint64_t v = f->tvalue + 1;
-    if (FAILED(f->t12 ? f->queue->Signal(f->t12, v) : f->tctx->Signal(f->t11, v))) return;
+    if (FAILED(f->t12 ? f->queue->Signal(f->t12, v) : f->tctx->Signal(f->t11, v))) return false;
     f->tvalue = v;
     void* ev = trace_gpu_begin(index);
-    if (!ev) return;
+    if (!ev) return false;
     const HRESULT hr = f->t12 ? f->t12->SetEventOnCompletion(v, ev) : f->t11->SetEventOnCompletion(v, ev);
-    if (SUCCEEDED(hr)) trace_gpu_commit();
-    else trace_gpu_cancel();
+    if (FAILED(hr)) {
+        trace_gpu_cancel();
+        return false;
+    }
+    trace_gpu_commit();
+    return true;
 }
 
 void pacing_track(IDXGISwapChain* sc, IUnknown* dev) {

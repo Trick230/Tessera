@@ -30,10 +30,20 @@ struct Rect {
 // copied again.
 bool frame(int width, int height, Box& box);
 
-// Right before the real present, after the limiter's wait: takes the frame
-// time there, as the frames leave (the box drawn before the wait shows the
-// frames up to the previous one).
-void present_mark();
+// Right before the real present, after the limiter's wait: the frame's
+// present time. `index`: the session's frame index (0 untraced); `flags`:
+// TESSERA_FRAME_* (V-Sync); `gpu`: its GPU finish will come to gpu_done().
+// The graph shows each frame once its time on screen is estimated (a frame
+// or two later): it shows once the GPU finished it and, with V-Sync, no
+// sooner than its sync interval of refreshes after the frame before.
+void present_mark(uint64_t index, uint32_t flags, bool gpu);
+
+// The frame trace's waiter thread: frame `index` finished on the GPU at
+// `qpc` (`exact`: timed as it finished).
+void gpu_done(uint64_t index, int64_t qpc, bool exact);
+
+// The display's refresh rate in mHz (0 unknown).
+void set_refresh(int mhz);
 
 // Changes whenever the picture does (never 0): write() it again only then.
 uint32_t version();
