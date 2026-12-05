@@ -17,6 +17,7 @@ mod unreal_key;
 mod unreal_io;
 mod unreal_pak;
 mod unreal_shader;
+pub mod nvidia_limit;
 pub mod pe;
 pub mod paths;
 pub mod quality;

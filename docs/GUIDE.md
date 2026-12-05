@@ -210,6 +210,19 @@ Which DLL the app installs:
 On D3D12 and Vulkan the memory, residency, presentation and texture modules stay idle and the app hides
 their options.
 
+### Anti-cheat games (NVIDIA driver profile)
+
+The layer never goes into a game with anti-cheat. On NVIDIA GPUs the app's Settings tab offers
+**FPS limit (NVIDIA driver)** instead: it writes the game's driver profile, with the game closed, the way
+the NVIDIA Control Panel does, so nothing enters the game. It sets Max Frame Rate to the chosen limit,
+Vertical sync to On and Low Latency Mode to On (one frame queued). The choices are the limits that divide
+the primary display's refresh rate, so every frame shows for the same number of refreshes. A game with no
+driver profile gets one named `Tessera - <exe>`. What the profile held before is kept in
+`%LOCALAPPDATA%\Tessera\nvidia\<exe>.json`; Off puts it back (or deletes the profile Tessera created).
+There is no lock to the refresh and no on-screen display here. In games with Reflex, turn Reflex on in the
+game: it uses the driver's limit. `cargo run -p tessera-core --example nvidia_limit -- <exe> [status | <fps> | off]`
+does the same from the command line.
+
 ### Frame times (`frame_trace`)
 
 A CPU-side frame time graph (RTSS's) measures the time between presents. What reaches the screen can differ:

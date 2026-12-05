@@ -126,6 +126,14 @@ export struct AdvancedOptions {
     prepared-shaders: int,
 }
 
+// FPS limit in the NVIDIA driver profile, for anti-cheat games (no layer).
+export struct DriverLimit {
+    present: bool,
+    options: [string],
+    index: int,
+    help: string,
+}
+
 // tessera.ini switches for an installed game.
 export struct GameSettings {
     present: bool,
@@ -815,6 +823,7 @@ component Detail inherits Rectangle {
     in property <GameRow> game;
     in property <SessionInfo> session;
     in property <GameSettings> settings;
+    in property <DriverLimit> driver-limit;
     in property <ShaderState> shaders;
     in property <bool> accepts-recording;
     in property <string> recording-api;
@@ -842,6 +851,7 @@ component Detail inherits Rectangle {
     callback advanced-changed(string, int);
     callback layer-api-changed(int);
     callback prepare-quality();
+    callback driver-limit-changed(int);
 
     VerticalLayout {
         // The game and what Tessera knows about it at a glance.
@@ -1324,11 +1334,27 @@ component Detail inherits Rectangle {
                     wrap: word-wrap;
                     text: "Texture and memory options work in D3D11 games. In this game the layer paces frames.";
                 }
+                // Anti-cheat games: the limit goes in the NVIDIA driver profile, nothing enters the game.
+                if root.tab == 1 && root.driver-limit.present: VerticalLayout {
+                    PropRow {
+                        label: "FPS limit (NVIDIA driver)";
+                        help: root.driver-limit.help;
+                        Stepper {
+                            width: 170px;
+                            enabled: !root.busy;
+                            model: root.driver-limit.options;
+                            current-index: root.driver-limit.index;
+                            selected => { root.driver-limit-changed(self.current-index); }
+                        }
+                    }
+                }
                 if (root.tab == 1 || root.tab == 4) && !root.settings.present: Text {
                     color: Theme.dim;
                     font-size: 14px;
                     wrap: word-wrap;
-                    text: root.game.blocked
+                    text: root.game.blocked && root.tab == 1 && root.driver-limit.present
+                        ? "The other settings need the layer, which is never installed in anti-cheat games."
+                        : root.game.blocked
                         ? "Settings need the layer, which is never installed in anti-cheat games."
                         : root.game.can-install
                         ? "Install the layer to change these settings."
@@ -1370,6 +1396,7 @@ export component MainWindow inherits Window {
     in property <SessionInfo> session;
     in property <GameSettings> settings;
     in property <ShaderStates> shader-states;
+    in property <DriverLimit> driver-limit;
     in property <AppTheme> app-theme;
     in property <[string]> game-folders;
     in property <[string]> library-folders;
@@ -1406,6 +1433,7 @@ export component MainWindow inherits Window {
     callback advanced-changed(int, string, int);
     callback layer-api-changed(int, int);
     callback prepare-quality(int);
+    callback driver-limit-changed(int, int);
 
     property <length> row-h: 40px;
     property <bool> has-sel: root.selected >= 0 && root.selected < root.games.length;
@@ -1555,6 +1583,7 @@ export component MainWindow inherits Window {
                             game: root.cur;
                             session: root.session;
                             settings: root.settings;
+                            driver-limit: root.driver-limit;
                             busy: root.busy;
                             accepts-recording: root.shader-api == "D3D12" || root.shader-api == "Vulkan";
                             recording-api: root.shader-api;
@@ -1571,6 +1600,7 @@ export component MainWindow inherits Window {
                             advanced-changed(key, value) => { root.advanced-changed(root.selected, key, value); }
                             layer-api-changed(index) => { root.layer-api-changed(root.selected, index); }
                             prepare-quality => { root.prepare-quality(root.selected); }
+                            driver-limit-changed(index) => { root.driver-limit-changed(root.selected, index); }
                         }
                         if !root.has-sel: VerticalLayout {
                             horizontal-stretch: 1;

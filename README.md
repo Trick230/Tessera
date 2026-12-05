@@ -106,7 +106,7 @@ CI builds and tests on Windows, and cross-builds from Linux, on every push. Desi
 ## Limitations
 
 - Memory, texture and presentation optimizations are Direct3D 11 only.
-- Games with anti-cheat get no layer, so only shader preparation applies.
+- Games with anti-cheat get no layer: only shader preparation and, on NVIDIA GPUs, an FPS limit set in the driver profile apply.
 - No prebuilt release yet; Windows on ARM is untested.
 
 ## Acknowledgements
