@@ -527,10 +527,33 @@ int osd_d3d12(HWND wnd) {
         FAILED(sc1->QueryInterface(IID_PPV_ARGS(&sc))))
         return bench_fail("swap chain");
     UINT last = 0;
-    for (int i = 0; i < 6; ++i) {
-        last = sc->GetCurrentBackBufferIndex();
-        if (FAILED(sc->Present(0, 0))) return bench_fail("present");
+    auto present = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            last = sc->GetCurrentBackBufferIndex();
+            if (FAILED(sc->Present(0, 0))) return false;
+        }
+        return true;
+    };
+    // Resized twice (another size, then the same one) between presents: the
+    // layer's recorded copy lists must follow the new back buffers.
+    ID3D12Fence* flush = nullptr;
+    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&flush)))) return bench_fail("fence");
+    UINT64 flushed = 0;
+    auto idle = [&] {
+        queue->Signal(flush, ++flushed);
+        HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        flush->SetEventOnCompletion(flushed, e);
+        WaitForSingleObject(e, 5000);
+        CloseHandle(e);
+    };
+    if (!present(6)) return bench_fail("present");
+    for (UINT w : {kOsdW - 16, kOsdW}) {
+        idle();
+        if (FAILED(sc->ResizeBuffers(0, w, kOsdH, DXGI_FORMAT_UNKNOWN, 0))) return bench_fail("resize");
+        if (!present(6)) return bench_fail("present after resize");
     }
+    idle();
+    flush->Release();
     // Copy the buffer presented last to a readback buffer.
     ID3D12Resource* bb = nullptr;
     sc->GetBuffer(last, IID_PPV_ARGS(&bb));
