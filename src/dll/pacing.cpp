@@ -528,6 +528,14 @@ uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
         }
         vb = &clock;
     }
+    // Waiting right before the present: D3D11 holds the frame's last commands
+    // until the present, so the GPU would idle through the wait and finish
+    // the frame after it, unevenly. Send them now (mode 1 does it in submit).
+    if (config().limiter_mode == limiter::kPresentEdge) {
+        ChainFence* c = chain_fence(sc);
+        if (c && !c->made) fence_make(*c);
+        if (c && c->ctx) c->ctx->Flush();
+    }
     ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
     const uint32_t waited = limiter::before_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr, vb);
     osd_present(sc, waited);
