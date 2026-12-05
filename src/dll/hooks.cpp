@@ -9,6 +9,7 @@
 #include "config.h"
 #include "dedup.h"
 #include "flip.h"
+#include "limiter.h"
 #include "log.h"
 #include "module.h"
 #include "memory.h"
@@ -539,7 +540,8 @@ HRESULT STDMETHODCALLTYPE hk_CreateSwapChainForComposition(IDXGIFactory2* self, 
 // D5: the present's V-Sync for the session's frame record.
 static uint32_t frame_flags(UINT sync, UINT flags) {
     return (sync & TESSERA_FRAME_SYNC_MASK) | TESSERA_FRAME_SYNC_KNOWN |
-           ((flags & DXGI_PRESENT_ALLOW_TEARING) ? TESSERA_FRAME_TEARING : 0u);
+           ((flags & DXGI_PRESENT_ALLOW_TEARING) ? TESSERA_FRAME_TEARING : 0u) |
+           ((config().limiter_vblank && limiter::stats().vblank_locked) ? TESSERA_FRAME_VBLANK_LOCKED : 0u);
 }
 
 HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags) {

@@ -101,6 +101,8 @@ enum TesseraStreamIoKind {
 #define TESSERA_FRAME_SYNC_KNOWN 0x100u
 // The present may tear (DXGI_PRESENT_ALLOW_TEARING, Vulkan immediate mode).
 #define TESSERA_FRAME_TEARING 0x200u
+// The limiter holds the presents on the display's vblank grid (limiter_vblank locked).
+#define TESSERA_FRAME_VBLANK_LOCKED 0x400u
 
 #define TESSERA_CALL_PRESENT_THREAD 0x80000000u
 enum TesseraD3D11Call {
