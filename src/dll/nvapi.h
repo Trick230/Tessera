@@ -29,4 +29,8 @@ void reflex_sleep(IUnknown* device);
 // The game set its own sleep mode or called NvAPI_D3D_Sleep: Reflex is its
 // own (on or off in its menu), and injection stops for good.
 bool reflex_game_owned();
+// The NVIDIA control panel forces Vertical sync for this game (on, Fast Sync or a
+// flip interval): 1 yes, 0 no (off or the application's), -1 unknown or not read
+// yet (the first call starts the read, on a thread of its own).
+int nvidia_driver_vsync();
 }  // namespace tessera
