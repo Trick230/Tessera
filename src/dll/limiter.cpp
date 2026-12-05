@@ -170,6 +170,9 @@ std::atomic<int> g_tearline{0};     // microseconds after the blank's start (sca
 bool g_vb_tear = false;             // the last target was for a tearing present
 int g_tear_n = 0, g_tear_late = 0;  // locked tearing presents in the window, and those late
 bool g_tear_off = false;            // frames do not fit a refresh: no scan line sync
+int64_t g_tear_off_at = 0;          // when it stopped: tried again after kTearRetry
+VblankWhy g_vb_why = VblankWhy::kUnknown;  // why the last target was or was not locked
+constexpr int64_t kTearRetry = 10;  // seconds before scan line sync is tried again
 int64_t g_vb_lead = 0;              // adaptive lead, qpc ticks (0 = from g_vblank_lead)
 int g_vb_clean = 0;                 // frames since the last drain
 bool g_vb_blind = false;            // the chain's pending presents are unknown
@@ -421,18 +424,27 @@ bool vblank_target(const VblankClock* vb, int64_t base, bool restart, int64_t& t
     int64_t vt = 0, per = 0;
     // Tearing: no V-Sync queue, so pending presents and GPU tails do not apply.
     const bool tear = vb && vb->tearing;
-    if (!vb || (tear ? g_tear_off : g_vb_off) || !vb->sample(vb->self, &vt, &per) || per <= 0)
-        return false;
+    // Scan line sync stopped for late frames: a passing load (streaming,
+    // a heavy scene) must not end it for the session, so try again later.
+    if (tear && g_tear_off && base - g_tear_off_at > kTearRetry * g_freq) {
+        g_tear_off = false;
+        g_tear_n = g_tear_late = 0;
+    }
+    using W = VblankWhy;
+    if (!vb) return g_vb_why = W::kNoClock, false;
+    if (tear ? g_tear_off : g_vb_off) return g_vb_why = tear ? W::kTearOff : W::kVsyncOff, false;
+    if (!vb->sample(vb->self, &vt, &per) || per <= 0) return g_vb_why = W::kNoSample, false;
     g_vb_per = per;
     // A cap at the refresh rate or a whole fraction of it (60 on 240 Hz:
     // every fourth blank), within 0.5%.
     const int64_t n = std::max<int64_t>(1, (g_interval + per / 2) / per);
-    if (std::abs(g_interval - n * per) * 200 > g_interval) return false;
+    if (std::abs(g_interval - n * per) * 200 > g_interval) return g_vb_why = W::kNotFraction, false;
     // Without frame statistics (borderless windows report DXGI_ERROR_UNSUPPORTED)
     // a missed blank cannot be seen. At the refresh rate it would leave the
     // queue a refresh behind for good: no lock. At a fraction the next present
     // comes refreshes later, so a miss costs that one frame only.
-    if (!tear && g_vb_blind && n == 1) return false;
+    if (!tear && g_vb_blind && n == 1) return g_vb_why = W::kBlind, false;
+    g_vb_why = W::kLocked;
     g_vb_step = n * per;
     int64_t t = base + g_vb_step;
     if (!g_vb_lead) g_vb_lead = us_to_qpc(g_vblank_lead.load(std::memory_order_relaxed));
@@ -580,6 +592,7 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
                 g_tear_late += !on_grid;
                 if (++g_tear_n == 32) {
                     g_tear_off = g_tear_late > 8;
+                    if (g_tear_off) g_tear_off_at = release;
                     g_tear_n = g_tear_late = 0;
                 }
             }
@@ -684,6 +697,7 @@ Stats stats() {
     s.margin_us = g_mode == kLowLatency ? qpc_to_us(g_margin) : 0;
     s.gpu_bound = g_gpu_bound;
     s.vblank_locked = g_vb_locked;
+    s.vblank_why = g_vb_why;
     s.tearline = g_vb_locked && g_vb_tear;
     ReleaseSRWLockShared(&g_lock);
     return s;

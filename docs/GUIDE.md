@@ -140,8 +140,8 @@ focus, the primary monitor).
   `VK_KHR_swapchain_maintenance1` counts). Without present wait only scan line sync works there. The log shows `vulkan: device with present wait`.
   Simulator (bench load, 59.94 Hz, V-Sync): latency 20.3 -> 13.8 ms mean, 30.0 -> 16.4 ms p99, missed
   blanks 0.26% -> 0.02%; with a GPU tail of 60-68% of a refresh, 26.4 -> 19.3 ms mean at the same 59.5 FPS
-  (a tail of 80-88% unlocks and matches mode 1). Not used at a fraction of the refresh rate (72 on 144 Hz), where it measured worse.
-  The log shows `limiter: vblank clock ok|unavailable`.
+  (a tail of 80-88% unlocks and matches mode 1). At a whole fraction of the refresh (60 on 240 Hz) it locks too; the simulator once measured 72 on 144 Hz worse, while FF7R at 60 on 240 Hz with the lock held had 1.3% of frames off the cadence against 3.6% for RTSS.
+  The log shows `limiter: vblank clock ok|unavailable`, and every 10 s how many frames were locked and why the others were not (`limiter: vblank last 10 s: ...`).
   Without V-Sync (the game presents with sync interval 0 and the present tears: tearing allowed in a
   borderless window covering its monitor, or exclusive full screen; Vulkan: immediate present mode in a window
   covering its monitor; a smaller window is composed by the desktop and does not tear), the same clock gives scan line sync instead: each present lands
@@ -150,8 +150,8 @@ focus, the primary monitor).
   over the picture, with no V-Sync queue. In mode 1 with `limiter_gpu` the layer waits for the GPU to finish
   the frame before that point (a flip happens only once the frame is done) and counts the GPU time in the
   frame's work, so the start hold leaves room for it. A frame not done by then is presented at once (one tear
-  in the picture). Frames that do not fit a refresh (over a quarter of 32 late) end it until the timing
-  restarts. After a stutter the next targets go back to the refresh grid, so a few frames can be shorter than
+  in the picture). Frames that do not fit a refresh (over a quarter of 32 late) stop it for 10 s, then it is tried again (a
+  load that passes does not end it for the session; with NVIDIA Fast Sync nothing tears, so a late frame only waits a refresh). After a stutter the next targets go back to the refresh grid, so a few frames can be shorter than
   the interval (simulator, 60 Hz: 78 in 40 s, all after stutters). Simulator, 60 Hz, 1080p signal timing: frames with the tear in the picture 96% -> 4.5% at the
   same latency (11.9 ms) and 0.08% missed intervals; 144 Hz: 95% -> 1.9%. Where the tear lands depends on
   the time from the present to the flip on each system: move it with `limiter_tearline_us`. The RTSS OSD
