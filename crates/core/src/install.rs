@@ -233,10 +233,25 @@ pub fn save_settings(dir: &Path, s: &Settings) -> io::Result<()> {
     fs::write(dir.join(INI), out)
 }
 
-/// Settings edited independently of the main FPS and VRAM controls.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Vertical blank lock lead choices (`limiter_vblank_lead_us`), the layer's default first.
+pub const VBLANK_LEAD_US: [u32; 6] = [2000, 500, 1000, 1500, 3000, 4000];
+/// Scan line sync tear line choices (`limiter_tearline_us`), in order.
+pub const TEARLINE_US: [i32; 9] = [-3000, -2000, -1000, -500, 0, 500, 1000, 2000, 3000];
+
+/// Settings edited independently of the main FPS and VRAM controls. Missing
+/// keys read as the layer's defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdvancedSettings {
     pub max_frame_latency: u32,
+    /// Frame limiter: 0 wait before the present, 1 low latency, 2 wait at the frame start.
+    pub limiter_mode: u32,
+    pub limiter_gpu: bool,
+    pub limiter_vblank: bool,
+    pub limiter_vblank_lead_us: u32,
+    pub limiter_tearline_us: i32,
+    pub limiter_game_sleep: bool,
+    pub limiter_reflex: bool,
+    pub rtss_osd: bool,
     pub d3d11_call_diagnostics: bool,
     pub present_cpu_sets: bool,
     pub mip_residency: bool,
@@ -248,14 +263,55 @@ pub struct AdvancedSettings {
     pub mip_feedback: bool,
 }
 
+impl Default for AdvancedSettings {
+    fn default() -> Self {
+        Self {
+            max_frame_latency: 0,
+            limiter_mode: 1,
+            limiter_gpu: true,
+            limiter_vblank: false,
+            limiter_vblank_lead_us: VBLANK_LEAD_US[0],
+            limiter_tearline_us: 0,
+            limiter_game_sleep: false,
+            limiter_reflex: false,
+            rtss_osd: false,
+            d3d11_call_diagnostics: false,
+            present_cpu_sets: false,
+            mip_residency: false,
+            mip_prediction: false,
+            mip_streaming: false,
+            texture_dedup: false,
+            stream_io: 0,
+            texture_quality: 0,
+            mip_feedback: false,
+        }
+    }
+}
+
+/// The choice closest to `value` (a hand-edited tessera.ini may hold any value).
+pub fn nearest<T: Copy + Into<i64>>(choices: &[T], value: T) -> usize {
+    let v: i64 = value.into();
+    (0..choices.len()).min_by_key(|&i| (choices[i].into() - v).abs()).unwrap_or(0)
+}
+
 pub fn advanced_settings(dir: &Path) -> AdvancedSettings {
     let mut out = AdvancedSettings::default();
     let text = fs::read_to_string(dir.join(INI)).unwrap_or_default();
     for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else { continue };
-        let value = value.trim().parse::<u32>().unwrap_or(0);
+        let Some((key, raw)) = line.split_once('=') else { continue };
+        let signed = raw.trim().parse::<i64>().ok();
+        let value = raw.trim().parse::<u32>().unwrap_or(0);
         match key.trim().to_ascii_lowercase().as_str() {
             "max_frame_latency" => out.max_frame_latency = value.min(16),
+            "limiter_mode" => out.limiter_mode = value.min(2),
+            "limiter_gpu" => out.limiter_gpu = value != 0,
+            "limiter_vblank" => out.limiter_vblank = value != 0,
+            // The layer's clamps.
+            "limiter_vblank_lead_us" => out.limiter_vblank_lead_us = value.clamp(300, 8000),
+            "limiter_tearline_us" => out.limiter_tearline_us = signed.unwrap_or(0).clamp(-8000, 8000) as i32,
+            "limiter_game_sleep" => out.limiter_game_sleep = value != 0,
+            "limiter_reflex" => out.limiter_reflex = value != 0,
+            "rtss_osd" => out.rtss_osd = value != 0,
             "d3d11_call_diagnostics" => out.d3d11_call_diagnostics = value != 0,
             "present_cpu_sets" => out.present_cpu_sets = value != 0,
             "mip_residency" => out.mip_residency = value != 0,
@@ -279,22 +335,38 @@ pub fn stream_root_levels(exe_dir: &Path, install_root: &Path) -> Option<u32> {
     exe_dir.ancestors().take(13).position(|p| p == install_root).map(|n| n as u32)
 }
 
+/// `value` is the setting itself, except for `limiter_vblank_lead` and
+/// `limiter_tearline`: an index into VBLANK_LEAD_US / TEARLINE_US.
 pub fn save_advanced_setting(dir: &Path, key: &str, value: u32, stream_levels: Option<u32>) -> io::Result<()> {
+    let choice = |len: usize| if (value as usize) < len { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidInput, "setting out of range")) };
+    let (key, value_string) = match key {
+        "limiter_vblank_lead" => {
+            choice(VBLANK_LEAD_US.len())?;
+            ("limiter_vblank_lead_us", VBLANK_LEAD_US[value as usize].to_string())
+        }
+        "limiter_tearline" => {
+            choice(TEARLINE_US.len())?;
+            ("limiter_tearline_us", TEARLINE_US[value as usize].to_string())
+        }
+        _ => (key, value.to_string()),
+    };
     let max = match key {
+        "limiter_vblank_lead_us" | "limiter_tearline_us" => u32::MAX,
         "max_frame_latency" => 16,
+        "limiter_mode" => 2,
+        "limiter_gpu" | "limiter_vblank" | "limiter_game_sleep" | "limiter_reflex" | "rtss_osd" => 1,
         "stream_io" | "texture_quality" => 2,
         "present_cpu_sets" | "mip_residency" | "mip_prediction" | "mip_streaming" |
         "texture_dedup" | "mip_feedback" | "d3d11_call_diagnostics" => 1,
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown setting")),
     };
-    if value > max {
+    if max != u32::MAX && value > max {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "setting out of range"));
     }
     let _g = INI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if read_marker(dir).is_none() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "the layer is not installed"));
     }
-    let value_string = value.to_string();
     if key == "stream_io" && value != 0 {
         if let Some(levels) = stream_levels.filter(|&n| n <= 12) {
             return set_keys(dir, &[(key, Some(&value_string)), ("stream_root_up", Some(&levels.to_string()))]);
@@ -527,4 +599,32 @@ mod tests {
         assert_eq!(r.skipped.len(), 2);
         assert!(r.skipped[0].starts_with("r.DynamicRes.OperationMode"));
     }
+    #[test]
+    fn limiter_settings_default_to_the_layer() {
+        let t = tempfile::tempdir().unwrap();
+        let s = advanced_settings(t.path());
+        assert_eq!((s.limiter_mode, s.limiter_gpu, s.limiter_vblank, s.limiter_vblank_lead_us, s.limiter_tearline_us),
+                   (1, true, false, 2000, 0));
+        fs::write(t.path().join(INI), "[tessera]\nlimiter_mode=0\nlimiter_gpu=0\nlimiter_vblank=1\nlimiter_vblank_lead_us=99999\nlimiter_tearline_us=-1200\nrtss_osd=1\n").unwrap();
+        let s = advanced_settings(t.path());
+        assert_eq!((s.limiter_mode, s.limiter_gpu, s.limiter_vblank, s.limiter_vblank_lead_us, s.limiter_tearline_us, s.rtss_osd),
+                   (0, false, true, 8000, -1200, true));
+        assert_eq!(TEARLINE_US[nearest(&TEARLINE_US, s.limiter_tearline_us)], -1000);
+        assert_eq!(VBLANK_LEAD_US[nearest(&VBLANK_LEAD_US, s.limiter_vblank_lead_us)], 4000);
+    }
+
+    #[test]
+    fn limiter_choices_are_saved_as_values() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join(INI), "[tessera]\nnext=d3d11.next.dll\n").unwrap();
+        fs::write(t.path().join(MARKER), "proxy=d3d11.dll\n").unwrap();
+        save_advanced_setting(t.path(), "limiter_tearline", 2, None).unwrap();
+        save_advanced_setting(t.path(), "limiter_vblank_lead", 1, None).unwrap();
+        save_advanced_setting(t.path(), "limiter_mode", 2, None).unwrap();
+        assert!(save_advanced_setting(t.path(), "limiter_mode", 3, None).is_err());
+        assert!(save_advanced_setting(t.path(), "limiter_tearline", TEARLINE_US.len() as u32, None).is_err());
+        let s = advanced_settings(t.path());
+        assert_eq!((s.limiter_tearline_us, s.limiter_vblank_lead_us, s.limiter_mode), (-1000, 500, 2));
+    }
+
 }

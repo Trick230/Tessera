@@ -63,6 +63,14 @@ impl Facts {
         let status = self.quality;
         AdvancedOptions {
             max_frame_latency: current.max_frame_latency as i32,
+            limiter_mode: current.limiter_mode as i32,
+            limiter_gpu: current.limiter_gpu,
+            limiter_vblank: current.limiter_vblank,
+            vblank_lead: install::nearest(&install::VBLANK_LEAD_US, current.limiter_vblank_lead_us) as i32,
+            tearline: install::nearest(&install::TEARLINE_US, current.limiter_tearline_us) as i32,
+            limiter_game_sleep: current.limiter_game_sleep,
+            limiter_reflex: current.limiter_reflex,
+            rtss_osd: current.rtss_osd,
             d3d11_call_diagnostics: current.d3d11_call_diagnostics,
             present_cpu_sets: current.present_cpu_sets,
             hybrid: self.hybrid,
