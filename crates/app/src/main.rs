@@ -18,6 +18,7 @@ use tessera_core::pe::Architecture;
 use tessera_core::scan::{self, ShaderApi};
 use tessera_core::shader_check::{self, ShaderCheck};
 use tessera_core::pipeline_warm;
+use tessera_core::nvidia_limit;
 use tessera_core::{paths, session, GameInfo};
 
 slint::include_modules!();
@@ -899,6 +900,42 @@ impl GameView {
     }
 }
 
+/// The anti-cheat game shown now and the FPS limits its driver-profile row offers.
+static DRIVER_LIMIT: Mutex<Option<(PathBuf, Vec<u32>)>> = Mutex::new(None);
+
+fn has_nvidia() -> bool {
+    static NVIDIA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NVIDIA.get_or_init(|| {
+        tessera_core::driver::gpus().iter().any(|g| g.vendor == tessera_core::driver::Vendor::Nvidia)
+    })
+}
+
+/// The NVIDIA driver profile limit, for anti-cheat games (the layer never goes in).
+fn driver_limit_view(game: &GameInfo) -> (DriverLimit, Option<(PathBuf, Vec<u32>)>) {
+    let Some(exe) = game.exe.clone().filter(|_| !game.anticheat.is_empty() && has_nvidia()) else {
+        return (DriverLimit::default(), None);
+    };
+    let refresh = nvidia_limit::refresh_hz();
+    let applied = nvidia_limit::applied(&exe);
+    let mut fps: Vec<u32> = refresh.map(nvidia_limit::divisors).unwrap_or_else(|| vec![60, 120]);
+    fps.extend(applied.filter(|a| !fps.contains(a)));
+    fps.push(0);
+    fps.sort_unstable();
+    let options: Vec<SharedString> =
+        fps.iter().map(|&f| if f == 0 { "Off".into() } else { format!("{f} fps").into() }).collect();
+    let index = fps.iter().position(|&f| f == applied.unwrap_or(0)).unwrap_or(0) as i32;
+    let divides = refresh.map_or(String::new(), |r| {
+        format!(" These limits divide the {r} Hz refresh, so every frame shows for the same time.")
+    });
+    let help = format!(
+        "Written to the game's NVIDIA driver profile with V-Sync and Low Latency Mode on, like the NVIDIA \
+         Control Panel does: nothing enters the game.{divides} Change it with the game closed; Off puts the \
+         profile back as it was."
+    );
+    let view = DriverLimit { present: true, options: ModelRc::new(VecModel::from(options)), index, help: help.into() };
+    (view, Some((exe, fps)))
+}
+
 static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn visible_index(st: &State, root: &Path) -> Option<i32> {
@@ -933,11 +970,15 @@ fn show_requested_view(ui: &MainWindow, st: &mut State) {
         ShaderStates { d3d11, d3d12, vulkan, opengl }
     });
 
+    let (driver_limit, driver_lists) = driver_limit_view(game);
+
     // Publish the models and selection together before the next frame.
     SESSION_GEN.fetch_add(1, Ordering::Relaxed);
     *SETTINGS.lock().unwrap() = lists;
+    *DRIVER_LIMIT.lock().unwrap() = driver_lists;
     ui.set_session(view.session.clone());
     ui.set_settings(settings);
+    ui.set_driver_limit(driver_limit);
     ui.set_shader_states(shaders);
     ui.set_selected(index);
     st.shown_root = st.requested_root.take();
@@ -1822,6 +1863,36 @@ fn main() -> Result<(), slint::PlatformError> {
             view.advanced = l.advanced.view(install::advanced_settings(&l.dir));
             ui.set_settings(view);
             ui.set_status_text(msg.into());
+        });
+    }
+    {
+        // Anti-cheat games: the NVIDIA driver profile, written off the UI thread with the game closed.
+        let w = ui.as_weak();
+        ui.on_driver_limit_changed(move |_i, index| {
+            let Some((exe, fps)) = DRIVER_LIMIT.lock().unwrap().clone() else { return };
+            let target = fps.get(index as usize).copied().unwrap_or(0);
+            let w = w.clone();
+            std::thread::spawn(move || {
+                let result = if tessera_core::warm::is_running(&exe) {
+                    Err("close the game first".to_string())
+                } else if target == 0 {
+                    nvidia_limit::remove(&exe).map(|()| "Driver profile put back as it was.".to_string())
+                } else {
+                    nvidia_limit::apply(&exe, target)
+                        .map(|()| format!("{target} fps set in the NVIDIA driver profile. Applies the next time the game starts."))
+                };
+                let msg = result.unwrap_or_else(|e| format!("Could not change the driver profile: {e}"));
+                let applied = nvidia_limit::applied(&exe).unwrap_or(0);
+                let _ = w.upgrade_in_event_loop(move |ui| {
+                    // Still the same game: show what the profile holds now.
+                    if DRIVER_LIMIT.lock().unwrap().as_ref().is_some_and(|(shown, _)| *shown == exe) {
+                        let mut view = ui.get_driver_limit();
+                        view.index = fps.iter().position(|&f| f == applied).unwrap_or(0) as i32;
+                        ui.set_driver_limit(view);
+                    }
+                    ui.set_status_text(msg.into());
+                });
+            });
         });
     }
     {

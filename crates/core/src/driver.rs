@@ -349,9 +349,9 @@ fn nvidia_cache_entries(reader: &mut BufReader<std::fs::File>, used: u64) -> Opt
 }
 
 #[cfg(windows)]
-mod nvapi {
-    //! The NVIDIA cache limit lives in the driver profile database, reachable
-    //! only through NVAPI's DRS calls. Read-only; any failure returns None.
+pub(crate) mod nvapi {
+    //! NVAPI's DRS calls: the driver profile database. Each call opens its
+    //! own session, loads the settings and closes it again.
     use super::NvCacheLimit;
     use std::ffi::c_void;
 
@@ -369,22 +369,39 @@ mod nvapi {
     const DRS_DESTROY_SESSION: u32 = 0xDAD9_CFF8;
     const DRS_LOAD_SETTINGS: u32 = 0x375D_BD6B;
     const DRS_GET_BASE_PROFILE: u32 = 0xDA84_66A0;
-    const DRS_GET_SETTING: u32 = 0x73BF_8338;
+    pub(crate) const DRS_GET_SETTING: u32 = 0x73BF_8338;
 
     /// PS_SHADERDISKCACHE_MAX_SIZE_ID (value in MB).
     const SHADER_CACHE_MAX_SIZE: u32 = 0x00AC_8497;
     /// PS_SHADERDISKCACHE_ID: 0 = off, 1 = on.
     const SHADER_CACHE: u32 = 0x0019_8FFF;
-    const NVAPI_SETTING_NOT_FOUND: i32 = -160;
+    pub(crate) const NVAPI_SETTING_NOT_FOUND: i32 = -160;
 
     /// NVDRS_SETTING_V1: version, name[2048] (u16), id, type, location,
     /// isCurrentPredefined, isPredefinedValid, predefined value (4100 bytes),
     /// current value (4100 bytes).
-    const SETTING_SIZE: usize = 12320;
-    const CURRENT_VALUE_OFFSET: usize = 4 + 4096 + 5 * 4 + 4100;
+    pub(crate) const SETTING_SIZE: usize = 12320;
+    pub(crate) const SETTING_ID_OFFSET: usize = 4 + 4096;
+    pub(crate) const LOCATION_OFFSET: usize = SETTING_ID_OFFSET + 8;
+    pub(crate) const CURRENT_PREDEFINED_OFFSET: usize = SETTING_ID_OFFSET + 12;
+    pub(crate) const CURRENT_VALUE_OFFSET: usize = 4 + 4096 + 5 * 4 + 4100;
 
     #[repr(C, align(8))]
-    struct Setting([u8; SETTING_SIZE]);
+    pub(crate) struct Setting(pub(crate) [u8; SETTING_SIZE]);
+
+    impl Setting {
+        pub(crate) fn new() -> Box<Self> {
+            let mut s = Box::new(Setting([0; SETTING_SIZE]));
+            s.0[..4].copy_from_slice(&(SETTING_SIZE as u32 | (1 << 16)).to_le_bytes());
+            s
+        }
+        pub(crate) fn u32_at(&self, offset: usize) -> u32 {
+            u32::from_le_bytes(self.0[offset..offset + 4].try_into().unwrap())
+        }
+        pub(crate) fn set_u32(&mut self, offset: usize, v: u32) {
+            self.0[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
 
     type QueryInterface = unsafe extern "C" fn(u32) -> *mut c_void;
     type Fn0 = unsafe extern "C" fn() -> i32;
@@ -393,51 +410,70 @@ mod nvapi {
     type GetBaseProfile = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
     type GetSetting = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut Setting) -> i32;
 
-    /// A loaded DRS session: settings read from a profile.
-    struct Drs {
-        session: *mut c_void,
-        base: *mut c_void,
-        setting: GetSetting,
+    /// An open DRS session with the settings loaded.
+    pub(crate) struct Api {
+        qi: QueryInterface,
+        pub(crate) session: *mut c_void,
     }
 
-    impl Drs {
-        /// Current value of a DWORD setting; Ok(None) when the profile does not set it.
-        unsafe fn read(&self, profile: *mut c_void, id: u32) -> Result<Option<u32>, ()> {
-            let mut s = Box::new(Setting([0; SETTING_SIZE]));
-            let version = SETTING_SIZE as u32 | (1 << 16);
-            s.0[..4].copy_from_slice(&version.to_le_bytes());
-            match (self.setting)(self.session, profile, id, &mut *s) {
-                0 => Ok(Some(u32::from_le_bytes(
-                    s.0[CURRENT_VALUE_OFFSET..CURRENT_VALUE_OFFSET + 4].try_into().unwrap(),
-                ))),
+    impl Api {
+        /// An NVAPI function by its interface id.
+        pub(crate) fn get(&self, id: u32) -> Option<*mut c_void> {
+            // SAFETY: nvapi_QueryInterface takes any id and returns null when unknown.
+            let p = unsafe { (self.qi)(id) };
+            (!p.is_null()).then_some(p)
+        }
+
+        /// A setting of `profile` (current value, where it comes from); Ok(None) when unset.
+        pub(crate) fn setting(&self, profile: *mut c_void, id: u32) -> Result<Option<Box<Setting>>, i32> {
+            let get: GetSetting = unsafe { std::mem::transmute(self.get(DRS_GET_SETTING).ok_or(-1)?) };
+            let mut s = Setting::new();
+            // SAFETY: the buffer is an NVDRS_SETTING_V1 with its version set.
+            match unsafe { get(self.session, profile, id, &mut *s) } {
+                0 => Ok(Some(s)),
                 NVAPI_SETTING_NOT_FOUND => Ok(None),
-                _ => Err(()),
+                e => Err(e),
             }
+        }
+
+        /// Current value of a DWORD setting; Ok(None) when the profile does not set it.
+        fn read(&self, profile: *mut c_void, id: u32) -> Result<Option<u32>, i32> {
+            Ok(self.setting(profile, id)?.map(|s| s.u32_at(CURRENT_VALUE_OFFSET)))
+        }
+
+        fn base_profile(&self) -> Option<*mut c_void> {
+            let base: GetBaseProfile = unsafe { std::mem::transmute(self.get(DRS_GET_BASE_PROFILE)?) };
+            let mut profile = std::ptr::null_mut();
+            // SAFETY: valid session, out pointer.
+            (unsafe { base(self.session, &mut profile) } == 0).then_some(profile)
         }
     }
 
     pub fn cache_limit() -> Option<NvCacheLimit> {
-        with_drs(|d| unsafe {
-            if d.read(d.base, SHADER_CACHE).ok()? == Some(0) {
-                return Some(NvCacheLimit::Disabled);
+        with_session(|d| {
+            let base = d.base_profile().ok_or(-1)?;
+            if d.read(base, SHADER_CACHE)? == Some(0) {
+                return Ok(NvCacheLimit::Disabled);
             }
-            Some(match d.read(d.base, SHADER_CACHE_MAX_SIZE).ok()? {
+            Ok(match d.read(base, SHADER_CACHE_MAX_SIZE)? {
                 None => NvCacheLimit::Default,
                 Some(0xFFFF_FFFF) => NvCacheLimit::Unlimited,
                 Some(0) => NvCacheLimit::Disabled,
                 Some(mb) => NvCacheLimit::Megabytes(mb),
             })
-        })
+        }).ok()
     }
 
-    fn with_drs<T>(f: impl FnOnce(&Drs) -> Option<T>) -> Option<T> {
+    /// Runs `f` on a loaded DRS session. Err(-1) when there is no NVIDIA
+    /// driver (or NVAPI does not start), otherwise the NVAPI status `f` gives.
+    pub(crate) fn with_session<T>(f: impl FnOnce(&Api) -> Result<T, i32>) -> Result<T, i32> {
         let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
         // SAFETY: plain Win32 / NVAPI C calls with buffers sized per the
         // NVAPI headers; the struct version lets the driver reject a mismatch.
         unsafe {
             let module = LoadLibraryW(name.as_ptr());
             if module.is_null() {
-                return None;
+                return Err(-1);
             }
             let r = query(module, f);
             FreeLibrary(module);
@@ -445,41 +481,34 @@ mod nvapi {
         }
     }
 
-    unsafe fn query<T>(module: *mut c_void, f: impl FnOnce(&Drs) -> Option<T>) -> Option<T> {
+    unsafe fn query<T>(module: *mut c_void, f: impl FnOnce(&Api) -> Result<T, i32>) -> Result<T, i32> {
         let qi = GetProcAddress(module, b"nvapi_QueryInterface\0".as_ptr());
         if qi.is_null() {
-            return None;
+            return Err(-1);
         }
         let qi: QueryInterface = std::mem::transmute(qi);
         let get = |id: u32| {
             let p = qi(id);
-            (!p.is_null()).then_some(p)
+            (!p.is_null()).then_some(p).ok_or(-1)
         };
         let init: Fn0 = std::mem::transmute(get(INITIALIZE)?);
-        let unload: Option<Fn0> = get(UNLOAD).map(|p| std::mem::transmute(p));
+        let unload: Option<Fn0> = get(UNLOAD).ok().map(|p| std::mem::transmute(p));
         if init() != 0 {
-            return None;
+            return Err(-1);
         }
         let r = (|| {
             let create: CreateSession = std::mem::transmute(get(DRS_CREATE_SESSION)?);
             let destroy: SessionFn = std::mem::transmute(get(DRS_DESTROY_SESSION)?);
             let load: SessionFn = std::mem::transmute(get(DRS_LOAD_SETTINGS)?);
-            let base: GetBaseProfile = std::mem::transmute(get(DRS_GET_BASE_PROFILE)?);
-            let setting: GetSetting = std::mem::transmute(get(DRS_GET_SETTING)?);
             let mut session = std::ptr::null_mut();
-            if create(&mut session) != 0 {
-                return None;
+            let e = create(&mut session);
+            if e != 0 {
+                return Err(e);
             }
-            let r = (|| {
-                if load(session) != 0 {
-                    return None;
-                }
-                let mut profile = std::ptr::null_mut();
-                if base(session, &mut profile) != 0 {
-                    return None;
-                }
-                f(&Drs { session, base: profile, setting })
-            })();
+            let r = match load(session) {
+                0 => f(&Api { qi, session }),
+                e => Err(e),
+            };
             destroy(session);
             r
         })();
