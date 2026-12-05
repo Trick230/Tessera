@@ -14,6 +14,7 @@
 #include "memory.h"
 #include "mip_feedback.h"
 #include "shaders.h"
+#include "overlay.h"
 #include "pacing.h"
 #include "prediction.h"
 #include "residency.h"
@@ -559,6 +560,7 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags
     }
     using F = decltype(&hk_Present);
     bool traced = false;
+    if (frame && config().osd && pacing_main_chain(self)) overlay_present_dxgi(self);
     if (frame) {
         const uint32_t waited = pace_before_present(self, sync, flags);
         traced = pacing_trace_chain(self);
@@ -596,6 +598,7 @@ HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* self, UINT sync, UINT fla
     }
     using F = decltype(&hk_Present1);
     bool traced = false;
+    if (frame && config().osd && pacing_main_chain(self)) overlay_present_dxgi(self);
     if (frame) {
         const uint32_t waited = pace_before_present(self, sync, flags);
         traced = pacing_trace_chain(self);

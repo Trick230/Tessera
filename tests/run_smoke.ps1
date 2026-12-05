@@ -130,11 +130,28 @@ function CheckPacing {
             Set-Content "$dir\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_gpu=0" -Encoding ascii
             & "$dir\d3d11_smoke.exe" --limiter-lifetime $api | Write-Host
             if ($LASTEXITCODE) { "SKIP $api device lifetime (fails without GPU feedback too)"; continue }
-            Set-Content "$dir\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_gpu=1" -Encoding ascii
+            # The on-screen display's GPU objects must go with the swap chain too.
+            Set-Content "$dir\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_gpu=1`nosd=1" -Encoding ascii
             & "$dir\d3d11_smoke.exe" --limiter-lifetime $api | Write-Host
             $life = $LASTEXITCODE
             $fed = @(Get-ChildItem "$env:TESSERA_DATA_DIR\logs\*.log" | Select-String "limiter GPU feedback: D3D1" -SimpleMatch).Count
             Check "$api GPU feedback releases the device ($fed of 4 rounds fed)" ($life -eq 0 -and $fed -eq 4)
+        }
+        # D6 on-screen display: the box lands in the back buffer.
+        foreach ($api in "d3d11", "d3d12") {
+            $dir = if ($api -eq "d3d11") { $run } else { $proxy }
+            $env:TESSERA_DATA_DIR = Join-Path $dir "data-osd-$api"
+            Set-Content "$dir\tessera.ini" -Value "[tessera]`nosd=1" -Encoding ascii
+            $out = & "$dir\d3d11_smoke.exe" --osd $api
+            $out | Write-Host
+            Check "$api osd: box drawn into the back buffer" ("$out" -match "OK: box drawn")
+        }
+        if ($apis -contains "vulkan") {
+            $env:TESSERA_DATA_DIR = Join-Path $vk "data-osd-vulkan"
+            Set-Content "$vk\tessera.ini" -Value "[tessera]`nosd=1" -Encoding ascii
+            $out = & "$vk\tessera_vulkan_present.exe" 60 "$env:TESSERA_DATA_DIR.csv" osd
+            $out | Write-Host
+            Check "vulkan osd: box drawn into the presented image" ("$out" -match "OK: box drawn")
         }
         # GPU-bound load: GPU feedback (limiter_gpu) keeps frames from queuing in the swap chain.
         $gpu = @{}

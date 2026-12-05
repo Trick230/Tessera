@@ -105,6 +105,8 @@ export struct AdvancedOptions {
     limiter-game-sleep: bool,
     limiter-reflex: bool,
     rtss-osd: bool,
+    osd: bool,
+    osd-corner: int,
     d3d11-call-diagnostics: bool,
     present-cpu-sets: bool,
     hybrid: bool,
@@ -1140,6 +1142,24 @@ component Detail inherits Rectangle {
                         checked: root.settings.advanced.rtss-osd;
                         enabled: !root.busy;
                         changed(value) => { root.advanced-changed("rtss_osd", value ? 1 : 0); }
+                    }
+                    OptionSwitch {
+                        label: "On-screen display";
+                        help: "Frame rate, frame time and a frame time graph in a corner of the game. Shift+F12 shows or hides it while playing.";
+                        checked: root.settings.advanced.osd;
+                        enabled: !root.busy;
+                        changed(value) => { root.advanced-changed("osd", value ? 1 : 0); }
+                    }
+                    if root.settings.advanced.osd: PropRow {
+                        label: "Display corner";
+                        help: "Where the on-screen display sits.";
+                        Stepper {
+                            width: 170px;
+                            enabled: !root.busy;
+                            model: ["Top left", "Top right", "Bottom left", "Bottom right"];
+                            current-index: root.settings.advanced.osd-corner;
+                            selected => { root.advanced-changed("osd_corner", self.current-index); }
+                        }
                     }
                     if root.settings.d3d11: PropRow {
                         label: "VRAM cap";

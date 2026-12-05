@@ -31,6 +31,7 @@ set(layer_sources
   limiter.cpp
   low_latency.cpp
   osd.cpp
+  overlay.cpp
   prediction.cpp
   memory.cpp
   mip_feedback.cpp

@@ -185,7 +185,7 @@ focus, the primary monitor).
   on-screen display, twice a second: cap, frame rate, mean wait, predicted work, margin, and whether the GPU
   is the limit or presents are locked to vertical blanks. It uses one OSD slot of RTSS's public shared memory
   (owner "Tessera", freed when the game exits; after a crash the slot keeps its last text until the next
-  session reuses it or RTSS restarts); the layer draws nothing itself.
+  session reuses it or RTSS restarts).
 - `limiter_mode=0` waits just before the present: steady, up to one interval of added latency.
 - `limiter_mode=2` waits only at the frame start: lowest latency, uneven cadence.
 
@@ -229,6 +229,27 @@ Stutters on screen count intervals over twice their median, with how many a CPU 
 CPU spikes never reached the screen. Vulkan records the frame start and the present only (no GPU times). With
 administrator rights, PresentMon's display times (`MsBetweenDisplayChange`) are the reference to check it.
 `cargo run -p tessera-core --example session -- <file.tsess> --trace` prints the numbers.
+
+### On-screen display (`osd`)
+
+`osd=1` (off by default) shows the frame rate, the frame time and a graph of the last 256 frame times (spikes
+over twice the average in orange) in a small opaque box in a corner of the game. It works on D3D11, D3D12 and
+Vulkan, on the game's main swap chain only, and with or without an FPS limit.
+
+- `osd_key` (default `shift+f12`) shows or hides it while the game window has focus: `shift`, `ctrl` and
+  `alt` joined with `+` to one key (`f1`-`f24`, `a`-`z`, `0`-`9`, `insert`, `home`, `end`, `pageup`,
+  `pagedown`, `scrolllock`, `pause`); `none` turns the key off.
+- `osd_corner`: 0 top left (default), 1 top right, 2 bottom left, 3 bottom right.
+
+Cost: the box (160x50 pixels at 1080p, scaled with the height) is drawn on the CPU with a built-in font and
+copied into the frame right before the present: one GPU copy, no shaders and no change to the game's pipeline
+state. D3D11 copies from a texture of its own; D3D12 and Vulkan record one copy on the present queue (Vulkan:
+the swap chain is made with transfer destination usage, and the present waits on the copy instead of the
+game's semaphores). A frame whose copy slot is still in use goes without the box instead of waiting. Formats:
+8-bit RGBA/BGRA, 10-bit RGB (on an output in HDR10 mode, or a Vulkan HDR10 colour space, encoded as ST.2084 at about 200 nits) and 16-bit float; others log `osd: not drawn` and show nothing. The log shows
+`osd: drawing (...)` once.
+
+The app's Settings tab has On-screen display and its corner.
 
 Benches: `d3d11_smoke --limiter-bench <fps> <csv> [d3d12]` measures the three modes on a D3D11 (or D3D12
 flip) swap chain with a noisy synthetic load; `tessera_vulkan_present <fps> <csv>` (built with `-Vulkan`)

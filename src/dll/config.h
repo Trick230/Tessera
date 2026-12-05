@@ -17,6 +17,10 @@ struct Config {
     int limiter_tearline_us = 0;  // scan line sync (limiter_vblank, no V-Sync): present this long after the blank starts
     bool limiter_game_sleep = false;  // P1 mode 1: hold the game thread's frame start (Reflex, Anti-Lag 2, XeLL)
     bool rtss_osd = false;      // D4: limiter numbers in RTSS's on-screen display (when RTSS runs)
+    bool osd = false;           // D6: the layer's own on-screen display (frame rate, frame time graph)
+    int osd_key = 0x7B;         // virtual key that shows and hides it (F12), 0 = none
+    int osd_mods = 1;           // with: 1 Shift, 2 Ctrl, 4 Alt
+    int osd_corner = 0;         // 0 top left, 1 top right, 2 bottom left, 3 bottom right
     bool frame_trace = true;    // D5: per frame start, present, GPU done and refresh rate in the session
     bool limiter_gpu = true;    // P1 mode 1: hold frame starts on GPU completion when the GPU is the limit
     bool limiter_reflex = false;  // P1: NVIDIA Reflex low latency mode + boost for D3D11/D3D12/Vulkan games without it

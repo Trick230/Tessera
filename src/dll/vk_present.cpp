@@ -18,6 +18,7 @@
 #include "limiter.h"
 #include "log.h"
 #include "low_latency.h"
+#include "overlay.h"
 #include "pacing.h"
 #include "session.h"
 
@@ -74,12 +75,13 @@ using PFN_GetDeviceQueue2 = void(VKAPI*)(VkHandle, const void*, VkHandle*);
 using PFN_DestroyDevice = void(VKAPI*)(VkHandle, const void*);
 struct QueueOwner {
     VkHandle queue, device;
+    uint32_t family;  // UINT32_MAX unknown
 };
 constexpr int kMaxQueues = 64;
 QueueOwner g_queues[kMaxQueues];
 SRWLOCK g_queue_lock = SRWLOCK_INIT;
 
-void queue_record(VkHandle device, VkHandle queue) {
+void queue_record(VkHandle device, VkHandle queue, uint32_t family) {
     if (!device || !queue) return;
     AcquireSRWLockExclusive(&g_queue_lock);
     QueueOwner* free_slot = nullptr;
@@ -87,12 +89,13 @@ void queue_record(VkHandle device, VkHandle queue) {
     for (QueueOwner& q : g_queues) {
         if (q.queue == queue) {
             q.device = device;
+            q.family = family;
             known = true;
             break;
         }
         if (!q.queue && !free_slot) free_slot = &q;
     }
-    if (!known && free_slot) *free_slot = {queue, device};
+    if (!known && free_slot) *free_slot = {queue, device, family};
     ReleaseSRWLockExclusive(&g_queue_lock);
 }
 
@@ -538,6 +541,8 @@ bool vk_reflex_frame_start(VkChain* c) {
 }  // namespace
 
 extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPresentInfoKHR* info);
+static uint64_t vk_osd_draw(VkHandle queue, const VkPresentInfoKHR* info);
+static void vk_osd_forget_device(VkHandle device);
 extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetDeviceProcAddr(VkHandle device, const char* name);
 extern "C" void VKAPI Tessera_vkGetDeviceQueue(VkHandle device, uint32_t family, uint32_t index, VkHandle* queue);
 extern "C" void VKAPI Tessera_vkGetDeviceQueue2(VkHandle device, const void* info, VkHandle* queue);
@@ -571,6 +576,10 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
         if (ids && (mode == kModeFifo || mode == kModeFifoRelaxed)) vp.pending = vk_pending;
     }
     ++t_depth;
+    // D6: the box goes into the image before the limiter's wait; the present
+    // then waits for our copy instead of the game's semaphores.
+    const uint64_t osd_sem =
+        tessera::config().osd && tessera::pacing_main_chain(chain) ? vk_osd_draw(queue, info) : 0;
     AcquireSRWLockExclusive(&g_ring_lock);
     const uint32_t waited = tessera::pace_before_present_any(chain, ring_for(queue), vc ? &vp : nullptr);
     ReleaseSRWLockExclusive(&g_ring_lock);
@@ -596,6 +605,13 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
             use = &mine;
         }
     }
+    VkPresentInfoKHR with_osd;
+    if (osd_sem) {
+        with_osd = *use;
+        with_osd.waitSemaphoreCount = 1;
+        with_osd.pWaitSemaphores = &osd_sem;
+        use = &with_osd;
+    }
     const VkResult r = fn(queue, use);
     if (r == kSuccess || r == kSuboptimal) {
         if (id) vc->last_id = id;
@@ -614,14 +630,20 @@ extern "C" void VKAPI Tessera_vkGetDeviceQueue(VkHandle device, uint32_t family,
     const auto fn = real<PFN_GetDeviceQueue>(tessera::exports::kvkGetDeviceQueue);
     if (!fn) return;
     fn(device, family, index, queue);
-    if (queue) queue_record(device, *queue);
+    if (queue) queue_record(device, *queue, family);
 }
 
 extern "C" void VKAPI Tessera_vkGetDeviceQueue2(VkHandle device, const void* info, VkHandle* queue) {
     const auto fn = real<PFN_GetDeviceQueue2>(tessera::exports::kvkGetDeviceQueue2);
     if (!fn) return;
     fn(device, info, queue);
-    if (queue) queue_record(device, *queue);
+    // VkDeviceQueueInfo2: sType, pNext, flags, queueFamilyIndex, queueIndex.
+    struct Info2 {
+        int32_t sType;
+        const void* pNext;
+        uint32_t flags, family, index;
+    };
+    if (queue) queue_record(device, *queue, info ? static_cast<const Info2*>(info)->family : UINT32_MAX);
 }
 
 static void forget_sleep_device(VkHandle device);
@@ -639,6 +661,7 @@ extern "C" void VKAPI Tessera_vkDestroyDevice(VkHandle device, const void* alloc
             if (q.device == device) q = {};
         ReleaseSRWLockExclusive(&g_queue_lock);
         forget_sleep_device(device);
+        vk_osd_forget_device(device);
         AcquireSRWLockExclusive(&g_vk_lock);
         if (VkDev* d = vk_dev(device)) {
             for (VkChain& c : g_vk_chain)
@@ -829,11 +852,479 @@ void track_device(VkHandle device, const DevicePlan& p) {
 }
 }  // namespace
 
+
+// ---------------------------------------------------------------------------
+// D6 on-screen display (osd=1) on Vulkan. Swap chains are made with transfer
+// destination usage added; at the present of the main chain the box is
+// copied from a host-visible buffer into the image, in a submission on the
+// present queue that waits for the game's semaphores and signals one of
+// ours, which the present then waits for instead. Everything is kept per
+// swap chain image: an image is handed back to the game only after it was
+// shown, so its semaphore and command buffer are free again by then (a
+// fence still pending skips the box rather than wait).
+namespace {
+using VkBufferH = uint64_t;
+using VkMemory = uint64_t;
+using VkPool = uint64_t;
+using VkImage = uint64_t;
+struct VkCmdPoolInfo {
+    int32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    uint32_t family;
+};
+struct VkCmdAllocInfo {
+    int32_t sType;
+    const void* pNext;
+    VkPool pool;
+    int32_t level;
+    uint32_t count;
+};
+struct VkCmdBeginInfo {
+    int32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    const void* inheritance;
+};
+struct VkBufferInfo {
+    int32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    uint64_t size;
+    uint32_t usage;
+    int32_t sharing;
+    uint32_t family_count;
+    const uint32_t* families;
+};
+struct VkMemReqs {
+    uint64_t size, alignment;
+    uint32_t types;
+};
+struct VkMemAllocInfo {
+    int32_t sType;
+    const void* pNext;
+    uint64_t size;
+    uint32_t type;
+};
+struct VkMemProps {
+    uint32_t type_count;
+    struct {
+        uint32_t flags, heap;
+    } types[32];
+    uint32_t heap_count;
+    struct {
+        uint64_t size;
+        uint32_t flags;
+    } heaps[16];
+};
+struct VkQueueFamily {
+    uint32_t flags, count, timestamp_bits, gran_w, gran_h, gran_d;
+};
+struct VkSubmitInfo {
+    int32_t sType;
+    const void* pNext;
+    uint32_t wait_count;
+    const uint64_t* waits;
+    const uint32_t* wait_stages;
+    uint32_t cb_count;
+    const VkHandle* cbs;
+    uint32_t signal_count;
+    const uint64_t* signals;
+};
+struct VkImageBarrier {
+    int32_t sType;
+    const void* pNext;
+    uint32_t src_access, dst_access;
+    int32_t old_layout, new_layout;
+    uint32_t src_family, dst_family;
+    VkImage image;
+    uint32_t aspect, base_mip, mips, base_layer, layers;
+};
+struct VkBufferImageCopy {
+    uint64_t offset;
+    uint32_t row_length, image_height;
+    uint32_t aspect, mip, base_layer, layers;
+    int32_t x, y, z;
+    uint32_t w, h, d;
+};
+#ifdef _WIN64
+static_assert(sizeof(VkSubmitInfo) == 72 && sizeof(VkImageBarrier) == 72 && sizeof(VkBufferImageCopy) == 56 &&
+                  sizeof(VkMemProps) == 520 && sizeof(VkBufferInfo) == 56,
+              "Vulkan layout");
+#endif
+constexpr int32_t kStSubmit = 4, kStMemAlloc = 5, kStBuffer = 12, kStCmdPool = 39, kStCmdAlloc = 40,
+                  kStCmdBegin = 42, kStImageBarrier = 45;
+constexpr uint32_t kStageTransfer = 0x1000, kStageBottom = 0x2000, kStageAll = 0x10000, kAccessTransferWrite = 0x1000,
+                   kAccessMemoryWrite = 0x10000;
+constexpr int32_t kColorSpaceHdr10 = 1000104002;  // VK_COLOR_SPACE_HDR10_ST2084_EXT
+constexpr int32_t kLayoutTransferDst = 7, kLayoutPresent = 1000001002;
+constexpr uint32_t kUsageTransferDst = 2;
+
+using PFN_GetSwapImages = VkResult(VKAPI*)(VkHandle, VkSwapchainKHR, uint32_t*, VkImage*);
+using PFN_MemProps = void(VKAPI*)(VkHandle, VkMemProps*);
+using PFN_QueueFamilies = void(VKAPI*)(VkHandle, uint32_t*, VkQueueFamily*);
+using PFN_CreatePool = VkResult(VKAPI*)(VkHandle, const VkCmdPoolInfo*, const void*, VkPool*);
+using PFN_DestroyPool = void(VKAPI*)(VkHandle, VkPool, const void*);
+using PFN_AllocCmd = VkResult(VKAPI*)(VkHandle, const VkCmdAllocInfo*, VkHandle*);
+using PFN_BeginCmd = VkResult(VKAPI*)(VkHandle, const VkCmdBeginInfo*);
+using PFN_EndCmd = VkResult(VKAPI*)(VkHandle);
+using PFN_ResetCmd = VkResult(VKAPI*)(VkHandle, uint32_t);
+using PFN_CmdBarrier = void(VKAPI*)(VkHandle, uint32_t, uint32_t, uint32_t, uint32_t, const void*, uint32_t,
+                                    const void*, uint32_t, const VkImageBarrier*);
+using PFN_CmdCopy = void(VKAPI*)(VkHandle, VkBufferH, VkImage, int32_t, uint32_t, const VkBufferImageCopy*);
+using PFN_CreateBuffer = VkResult(VKAPI*)(VkHandle, const VkBufferInfo*, const void*, VkBufferH*);
+using PFN_DestroyBuffer = void(VKAPI*)(VkHandle, VkBufferH, const void*);
+using PFN_BufferReqs = void(VKAPI*)(VkHandle, VkBufferH, VkMemReqs*);
+using PFN_AllocMem = VkResult(VKAPI*)(VkHandle, const VkMemAllocInfo*, const void*, VkMemory*);
+using PFN_FreeMem = void(VKAPI*)(VkHandle, VkMemory, const void*);
+using PFN_BindBuffer = VkResult(VKAPI*)(VkHandle, VkBufferH, VkMemory, uint64_t);
+using PFN_MapMem = VkResult(VKAPI*)(VkHandle, VkMemory, uint64_t, uint64_t, uint32_t, void**);
+using PFN_Submit = VkResult(VKAPI*)(VkHandle, uint32_t, const VkSubmitInfo*, VkFence);
+struct VkSurfaceCaps {
+    uint32_t min_images, max_images;
+    uint32_t cur_w, cur_h, min_w, min_h, max_w, max_h;
+    uint32_t max_layers, transforms, cur_transform, alpha, usage;
+};
+using PFN_SurfaceCaps = VkResult(VKAPI*)(VkHandle, uint64_t, VkSurfaceCaps*);
+
+// The physical device of each device (memory types, queue families).
+struct DevPhys {
+    VkHandle device, phys;
+};
+DevPhys g_dev_phys[8];
+SRWLOCK g_osd_lock = SRWLOCK_INIT;  // the tables below; the present path holds it while drawing
+
+void record_phys(VkHandle device, VkHandle phys) {
+    AcquireSRWLockExclusive(&g_osd_lock);
+    DevPhys* free_slot = nullptr;
+    for (DevPhys& d : g_dev_phys) {
+        if (d.device == device) free_slot = &d;
+        if (!free_slot && !d.device) free_slot = &d;
+    }
+    if (free_slot) *free_slot = {device, phys};
+    ReleaseSRWLockExclusive(&g_osd_lock);
+}
+
+struct OsdFns {
+    PFN_GetSwapImages images;
+    PFN_CreatePool create_pool;
+    PFN_DestroyPool destroy_pool;
+    PFN_AllocCmd alloc_cmd;
+    PFN_BeginCmd begin;
+    PFN_EndCmd end;
+    PFN_ResetCmd reset_cmd;
+    PFN_CmdBarrier barrier;
+    PFN_CmdCopy copy;
+    PFN_CreateBuffer create_buffer;
+    PFN_DestroyBuffer destroy_buffer;
+    PFN_BufferReqs buffer_reqs;
+    PFN_AllocMem alloc_mem;
+    PFN_FreeMem free_mem;
+    PFN_BindBuffer bind;
+    PFN_MapMem map;
+    PFN_CreateFence create_fence;
+    PFN_DestroyFence destroy_fence;
+    PFN_ResetFences reset_fences;
+    PFN_GetFenceStatus fence_status;
+    PFN_WaitForFences wait_fences;
+    PFN_CreateSemaphore create_sem;
+    PFN_DestroySemaphore destroy_sem;
+    PFN_Submit submit;
+    bool load(VkHandle device) {
+        const auto gdpa = real<PFN_GetDeviceProcAddr>(tessera::exports::kvkGetDeviceProcAddr);
+        if (!gdpa) return false;
+        auto get = [&](const char* n) { return gdpa(device, n); };
+        images = reinterpret_cast<PFN_GetSwapImages>(get("vkGetSwapchainImagesKHR"));
+        create_pool = reinterpret_cast<PFN_CreatePool>(get("vkCreateCommandPool"));
+        destroy_pool = reinterpret_cast<PFN_DestroyPool>(get("vkDestroyCommandPool"));
+        alloc_cmd = reinterpret_cast<PFN_AllocCmd>(get("vkAllocateCommandBuffers"));
+        begin = reinterpret_cast<PFN_BeginCmd>(get("vkBeginCommandBuffer"));
+        end = reinterpret_cast<PFN_EndCmd>(get("vkEndCommandBuffer"));
+        reset_cmd = reinterpret_cast<PFN_ResetCmd>(get("vkResetCommandBuffer"));
+        barrier = reinterpret_cast<PFN_CmdBarrier>(get("vkCmdPipelineBarrier"));
+        copy = reinterpret_cast<PFN_CmdCopy>(get("vkCmdCopyBufferToImage"));
+        create_buffer = reinterpret_cast<PFN_CreateBuffer>(get("vkCreateBuffer"));
+        destroy_buffer = reinterpret_cast<PFN_DestroyBuffer>(get("vkDestroyBuffer"));
+        buffer_reqs = reinterpret_cast<PFN_BufferReqs>(get("vkGetBufferMemoryRequirements"));
+        alloc_mem = reinterpret_cast<PFN_AllocMem>(get("vkAllocateMemory"));
+        free_mem = reinterpret_cast<PFN_FreeMem>(get("vkFreeMemory"));
+        bind = reinterpret_cast<PFN_BindBuffer>(get("vkBindBufferMemory"));
+        map = reinterpret_cast<PFN_MapMem>(get("vkMapMemory"));
+        create_fence = reinterpret_cast<PFN_CreateFence>(get("vkCreateFence"));
+        destroy_fence = reinterpret_cast<PFN_DestroyFence>(get("vkDestroyFence"));
+        reset_fences = reinterpret_cast<PFN_ResetFences>(get("vkResetFences"));
+        fence_status = reinterpret_cast<PFN_GetFenceStatus>(get("vkGetFenceStatus"));
+        wait_fences = reinterpret_cast<PFN_WaitForFences>(get("vkWaitForFences"));
+        create_sem = reinterpret_cast<PFN_CreateSemaphore>(get("vkCreateSemaphore"));
+        destroy_sem = reinterpret_cast<PFN_DestroySemaphore>(get("vkDestroySemaphore"));
+        submit = reinterpret_cast<PFN_Submit>(get("vkQueueSubmit"));
+        return images && create_pool && destroy_pool && alloc_cmd && begin && end && reset_cmd && barrier && copy &&
+               create_buffer && destroy_buffer && buffer_reqs && alloc_mem && free_mem && bind && map &&
+               create_fence && destroy_fence && reset_fences && fence_status && wait_fences && create_sem &&
+               destroy_sem && submit;
+    }
+};
+
+// Semaphores of freed chains: the present engine may still wait on one, so
+// they are kept for the device's next chain and destroyed with the device.
+struct SpareSem {
+    VkHandle device;
+    uint64_t sem;
+};
+SpareSem g_spare[64];
+
+constexpr int kOsdImages = 8;
+struct OsdChain {
+    VkSwapchainKHR sc = 0;  // 0: free slot
+    VkHandle device = nullptr;
+    OsdFns fn = {};  // the device's own functions
+    int32_t format = 0;
+    bool pq = false;  // HDR10 (ST.2084) colour space
+    uint32_t width = 0, height = 0;
+    bool made = false, bad = false;
+    uint32_t family = 0;
+    uint32_t mem_type = 0;
+    uint32_t n_images = 0;
+    VkImage image[kOsdImages] = {};
+    VkPool pool = 0;
+    VkHandle cb[kOsdImages] = {};
+    VkFence fence[kOsdImages] = {};
+    uint64_t sem[kOsdImages] = {};
+    bool pending[kOsdImages] = {};  // a submission of ours will signal fence[i]
+    VkBufferH buf[kOsdImages] = {};
+    VkMemory mem[kOsdImages] = {};
+    void* map[kOsdImages] = {};
+    uint64_t buf_size[kOsdImages] = {};
+};
+OsdChain g_osd[4];
+
+
+tessera::overlay::PixelKind vk_kind(int32_t f) {
+    switch (f) {
+        case 37:
+        case 43: return tessera::overlay::kRGBA8;    // R8G8B8A8 UNORM / SRGB
+        case 44:
+        case 50: return tessera::overlay::kBGRA8;    // B8G8R8A8 UNORM / SRGB
+        case 64: return tessera::overlay::kRGB10A2;  // A2B10G10R10_UNORM_PACK32: R in the low bits
+        case 97: return tessera::overlay::kRGBA16F;  // R16G16B16A16_SFLOAT
+        default: return tessera::overlay::kNone;
+    }
+}
+
+OsdChain* osd_chain(VkSwapchainKHR sc) {  // under g_osd_lock
+    for (OsdChain& c : g_osd)
+        if (sc && c.sc == sc) return &c;
+    return nullptr;
+}
+
+// Frees a chain's objects (its device still alive); waits up to a second
+// for copies still running.
+void osd_free(OsdChain& c, bool device_gone) {
+    if (c.made && c.fn.destroy_pool) {
+        const OsdFns& f = c.fn;
+        for (uint32_t i = 0; i < kOsdImages; ++i) {
+            if (c.fence[i]) {
+                if (c.pending[i]) f.wait_fences(c.device, 1, &c.fence[i], 1, 1000000000ull);
+                f.destroy_fence(c.device, c.fence[i], nullptr);
+            }
+            if (c.sem[i]) {
+                SpareSem* slot = nullptr;
+                if (!device_gone)
+                    for (SpareSem& sp : g_spare)
+                        if (!sp.sem) {
+                            slot = &sp;
+                            break;
+                        }
+                if (slot) *slot = {c.device, c.sem[i]};
+                else f.destroy_sem(c.device, c.sem[i], nullptr);
+            }
+            if (c.buf[i]) f.destroy_buffer(c.device, c.buf[i], nullptr);
+            if (c.mem[i]) f.free_mem(c.device, c.mem[i], nullptr);
+        }
+        if (c.pool) f.destroy_pool(c.device, c.pool, nullptr);
+    }
+    c = OsdChain{};
+}
+
+// The chain's objects for presenting from `queue` (family from vkGetDeviceQueue).
+bool osd_make(OsdChain& c, uint32_t family) {
+    c.made = true;
+    if (!c.fn.load(c.device)) {
+        c.fn = OsdFns{};
+        return false;
+    }
+    const OsdFns& g_fn = c.fn;
+    VkHandle phys = nullptr;
+    for (const DevPhys& d : g_dev_phys)
+        if (d.device == c.device) phys = d.phys;
+    const auto mem_props = real<PFN_MemProps>(tessera::exports::kvkGetPhysicalDeviceMemoryProperties);
+    const auto families = real<PFN_QueueFamilies>(tessera::exports::kvkGetPhysicalDeviceQueueFamilyProperties);
+    if (!phys || !mem_props || !families) return false;
+    // Copies at any offset need a queue with graphics or compute (granularity 1).
+    VkQueueFamily fam[16];
+    uint32_t n = 16;
+    families(phys, &n, fam);
+    if (family >= n || !(fam[family].flags & 3) || fam[family].gran_w != 1 || fam[family].gran_h != 1) return false;
+    VkMemProps mp;
+    mem_props(phys, &mp);
+    c.mem_type = UINT32_MAX;
+    for (uint32_t i = 0; i < mp.type_count && c.mem_type == UINT32_MAX; ++i)
+        if ((mp.types[i].flags & 6) == 6) c.mem_type = i;  // host visible and coherent
+    if (c.mem_type == UINT32_MAX) return false;
+    c.n_images = kOsdImages;
+    if (g_fn.images(c.device, c.sc, &c.n_images, c.image) < 0 || !c.n_images) return false;  // more: incomplete, fine
+    c.family = family;
+    const VkCmdPoolInfo pi{kStCmdPool, nullptr, 2, family};  // RESET_COMMAND_BUFFER
+    if (g_fn.create_pool(c.device, &pi, nullptr, &c.pool) != kSuccess) return false;
+    const VkCmdAllocInfo ai{kStCmdAlloc, nullptr, c.pool, 0, c.n_images};
+    if (g_fn.alloc_cmd(c.device, &ai, c.cb) != kSuccess) return false;
+    const VkFenceCreateInfo fi{kFenceCreateInfo, nullptr, 1};  // signalled: the first use does not wait
+    const VkSemaphoreCreateInfo si{kStSemaphoreCreate, nullptr, 0};
+    for (uint32_t i = 0; i < c.n_images; ++i) {
+        // Dispatchable command buffers take the device's dispatch pointer from the loader.
+        *reinterpret_cast<void**>(c.cb[i]) = *reinterpret_cast<void**>(c.device);
+        if (g_fn.create_fence(c.device, &fi, nullptr, &c.fence[i]) != kSuccess) return false;
+        for (SpareSem& sp : g_spare)
+            if (sp.sem && sp.device == c.device) {
+                c.sem[i] = sp.sem;
+                sp = {};
+                break;
+            }
+        if (!c.sem[i] && g_fn.create_sem(c.device, &si, nullptr, &c.sem[i]) != kSuccess) return false;
+    }
+    return true;
+}
+
+// The staging buffer of image `i`, at least `size` bytes.
+bool osd_buffer(OsdChain& c, uint32_t i, uint64_t size) {
+    if (c.buf_size[i] >= size) return true;
+    const OsdFns& g_fn = c.fn;
+    if (c.buf[i]) g_fn.destroy_buffer(c.device, c.buf[i], nullptr);
+    if (c.mem[i]) g_fn.free_mem(c.device, c.mem[i], nullptr);
+    c.buf[i] = c.mem[i] = 0;
+    c.map[i] = nullptr;
+    c.buf_size[i] = 0;
+    const VkBufferInfo bi{kStBuffer, nullptr, 0, size, 1, 0, 0, nullptr};  // TRANSFER_SRC, exclusive
+    VkMemReqs req;
+    if (g_fn.create_buffer(c.device, &bi, nullptr, &c.buf[i]) != kSuccess) return false;
+    g_fn.buffer_reqs(c.device, c.buf[i], &req);
+    if (!(req.types & (1u << c.mem_type))) return false;
+    const VkMemAllocInfo mi{kStMemAlloc, nullptr, req.size, c.mem_type};
+    if (g_fn.alloc_mem(c.device, &mi, nullptr, &c.mem[i]) != kSuccess ||
+        g_fn.bind(c.device, c.buf[i], c.mem[i], 0) != kSuccess ||
+        g_fn.map(c.device, c.mem[i], 0, size, 0, &c.map[i]) != kSuccess)
+        return false;
+    c.buf_size[i] = size;
+    return true;
+}
+}  // namespace
+
+// The present of the main chain: draws the box into its image and returns
+// the semaphore the present must wait for instead of the game's (0: not
+// drawn, present as the game asked).
+static uint64_t vk_osd_draw(VkHandle queue, const VkPresentInfoKHR* info) {
+    const VkSwapchainKHR sc = info->pSwapchains[0];
+    const uint32_t idx = info->pImageIndices ? info->pImageIndices[0] : UINT32_MAX;
+    uint32_t family = UINT32_MAX;
+    AcquireSRWLockShared(&g_queue_lock);
+    for (const QueueOwner& q : g_queues)
+        if (q.queue == queue) family = q.family;
+    ReleaseSRWLockShared(&g_queue_lock);
+    uint64_t sem = 0;
+    AcquireSRWLockExclusive(&g_osd_lock);
+    OsdChain* c = osd_chain(sc);
+    tessera::overlay::Box b;
+    const tessera::overlay::PixelKind kind = c ? vk_kind(c->format) : tessera::overlay::kNone;
+    // The frame is counted even when the box cannot be drawn (it keeps the graph).
+    const bool fits = c && tessera::overlay::frame(static_cast<int>(c->width), static_cast<int>(c->height), b);
+    static bool logged = false;
+    if (fits && !c->made && !c->bad && family != UINT32_MAX) {
+        c->bad = kind == tessera::overlay::kNone || !osd_make(*c, family);
+        if (!logged) {
+            logged = true;
+            tessera::logf(c->bad ? "osd: not drawn (Vulkan, format %d, queue family %u)"
+                                 : "osd: drawing (Vulkan, format %d)",
+                          c->format, family);
+        }
+    }
+    if (fits && c->made && !c->bad && family == c->family && idx < c->n_images &&
+        info->waitSemaphoreCount <= 8 && c->fn.fence_status(c->device, c->fence[idx]) == kSuccess) {
+        const OsdFns& g_fn = c->fn;
+        c->pending[idx] = false;
+        const uint32_t bpp = kind == tessera::overlay::kRGBA16F ? 8 : 4;
+        const uint64_t size = static_cast<uint64_t>(b.w) * b.h * bpp;
+        if (osd_buffer(*c, idx, size)) {
+            tessera::overlay::write(kind, c->map[idx], static_cast<size_t>(b.w) * bpp, c->pq);
+            const VkHandle cb = c->cb[idx];
+            const VkCmdBeginInfo bi{kStCmdBegin, nullptr, 1, nullptr};  // one time submit
+            // From every earlier command on the queue: a game may present without
+            // semaphores, its render pass ordered only by submission order.
+            VkImageBarrier bar{kStImageBarrier, nullptr, kAccessMemoryWrite, kAccessTransferWrite, kLayoutPresent,
+                               kLayoutTransferDst,
+                               UINT32_MAX, UINT32_MAX, c->image[idx], 1, 0, 1, 0, 1};
+            const VkBufferImageCopy region{0, 0, 0, 1, 0, 0, 1, b.x, b.y, 0,
+                                           static_cast<uint32_t>(b.w), static_cast<uint32_t>(b.h), 1};
+            if (g_fn.reset_cmd(cb, 0) == kSuccess && g_fn.begin(cb, &bi) == kSuccess) {
+                g_fn.barrier(cb, kStageAll, kStageTransfer, 0, 0, nullptr, 0, nullptr, 1, &bar);
+                g_fn.copy(cb, c->buf[idx], c->image[idx], kLayoutTransferDst, 1, &region);
+                bar.src_access = kAccessTransferWrite;
+                bar.dst_access = 0;
+                bar.old_layout = kLayoutTransferDst;
+                bar.new_layout = kLayoutPresent;
+                g_fn.barrier(cb, kStageTransfer, kStageBottom, 0, 0, nullptr, 0, nullptr, 1, &bar);
+                uint32_t stages[8];
+                for (uint32_t i = 0; i < info->waitSemaphoreCount; ++i) stages[i] = kStageAll;
+                const VkSubmitInfo si{kStSubmit, nullptr, info->waitSemaphoreCount, info->pWaitSemaphores, stages,
+                                      1, &cb, 1, &c->sem[idx]};
+                if (g_fn.end(cb) == kSuccess && g_fn.reset_fences(c->device, 1, &c->fence[idx]) == kSuccess) {
+                    if (g_fn.submit(queue, 1, &si, c->fence[idx]) == kSuccess) {
+                        sem = c->sem[idx];
+                        c->pending[idx] = true;
+                    } else {
+                        c->bad = true;
+                        tessera::logf("osd: vkQueueSubmit failed, off for this swap chain");
+                    }
+                }
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_osd_lock);
+    return sem;
+}
+
+// vkDestroyDevice: the device's chains go (the game waited for its queues).
+static void vk_osd_forget_device(VkHandle device) {
+    AcquireSRWLockExclusive(&g_osd_lock);
+    OsdFns fns = {};
+    for (OsdChain& c : g_osd)
+        if (c.sc && c.device == device) {
+            if (c.fn.destroy_sem) fns = c.fn;
+            osd_free(c, true);
+        }
+    // Spare semaphores: the game made its device idle before destroying it.
+    if (!fns.destroy_sem) fns.destroy_sem = reinterpret_cast<PFN_DestroySemaphore>(
+        real<PFN_GetDeviceProcAddr>(tessera::exports::kvkGetDeviceProcAddr)
+            ? real<PFN_GetDeviceProcAddr>(tessera::exports::kvkGetDeviceProcAddr)(device, "vkDestroySemaphore")
+            : nullptr);
+    for (SpareSem& sp : g_spare)
+        if (sp.sem && sp.device == device) {
+            if (fns.destroy_sem) fns.destroy_sem(device, sp.sem, nullptr);
+            sp = {};
+        }
+    for (DevPhys& d : g_dev_phys)
+        if (d.device == device) d = {};
+    ReleaseSRWLockExclusive(&g_osd_lock);
+}
+
 extern "C" VkResult VKAPI Tessera_vkCreateDevice(VkHandle phys, const VkDeviceCreateInfo* ci, const void* alloc,
                                                  VkHandle* out) {
     const auto fn = real<PFN_CreateDevice>(tessera::exports::kvkCreateDevice);
     if (!fn) return kDeviceLost;
-    if (!ci || !out || !wanted()) return fn(phys, ci, alloc, out);
+    if (!ci || !out || !wanted()) {
+        const VkResult r = fn(phys, ci, alloc, out);
+        if (r == kSuccess && out) record_phys(*out, phys);
+        return r;
+    }
     DevicePlan p;
     if (!plan_device(phys, ci, p)) return fn(phys, ci, alloc, out);
     const uint32_t n = ci->enabledExtensionCount + p.n_ext;
@@ -853,9 +1344,12 @@ extern "C" VkResult VKAPI Tessera_vkCreateDevice(VkHandle phys, const VkDeviceCr
     HeapFree(GetProcessHeap(), 0, names);
     if (r != kSuccess) {
         tessera::logf("vulkan: device creation failed with the additions (%d); made as the game asked", r);
-        return fn(phys, ci, alloc, out);
+        r = fn(phys, ci, alloc, out);
+        if (r == kSuccess) record_phys(*out, phys);
+        return r;
     }
     track_device(*out, p);
+    record_phys(*out, phys);
     return r;
 }
 
@@ -865,13 +1359,53 @@ extern "C" VkResult VKAPI Tessera_vkCreateDevice(VkHandle phys, const VkDeviceCr
 // without it.
 extern "C" VkResult VKAPI Tessera_vkCreateSwapchainKHR(VkHandle device, const VkSwapchainCreateInfoKHR* ci,
                                                        const void* alloc, VkSwapchainKHR* out) {
-    const auto fn = real<PFN_CreateSwapchain>(tessera::exports::kvkCreateSwapchainKHR);
-    if (!fn) return kDeviceLost;
-    if (!ci || !out || !wanted()) return fn(device, ci, alloc, out);
+    const auto real_fn = real<PFN_CreateSwapchain>(tessera::exports::kvkCreateSwapchainKHR);
+    if (!real_fn) return kDeviceLost;
+    // D6: transfer destination usage for the box's copy; refused, made as asked.
+    tessera::config_load();
+    bool osd = ci && out && tessera::config().osd && layer_on();
+    if (osd && !(ci->imageUsage & kUsageTransferDst)) {
+        // Only when the surface allows it: a failed creation retires the old
+        // swap chain, so there is no second try.
+        VkHandle phys = nullptr;
+        AcquireSRWLockShared(&g_osd_lock);
+        for (const DevPhys& dp : g_dev_phys)
+            if (dp.device == device) phys = dp.phys;
+        ReleaseSRWLockShared(&g_osd_lock);
+        const auto caps_fn = real<PFN_SurfaceCaps>(tessera::exports::kvkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+        VkSurfaceCaps caps{};
+        osd = phys && caps_fn && caps_fn(phys, ci->surface, &caps) == kSuccess && (caps.usage & kUsageTransferDst);
+        if (!osd) tessera::logf("osd: the surface does not take transfer usage; no box on this swap chain");
+    }
+    auto fn = [&](VkHandle dev, const VkSwapchainCreateInfoKHR* info, const void* a, VkSwapchainKHR* o) {
+        if (osd && !(info->imageUsage & kUsageTransferDst)) {
+            VkSwapchainCreateInfoKHR with = *info;
+            with.imageUsage |= kUsageTransferDst;
+            return real_fn(dev, &with, a, o);
+        }
+        return real_fn(dev, info, a, o);
+    };
+    auto record_osd = [&](VkResult r) {
+        if (r != kSuccess || !osd) return r;
+        AcquireSRWLockExclusive(&g_osd_lock);
+        for (OsdChain& oc : g_osd)
+            if (!oc.sc) {
+                oc.device = device;
+                oc.format = ci->imageFormat;
+                oc.pq = ci->imageColorSpace == kColorSpaceHdr10;
+                oc.width = ci->width;
+                oc.height = ci->height;
+                oc.sc = *out;
+                break;
+            }
+        ReleaseSRWLockExclusive(&g_osd_lock);
+        return r;
+    };
+    if (!ci || !out || !wanted()) return record_osd(fn(device, ci, alloc, out));
     AcquireSRWLockShared(&g_vk_lock);
     VkDev* d = vk_dev(device);
     ReleaseSRWLockShared(&g_vk_lock);
-    if (!d && !tessera::config().limiter_vblank) return fn(device, ci, alloc, out);
+    if (!d && !tessera::config().limiter_vblank) return record_osd(fn(device, ci, alloc, out));
     bool reflex = d && d->set_sleep && !find_in(ci->pNext, kStSwapchainLatency);
     VkSwapchainLatencyCreateInfoNV latency{kStSwapchainLatency, ci->pNext, 1};
     VkSwapchainCreateInfoKHR mine = *ci;
@@ -883,6 +1417,7 @@ extern "C" VkResult VKAPI Tessera_vkCreateSwapchainKHR(VkHandle device, const Vk
         r = fn(device, ci, alloc, out);
     }
     if (r != kSuccess) return r;
+    record_osd(r);
     bool slept = false;
     if (reflex) {
         const VkLatencySleepModeInfoNV mode{kStSleepMode, nullptr, 1, 1, 0};
@@ -911,6 +1446,9 @@ extern "C" void VKAPI Tessera_vkDestroySwapchainKHR(VkHandle device, VkSwapchain
         AcquireSRWLockExclusive(&g_vk_lock);
         if (VkChain* c = vk_chain(sc)) *c = VkChain{};
         ReleaseSRWLockExclusive(&g_vk_lock);
+        AcquireSRWLockExclusive(&g_osd_lock);
+        if (OsdChain* oc = osd_chain(sc)) osd_free(*oc, false);
+        ReleaseSRWLockExclusive(&g_osd_lock);
         VkSwapchainKHR cur = sc;
         g_vk_reflex_sc.compare_exchange_strong(cur, 0);
     }

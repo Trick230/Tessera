@@ -4,6 +4,8 @@
 
 #include <dxgi.h>
 
+struct ID3D12CommandQueue;
+
 namespace tessera {
 namespace limiter {
 struct GpuFence;
@@ -54,6 +56,11 @@ void pacing_track(IDXGISwapChain* sc, IUnknown* dev);
 // limiter's paced chain, else the first presenting one (replaced after a
 // second of silence). Other chains (overlays, SDKs) get no fence and no index.
 bool pacing_trace_chain(const void* chain);
+// The game's main swap chain by the same rule (frame_trace or not): D6 draws on it.
+bool pacing_main_chain(const void* chain);
+// The D3D12 queue `sc` was made for (it presents there), null for D3D11 or
+// an untracked chain. Not owned: the swap chain holds it.
+ID3D12CommandQueue* pacing_queue(IDXGISwapChain* sc);
 // D5 (frame_trace): right before the real Present of `sc`, after the
 // limiter's wait: marks the end of the frame's GPU work with a fence of the
 // chain's own, timestamped by the session's trace thread as frame `index`.
