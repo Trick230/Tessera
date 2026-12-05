@@ -252,7 +252,9 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
 - `cargo run -p tessera-core --example layer -- calls <session.tsess>` exports slow D3D11 context calls and
   creates as CSV, to match against a PresentMon capture taken with `--v1_metrics --qpc_time`.
 - `cargo run -p tessera-core --example layer -- ue <dir> <exe>` rewrites the Unreal cvar lines of a `tessera.ini`.
-- `tools/global_test.ps1` runs interleaved A/B launches through Steam with PresentMon (elevated);
+- `tools/global_test.ps1` runs interleaved A/B launches through Steam with PresentMon (elevated); `-Api d3d12|vulkan` installs the layer as
+  `dxgi.dll` or `vulkan-1.dll`, `ext:<name>` variants are runs with another limiter set up by hand (RTSS,
+  NVIDIA, AMD, framepacer), and the summary adds display cadence, present-to-screen and PC latency;
   `tools/measure_overhead.ps1` measures the layer's cost. Limiter comparison: `-FpsLimit 60 -NoWarmup -Variants
   "limiter_mode=1;ext:rtss-front;ext:nvcp;ext:sk;limiter_mode=1;ext:rtss-front;ext:nvcp;ext:sk"`; an
   `ext:<name>` run goes without the layer and waits for Enter while you set that limiter up (and turn the
