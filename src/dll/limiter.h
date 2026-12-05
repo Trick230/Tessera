@@ -91,6 +91,18 @@ void set_vblank_lead(int lead_us);
 // presented at once (one tear in the picture) and the cadence restarts.
 void set_tearline(int tearline_us);
 
+// Whether limiter_vblank held the last target on the vblank grid, or why not.
+enum class VblankWhy : uint8_t {
+    kUnknown,      // not known (limiter busy)
+    kLocked,
+    kNoClock,      // no scan line clock (or limiter_vblank off)
+    kTearOff,      // scan line sync stopped: frames late (tried again later)
+    kVsyncOff,     // the GPU tail outgrew the widest lead
+    kNoSample,     // the scan line read failed this frame
+    kNotFraction,  // the cap is not the refresh rate or a whole fraction of it
+    kBlind,        // a cap at the refresh rate without frame statistics
+};
+
 // The paced chain's state, for display (RTSS OSD); zeros while the limiter
 // is busy. Never blocks.
 struct Stats {
@@ -100,6 +112,7 @@ struct Stats {
     bool gpu_bound;      // the last frame start waited for the GPU
     bool vblank_locked;  // presents locked to the display's blanks
     bool tearline;       // ... with scan line sync (tearing presents)
+    VblankWhy vblank_why;
 };
 Stats stats();
 

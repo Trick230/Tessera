@@ -213,6 +213,23 @@ bool trace_make(ChainFence& f) {
 }
 
 bool gpu_feedback() { return config().limiter_gpu && config().limiter_mode == limiter::kLowLatency; }
+// limiter_vblank diagnostics: how often the paced frames were locked to the
+// grid, and why not, logged every 10 s (present thread only).
+void vblank_report() {
+    static uint32_t counts[8];
+    static ULONGLONG since = 0;
+    const limiter::VblankWhy why = limiter::stats().vblank_why;
+    ++counts[static_cast<int>(why) & 7];
+    const ULONGLONG now = GetTickCount64();
+    if (!since) since = now;
+    if (now - since < 10000) return;
+    logf("limiter: vblank last 10 s: locked %u, tear off %u, vsync off %u, no scan line %u, cap not a fraction %u, "
+         "blind %u, no clock %u, busy %u",
+         counts[1], counts[3], counts[4], counts[5], counts[6], counts[7], counts[2], counts[0]);
+    for (uint32_t& c : counts) c = 0;
+    since = now;
+}
+
 
 // ---- The paced chain's display: refresh rate (fps_limit=auto) and vertical
 // blank clock (limiter_vblank). Looked up for the paced chain only, every
@@ -496,6 +513,7 @@ uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu
         vb = &clock;
     }
     const uint32_t waited = limiter::before_present(chain, rate, config().limiter_mode, gpu, vb);
+    if (vb) vblank_report();
     osd_present(chain, waited);
     return waited;
 }
@@ -538,6 +556,7 @@ uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     }
     ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
     const uint32_t waited = limiter::before_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr, vb);
+    if (vb) vblank_report();
     osd_present(sc, waited);
     return waited;
 }
