@@ -324,10 +324,13 @@ int wmain(int argc, wchar_t** argv) {
         vkWaitForFences(dev, 1, &done, VK_TRUE, UINT64_MAX);
         void* p = nullptr;
         vkMapMemory(dev, mem, 0, size, 0, &p);
-        const auto* px = static_cast<const uint8_t*>(p) + (VkDeviceSize{extent.width} * 10 + 10) * 4;
+        // Box background 6 pixels inside the box (margin 12).
+        const auto* px = static_cast<const uint8_t*>(p) + (VkDeviceSize{extent.width} * 18 + 18) * 4;
         std::printf("box pixel %u %u %u %u (format %d, %ux%u, image %u of %u)\n", px[0], px[1], px[2], px[3],
                     fmt.format, extent.width, extent.height, idx, ni);
-        osd_rc = px[0] == 16 && px[1] == 16 && px[2] == 16 && px[3] == 255 ? 0 : 1;
+        // Background 16, 17, 21 in the surface's byte order.
+        const bool bgra = fmt.format == VK_FORMAT_B8G8R8A8_UNORM || fmt.format == VK_FORMAT_B8G8R8A8_SRGB;
+        osd_rc = px[0] == (bgra ? 21 : 16) && px[1] == 17 && px[2] == (bgra ? 16 : 21) && px[3] == 255 ? 0 : 1;
         std::printf(osd_rc ? "FAIL: box not in the image\n" : "OK: box drawn\n");
         vkDestroyBuffer(dev, buf, nullptr);
         vkFreeMemory(dev, mem, nullptr);

@@ -232,8 +232,9 @@ administrator rights, PresentMon's display times (`MsBetweenDisplayChange`) are 
 
 ### On-screen display (`osd`)
 
-`osd=1` (off by default) shows the frame rate, the frame time and a graph of the last 256 frame times (spikes
-over twice the average in orange) in a small opaque box in a corner of the game. It works on D3D11, D3D12 and
+`osd=1` (off by default) shows the frame rate, the frame time and a graph of the recent frame times (one pixel
+each; spikes over twice the average in orange, the area under the line filled) in a small dark box with rounded
+corners in a corner of the game. It works on D3D11, D3D12 and
 Vulkan, on the game's main swap chain only, and with or without an FPS limit.
 
 - `osd_key` (default `shift+f12`) shows or hides it while the game window has focus: `shift`, `ctrl` and
@@ -241,8 +242,10 @@ Vulkan, on the game's main swap chain only, and with or without an FPS limit.
   `pagedown`, `scrolllock`, `pause`); `none` turns the key off.
 - `osd_corner`: 0 top left (default), 1 top right, 2 bottom left, 3 bottom right.
 
-Cost: the box (160x50 pixels at 1080p, scaled with the height) is drawn on the CPU with a built-in font and
-copied into the frame right before the present: one GPU copy, no shaders and no change to the game's pipeline
+Cost: the box (about 200x70 pixels at 1080p, drawn at the size the height asks for, up to 3x) is drawn on the
+CPU and copied into the frame right before the present: a few GPU copies (one per band of the rounded outline;
+the text uses Segoe UI glyphs made once with GDI when the box first shows or the resolution changes, about
+0.7 ms), no shaders and no change to the game's pipeline
 state. The picture is redone only when it changes: text and scale twice a second, the graph scrolled at most 60
 times a second; other frames copy the last one again. D3D11 copies from a texture of its own; D3D12 and Vulkan
 submit one copy on the present queue, recorded once per back buffer and reused (Vulkan:
