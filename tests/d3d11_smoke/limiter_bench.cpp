@@ -419,7 +419,7 @@ bool osd_pixels_ok(const uint8_t* px, UINT pitch, const uint8_t outside[4]) {
     const uint8_t* out = px + pitch * (kOsdH - 2) + 4 * (kOsdW - 2);
     std::printf("box pixel %u %u %u %u, corner %u %u %u %u, outside %u %u %u %u\n", in[0], in[1], in[2], in[3],
                 corner[0], corner[1], corner[2], corner[3], out[0], out[1], out[2], out[3]);
-    return in[0] == 16 && in[1] == 17 && in[2] == 21 && in[3] == 255 && std::memcmp(out, outside, 4) == 0 &&
+    return in[0] == 13 && in[1] == 15 && in[2] == 20 && in[3] == 255 && std::memcmp(out, outside, 4) == 0 &&
            std::memcmp(corner, outside, 4) == 0;
 }
 

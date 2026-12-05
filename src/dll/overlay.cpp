@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 // D6 on-screen display: see overlay.h.
 #include "overlay.h"
 
@@ -11,32 +11,44 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <new>
 
 #include "config.h"
 #include "log.h"
 #include "pacing.h"
+#include "sysstats.h"
 
 namespace tessera {
 namespace overlay {
 namespace {
 // Layout at 1080p; everything scales with the back buffer's height (1x to
-// 3x) and is drawn at that size: no blocky upscaling.
-constexpr int kBaseW = 200;
-constexpr double kMaxScale = 3.0;
-constexpr int kMaxW = 600, kMaxH = 216;
-constexpr int kMaxRows = 24;  // corner rows with an inset, top and bottom
+// 2.5x) and is drawn at that size: no blocky upscaling.
+constexpr int kBaseW = 276;
+constexpr double kMaxScale = 2.5;
+constexpr int kMaxW = 692, kMaxH = 260;
+constexpr int kMaxRows = 40;  // corner rows with an inset, top and bottom
 
 // Palette: the picture holds indices; write() turns them into pixels.
-enum : uint8_t { kBack, kBorder, kGrid, kLine, kLineFill, kSpike, kSpikeFill, kText = 16, kLabel = 32, kInks = 48 };
-// kText + 0..15 and kLabel + 0..15: text coverage from the background to the full colour.
-constexpr uint8_t kBackRgb[3] = {16, 17, 21};
-constexpr uint8_t kBorderRgb[3] = {58, 62, 72};
-constexpr uint8_t kGridRgb[3] = {50, 54, 63};
-constexpr uint8_t kLineRgb[3] = {108, 216, 142};
-constexpr uint8_t kSpikeRgb[3] = {255, 132, 76};
-constexpr uint8_t kTextRgb[3] = {242, 244, 247};
-constexpr uint8_t kLabelRgb[3] = {142, 148, 160};
+enum : uint8_t {
+    kBack, kBorder, kGrid, kLine, kSpike, kTrack, kGpu, kCpu, kVram,
+    kFill = 16,       // + 0..15: area under the line, faint at the bottom to stronger at the top
+    kSpikeFill = 32,  // the same under spikes
+    kText = 48,       // + 0..31: text coverage from the background to the full colour
+    kLabel = 80,
+    kInks = 112
+};
+constexpr uint8_t kBackRgb[3] = {13, 15, 20};
+constexpr uint8_t kBorderRgb[3] = {46, 51, 64};
+constexpr uint8_t kGridRgb[3] = {58, 64, 80};
+constexpr uint8_t kLineRgb[3] = {96, 230, 160};
+constexpr uint8_t kSpikeRgb[3] = {255, 122, 92};
+constexpr uint8_t kTrackRgb[3] = {32, 36, 47};
+constexpr uint8_t kGpuRgb[3] = {96, 230, 160};
+constexpr uint8_t kCpuRgb[3] = {108, 180, 255};
+constexpr uint8_t kVramRgb[3] = {190, 140, 255};
+constexpr uint8_t kTextRgb[3] = {244, 246, 250};
+constexpr uint8_t kLabelRgb[3] = {128, 136, 154};
 
 uint8_t mix(uint8_t a, uint8_t b, int num, int den) { return static_cast<uint8_t>(a + (b - a) * num / den); }
 
@@ -46,28 +58,44 @@ void palette(uint8_t (&rgb)[kInks][3]) {
         rgb[kBorder][c] = kBorderRgb[c];
         rgb[kGrid][c] = kGridRgb[c];
         rgb[kLine][c] = kLineRgb[c];
-        rgb[kLineFill][c] = mix(kBackRgb[c], kLineRgb[c], 22, 100);
         rgb[kSpike][c] = kSpikeRgb[c];
-        rgb[kSpikeFill][c] = mix(kBackRgb[c], kSpikeRgb[c], 26, 100);
+        rgb[kTrack][c] = kTrackRgb[c];
+        rgb[kGpu][c] = kGpuRgb[c];
+        rgb[kCpu][c] = kCpuRgb[c];
+        rgb[kVram][c] = kVramRgb[c];
         for (int i = 0; i < 16; ++i) {
-            rgb[kText + i][c] = mix(kBackRgb[c], kTextRgb[c], i, 15);
-            rgb[kLabel + i][c] = mix(kBackRgb[c], kLabelRgb[c], i, 15);
+            rgb[kFill + i][c] = mix(kBackRgb[c], kLineRgb[c], 3 + i * 27 / 15, 100);
+            rgb[kSpikeFill + i][c] = mix(kBackRgb[c], kSpikeRgb[c], 5 + i * 30 / 15, 100);
+        }
+        for (int i = 0; i < 32; ++i) {
+            rgb[kText + i][c] = mix(kBackRgb[c], kTextRgb[c], i, 31);
+            rgb[kLabel + i][c] = mix(kBackRgb[c], kLabelRgb[c], i, 31);
         }
     }
 }
 
-// Anti-aliased glyphs, made with GDI once per size (Segoe UI, grey
-// antialiasing), kept as 0..15 coverage.
-constexpr char kChars[] = "0123456789.-FPSms";
+// Anti-aliased glyphs, made with GDI once per size (Bahnschrift, the DIN-like
+// face Windows 10 and 11 ship, else Segoe UI; grey antialiasing), kept as
+// 0..31 coverage. Digits all take the widest digit's advance (tabular), so
+// numbers keep their width and place as they change.
+constexpr char kChars[] = "0123456789.-%ABCFGMPRSUVms";
 constexpr int kGlyphs = sizeof(kChars) - 1;
 constexpr int kFontMaxH = 90, kGlyphMaxW = 64;
 struct Font {
     int px = 0, height = 0, ascent = 0;
     int ink_top = 0;  // first row with ink in the digits (the line box has room above)
     int left[kGlyphs], w[kGlyphs], adv[kGlyphs];
+    int digit_adv = 0;
     uint8_t cov[kGlyphs][kFontMaxH][kGlyphMaxW];
 };
-Font g_big, g_medium, g_small;  // FPS value, frame time value, labels
+Font g_big, g_medium, g_small;  // FPS value, other values, labels
+
+bool is_digit(char c) { return c >= '0' && c <= '9'; }
+
+HFONT face(int px, const wchar_t* name, int weight) {
+    return CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                       ANTIALIASED_QUALITY, DEFAULT_PITCH, name);
+}
 
 bool make_font(Font& f, int px, bool semibold) {
     if (f.px == px) return true;
@@ -82,11 +110,18 @@ bool make_font(Font& f, int px, bool semibold) {
     bi.bmiHeader.biBitCount = 32;
     void* bits = nullptr;
     HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
-    HFONT font = CreateFontW(-px, 0, 0, 0, semibold ? FW_SEMIBOLD : FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                             OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    HFONT font = face(px, semibold ? L"Bahnschrift SemiBold" : L"Bahnschrift", FW_NORMAL);
     if (dc && bmp && font) {
         const HGDIOBJ old_bmp = SelectObject(dc, bmp);
-        const HGDIOBJ old_font = SelectObject(dc, font);
+        HGDIOBJ old_font = SelectObject(dc, font);
+        wchar_t got[32] = {};
+        GetTextFaceW(dc, 32, got);
+        if (wcsncmp(got, L"Bahnschrift", 11) != 0) {  // not installed: Segoe UI
+            SelectObject(dc, old_font);
+            DeleteObject(font);
+            font = face(px, L"Segoe UI", semibold ? FW_SEMIBOLD : FW_NORMAL);
+            old_font = SelectObject(dc, font);
+        }
         SetTextColor(dc, RGB(255, 255, 255));
         SetBkColor(dc, RGB(0, 0, 0));
         SetBkMode(dc, OPAQUE);
@@ -119,10 +154,13 @@ bool make_font(Font& f, int px, bool semibold) {
             for (int y = 0; y < f.height; ++y)
                 for (int x = 0; x < f.w[g]; ++x) {
                     const uint32_t v = (px32[y * 128 + x0 + x] >> 8) & 0xFF;  // green: grey antialiasing
-                    f.cov[g][y][x] = static_cast<uint8_t>((v * 15 + 127) / 255);
+                    f.cov[g][y][x] = static_cast<uint8_t>((v * 31 + 127) / 255);
                     if (f.cov[g][y][x] && ch >= L'0' && ch <= L'9' && y < f.ink_top) f.ink_top = y;
                 }
         }
+        f.digit_adv = 0;
+        for (int g = 0; g < kGlyphs; ++g)
+            if (is_digit(kChars[g]) && f.adv[g] > f.digit_adv) f.digit_adv = f.adv[g];
         SelectObject(dc, old_font);
         SelectObject(dc, old_bmp);
     }
@@ -138,6 +176,7 @@ int g_w = 0, g_h = 0;         // picture size
 int g_inset[kMaxH];           // rounded corners: pixels left out at each end of a row
 double g_f = 1.0;             // scale
 int g_pad = 10, g_gx = 0, g_gy = 0, g_gw = 0, g_gh = 0;  // padding, graph rectangle
+int g_cy = 0, g_by = 0, g_bh = 2;  // bottom row: the values' top, the bars' top and height
 bool g_fonts = false;
 
 // Frame times of the main chain, in microseconds (one graph column each).
@@ -150,6 +189,15 @@ int64_t g_freq = 0;
 int64_t g_text_at = 0;
 int g_text_frames = 0;
 char g_fps[16] = "-", g_ms[16] = "-";
+// Bottom row: GPU, CPU and VRAM, each a value, a unit and a bar (0..1, < 0 none).
+struct Cell {
+    const char* label;
+    uint8_t ink;
+    char value[16];
+    const char* unit;
+    float fill;
+};
+Cell g_cells[3] = {{"GPU", kGpu, "-", "", -1}, {"CPU", kCpu, "-", "", -1}, {"VRAM", kVram, "-", "", -1}};
 uint32_t g_avg_us = 16667;
 bool g_visible = true;
 bool g_key_down = false;
@@ -172,7 +220,7 @@ int text_width(const Font& f, const char* s) {
     int w = 0;
     for (; *s; ++s) {
         const int g = glyph(*s);
-        w += g < 0 ? f.px / 3 : f.adv[g];  // a space
+        w += g < 0 ? f.px / 3 : is_digit(*s) ? f.digit_adv : f.adv[g];  // unknown: a space
     }
     return w;
 }
@@ -185,16 +233,18 @@ void put_text(const Font& f, int x, int y, const char* s, uint8_t base) {
             x += f.px / 3;
             continue;
         }
+        const bool digit = is_digit(*s);
+        const int shift = digit ? (f.digit_adv - f.adv[g]) / 2 : 0;  // centred in the tabular cell
         for (int r = 0; r < f.height; ++r) {
             const int yy = y + r;
             if (yy < 0 || yy >= g_h) continue;
             for (int c = 0; c < f.w[g]; ++c) {
-                const int xx = x + f.left[g] + c;
+                const int xx = x + shift + f.left[g] + c;
                 const uint8_t v = f.cov[g][r][c];
                 if (v && xx >= 0 && xx < g_w) g_img[yy][xx] = static_cast<uint8_t>(base + v);
             }
         }
-        x += f.adv[g];
+        x += digit ? f.digit_adv : f.adv[g];
     }
 }
 
@@ -222,7 +272,10 @@ void draw_column(int x, int back) {
         b = t;
     }
     const bool spike = v > 2u * g_avg_us;
-    for (int yy = b + 1; yy < g_gy + g_gh; ++yy) g_img[yy][x] = spike ? kSpikeFill : kLineFill;
+    // Fill: strongest right under the line, fading to the bottom.
+    const int bottom = g_gy + g_gh;
+    for (int yy = b + 1; yy < bottom; ++yy)
+        g_img[yy][x] = static_cast<uint8_t>((spike ? kSpikeFill : kFill) + 15 - (yy - b - 1) * 15 / (bottom - b));
     const int thick = g_f >= 1.5 ? 1 : 0;  // a two-pixel line from 1620p up
     for (int yy = a; yy <= b + thick && yy < g_gy + g_gh; ++yy) g_img[yy][x] = spike ? kSpike : kLine;
 }
@@ -256,6 +309,28 @@ void compose_full() {
             put_text(g_medium, right - ms_w, base - g_medium.ascent, g_ms, kText);
         }
     }
+    // Bottom row: three cells (label left, value right, a usage bar under them).
+    const int gap = static_cast<int>(8 * g_f + 0.5);
+    const int avail = g_w - 2 * g_pad - 2 * gap;
+    const int cw[3] = {avail * 3 / 10, avail * 3 / 10, avail - 2 * (avail * 3 / 10)};
+    int cx = g_pad;
+    for (int i = 0; i < 3; ++i) {
+        const Cell& c = g_cells[i];
+        if (g_fonts) {
+            const int base = g_cy - g_medium.ink_top + g_medium.ascent;
+            put_text(g_small, cx, base - g_small.ascent, c.label, kLabel);
+            const int uw = c.unit[0] ? text_width(g_small, c.unit) : 0;
+            const int sp = c.unit[0] ? g_small.px / 5 : 0;
+            const int right = cx + cw[i];
+            if (c.unit[0]) put_text(g_small, right - uw, base - g_small.ascent, c.unit, kLabel);
+            put_text(g_medium, right - uw - sp - text_width(g_medium, c.value), base - g_medium.ascent, c.value,
+                     kText);
+        }
+        const int filled = c.fill < 0 ? 0 : static_cast<int>(cw[i] * (c.fill > 1 ? 1.0f : c.fill) + 0.5f);
+        for (int y = g_by; y < g_by + g_bh; ++y)
+            for (int x = 0; x < cw[i]; ++x) g_img[y][cx + x] = x < filled ? c.ink : kTrack;
+        cx += cw[i] + gap;
+    }
     // Scale: two and a half average frames tall; frames over twice the
     // average are spikes (the stutters a player notices).
     g_top = (g_avg_us * 2.5 > 10000.0 ? g_avg_us * 2.5 : 10000.0);
@@ -287,9 +362,9 @@ void layout(double f) {
     g_f = f;
     g_w = static_cast<int>(kBaseW * f + 0.5);
     g_pad = static_cast<int>(10 * f + 0.5);
-    g_fonts = make_font(g_big, static_cast<int>(24 * f + 0.5), true) &&
-              make_font(g_medium, static_cast<int>(16 * f + 0.5), true) &&
-              make_font(g_small, static_cast<int>(12 * f + 0.5), false);
+    g_fonts = make_font(g_big, static_cast<int>(26 * f + 0.5), true) &&
+              make_font(g_medium, static_cast<int>(15 * f + 0.5), true) &&
+              make_font(g_small, static_cast<int>(11 * f + 0.5), true);
     if (!g_fonts) logf("osd: fonts could not be made; no text");
     // Text from the digits' top to the baseline, a gap, the graph, the padding.
     const int text_h = g_fonts ? g_big.ascent - g_big.ink_top : static_cast<int>(18 * f);
@@ -297,10 +372,15 @@ void layout(double f) {
     g_gw = g_w - 2 * g_pad;
     g_gy = g_pad + text_h + static_cast<int>(8 * f + 0.5);
     g_gh = static_cast<int>(28 * f + 0.5);
-    g_h = g_gy + g_gh + static_cast<int>(8 * f + 0.5);
+    // Bottom row: values, then a thin bar.
+    const int cell_h = g_fonts ? g_medium.ascent - g_medium.ink_top : static_cast<int>(11 * f);
+    g_cy = g_gy + g_gh + static_cast<int>(10 * f + 0.5);
+    g_by = g_cy + cell_h + static_cast<int>(5 * f + 0.5);
+    g_bh = static_cast<int>(3 * f + 0.5);
+    g_h = g_by + g_bh + g_pad;
     if (g_h > kMaxH) g_h = kMaxH;
-    // Rounded corners of radius 5 (scaled): the pixels outside the circle per row.
-    const double r = 5.0 * f;
+    // Rounded corners of radius 7 (scaled): the pixels outside the circle per row.
+    const double r = 7.0 * f;
     const int rows = static_cast<int>(r) < kMaxRows / 2 ? static_cast<int>(r) : kMaxRows / 2;
     for (int y = 0; y < g_h; ++y) g_inset[y] = 0;
     for (int i = 0; i < rows; ++i) {
@@ -393,6 +473,37 @@ bool frame(int width, int height, Box& box) {
         } else {
             snprintf(g_fps, sizeof g_fps, "-");
             snprintf(g_ms, sizeof g_ms, "-");
+        }
+        // GPU, CPU and VRAM from the statistics thread (started with the box).
+        sysstats::start();
+        const sysstats::Stats st = sysstats::get();
+        const int pct[2] = {st.gpu, st.cpu};
+        for (int i = 0; i < 2; ++i) {
+            Cell& c = g_cells[i];
+            if (pct[i] < 0) {
+                snprintf(c.value, sizeof c.value, "-");
+                c.unit = "";
+                c.fill = -1;
+            } else {
+                snprintf(c.value, sizeof c.value, "%d", pct[i]);
+                c.unit = "%";
+                c.fill = pct[i] / 100.0f;
+            }
+        }
+        Cell& v = g_cells[2];
+        if (!st.vram_mb) {
+            snprintf(v.value, sizeof v.value, "-");
+            v.unit = "";
+            v.fill = -1;
+        } else {
+            if (st.vram_mb >= 1024) {
+                snprintf(v.value, sizeof v.value, "%.1f", st.vram_mb / 1024.0);
+                v.unit = "GB";
+            } else {
+                snprintf(v.value, sizeof v.value, "%u", st.vram_mb);
+                v.unit = "MB";
+            }
+            v.fill = st.budget_mb ? static_cast<float>(st.vram_mb) / st.budget_mb : -1;
         }
         g_text_at = now.QuadPart;
         g_text_frames = 0;
@@ -511,8 +622,8 @@ constexpr int kBackBuffers = 16;  // DXGI's most
 // resource at a freed one's address is never taken for it.
 constexpr GUID kBackBufferTag = {0x3b9e61d2, 0x0f47, 0x4c8a, {0x9d, 0x15, 0x62, 0xa7, 0xe4, 0xc0, 0xb8, 0xf3}};
 std::atomic<uint32_t> g_tag{0};
-constexpr UINT kUpPitch = (600 * 8 + 255) & ~255u;
-constexpr UINT64 kUpSize = static_cast<UINT64>(kUpPitch) * 216;
+constexpr UINT kUpPitch = (692 * 8 + 255) & ~255u;
+constexpr UINT64 kUpSize = static_cast<UINT64>(kUpPitch) * 260;
 
 // {8f2c4a17-5d3e-4b61-a0c9-7e1b3d6f2a58}
 constexpr GUID kOverlayGuid = {0x8f2c4a17, 0x5d3e, 0x4b61, {0xa0, 0xc9, 0x7e, 0x1b, 0x3d, 0x6f, 0x2a, 0x58}};

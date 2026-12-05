@@ -44,11 +44,11 @@ void write(PixelKind kind, void* dst, size_t pitch, bool pq = false);
 
 // The parts of the box to copy (rounded corners leave the game's pixels):
 // at most kMaxRects, returns how many. Valid after frame() returned true.
-constexpr int kMaxRects = 32;
+constexpr int kMaxRects = 48;
 int rects(Rect* out);
 
-// Largest box in bytes at 8 bytes a pixel (scale 3).
-constexpr size_t kMaxBytes = 600 * 216 * 8;
+// Largest box in bytes at 8 bytes a pixel (scale 2.5).
+constexpr size_t kMaxBytes = 692 * 260 * 8;
 }  // namespace overlay
 
 // DXGI (D3D11 and D3D12 swap chains): draws the box into the back buffer
