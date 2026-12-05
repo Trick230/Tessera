@@ -89,6 +89,14 @@ export struct ShaderStates {
 
 export struct AdvancedOptions {
     max-frame-latency: int,
+    limiter-mode: int,
+    limiter-gpu: bool,
+    limiter-vblank: bool,
+    vblank-lead: int,
+    tearline: int,
+    limiter-game-sleep: bool,
+    limiter-reflex: bool,
+    rtss-osd: bool,
     d3d11-call-diagnostics: bool,
     present-cpu-sets: bool,
     hybrid: bool,
@@ -974,13 +982,85 @@ component Detail inherits Rectangle {
                 if root.tab == 1 && root.settings.present: VerticalLayout {
                     PropRow {
                         label: "FPS limit";
-                        help: "Even frame pacing. Steps aside when the game uses Reflex or frame generation.";
+                        help: "Even frame pacing on D3D11, D3D12 and Vulkan. Auto stays just below a G-Sync/FreeSync display's refresh rate. Stays in charge with Reflex or frame generation.";
                         fps := Stepper {
                             width: 170px;
                             model: root.settings.fps-options;
                             current-index: root.settings.fps-index;
                             selected => { root.settings-changed(process.checked, root.settings.residency, root.settings.flip-model, root.settings.rt-recycle, root.settings.ue-streaming, fps.current-index, root.settings.vram-index); }
                         }
+                    }
+                    if root.settings.fps-index > 0: PropRow {
+                        label: "Limiter mode";
+                        help: root.settings.advanced.limiter-mode == 1
+                            ? "Starts each frame as late as its work allows, then shows it on time. Lowest latency at an even pace."
+                            : root.settings.advanced.limiter-mode == 0
+                                ? "Waits just before showing each frame. Even pace, up to one frame of extra latency."
+                                : "Waits only at the start of each frame. Low latency, less even pace.";
+                        Stepper {
+                            width: 170px;
+                            enabled: !root.busy;
+                            model: ["Before present", "Low latency", "Frame start"];
+                            current-index: root.settings.advanced.limiter-mode;
+                            selected => { root.advanced-changed("limiter_mode", self.current-index); }
+                        }
+                    }
+                    if root.settings.fps-index > 0 && root.settings.advanced.limiter-mode == 1: OptionSwitch {
+                        label: "Follow the GPU";
+                        help: "When the GPU can't reach the limit, starts frames so they don't wait in a queue. Lower latency in GPU-heavy games.";
+                        checked: root.settings.advanced.limiter-gpu;
+                        enabled: !root.busy;
+                        changed(value) => { root.advanced-changed("limiter_gpu", value ? 1 : 0); }
+                    }
+                    if root.settings.fps-index > 0 && root.settings.advanced.limiter-mode == 1: OptionSwitch {
+                        label: "Hold the game thread";
+                        help: "Games with Reflex, Anti-Lag 2 or XeLL: waits before the game reads input instead of after the frame is shown. Lower latency.";
+                        checked: root.settings.advanced.limiter-game-sleep;
+                        enabled: !root.busy;
+                        changed(value) => { root.advanced-changed("limiter_game_sleep", value ? 1 : 0); }
+                    }
+                    if root.settings.fps-index > 0 && root.settings.advanced.limiter-mode != 2: OptionSwitch {
+                        label: "Lock to refresh";
+                        help: "Experimental. Fixed-refresh displays with the limit at the refresh rate: with V-Sync each frame lands just before a refresh; without it the tear line stays in place.";
+                        checked: root.settings.advanced.limiter-vblank;
+                        enabled: !root.busy;
+                        changed(value) => { root.advanced-changed("limiter_vblank", value ? 1 : 0); }
+                    }
+                    if root.settings.fps-index > 0 && root.settings.advanced.limiter-mode != 2 && root.settings.advanced.limiter-vblank: PropRow {
+                        label: "Lead before refresh";
+                        help: "With V-Sync: how early a frame is shown before the refresh. Adjusts itself while playing.";
+                        Stepper {
+                            width: 170px;
+                            enabled: !root.busy;
+                            model: ["2 ms (default)", "0.5 ms", "1 ms", "1.5 ms", "3 ms", "4 ms"];
+                            current-index: root.settings.advanced.vblank-lead;
+                            selected => { root.advanced-changed("limiter_vblank_lead", self.current-index); }
+                        }
+                    }
+                    if root.settings.fps-index > 0 && root.settings.advanced.limiter-mode != 2 && root.settings.advanced.limiter-vblank: PropRow {
+                        label: "Tear line";
+                        help: "Without V-Sync: where the tear sits. Moves it from the top edge (0 ms) toward the bottom (negative). Depends on the system.";
+                        Stepper {
+                            width: 170px;
+                            enabled: !root.busy;
+                            model: ["-3 ms", "-2 ms", "-1 ms", "-0.5 ms", "0 ms (default)", "+0.5 ms", "+1 ms", "+2 ms", "+3 ms"];
+                            current-index: root.settings.advanced.tearline;
+                            selected => { root.advanced-changed("limiter_tearline", self.current-index); }
+                        }
+                    }
+                    OptionSwitch {
+                        label: "NVIDIA Reflex";
+                        help: "NVIDIA GPUs, games without Reflex: turns on the driver's low latency mode. Works with or without an FPS limit. Not measured yet.";
+                        checked: root.settings.advanced.limiter-reflex;
+                        enabled: !root.busy;
+                        changed(value) => { root.advanced-changed("limiter_reflex", value ? 1 : 0); }
+                    }
+                    if root.settings.fps-index > 0: OptionSwitch {
+                        label: "Limiter in RTSS overlay";
+                        help: "While RivaTuner Statistics Server runs, its on-screen display shows the cap, frame rate and waits.";
+                        checked: root.settings.advanced.rtss-osd;
+                        enabled: !root.busy;
+                        changed(value) => { root.advanced-changed("rtss_osd", value ? 1 : 0); }
                     }
                     if root.settings.d3d11: PropRow {
                         label: "VRAM cap";
