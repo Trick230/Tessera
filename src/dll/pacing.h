@@ -64,7 +64,7 @@ ID3D12CommandQueue* pacing_queue(IDXGISwapChain* sc);
 // D5 (frame_trace): right before the real Present of `sc`, after the
 // limiter's wait: marks the end of the frame's GPU work with a fence of the
 // chain's own, timestamped by the session's trace thread as frame `index`.
-void pacing_trace_gpu(IDXGISwapChain* sc, uint64_t index);
+bool pacing_trace_gpu(IDXGISwapChain* sc, uint64_t index);  // true: its GPU finish will be timed
 // P3: applies max_frame_latency to a new swap chain's device, unless the
 // game manages latency itself with a waitable swap chain.
 void pacing_on_swapchain(IDXGISwapChain* sc);
