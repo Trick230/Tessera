@@ -15,6 +15,39 @@ Config g_config;
 wchar_t g_ini[MAX_PATH];
 
 int clamp_int(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// osd_key: modifiers and a key joined by '+' ("shift+f12", "ctrl+alt+o",
+// "insert"); "none" or nothing known leaves no key. Returns false on a typo.
+bool parse_key(const wchar_t* text, int& key, int& mods) {
+    key = 0;
+    mods = 0;
+    wchar_t buf[64];
+    wcsncpy_s(buf, text, _TRUNCATE);
+    wchar_t* ctx = nullptr;
+    for (wchar_t* t = wcstok_s(buf, L"+ ", &ctx); t; t = wcstok_s(nullptr, L"+ ", &ctx)) {
+        if (_wcsicmp(t, L"shift") == 0) mods |= 1;
+        else if (_wcsicmp(t, L"ctrl") == 0 || _wcsicmp(t, L"control") == 0) mods |= 2;
+        else if (_wcsicmp(t, L"alt") == 0) mods |= 4;
+        else if (_wcsicmp(t, L"none") == 0) key = 0;
+        else if ((t[0] == L'f' || t[0] == L'F') && t[1] >= L'1' && t[1] <= L'9') {
+            const int n = _wtoi(t + 1);
+            if (n < 1 || n > 24) return false;
+            key = VK_F1 + n - 1;
+        } else if (!t[1] && ((t[0] >= L'a' && t[0] <= L'z') || (t[0] >= L'A' && t[0] <= L'Z')))
+            key = towupper(t[0]);
+        else if (!t[1] && t[0] >= L'0' && t[0] <= L'9')
+            key = t[0];
+        else if (_wcsicmp(t, L"insert") == 0) key = VK_INSERT;
+        else if (_wcsicmp(t, L"home") == 0) key = VK_HOME;
+        else if (_wcsicmp(t, L"end") == 0) key = VK_END;
+        else if (_wcsicmp(t, L"pageup") == 0) key = VK_PRIOR;
+        else if (_wcsicmp(t, L"pagedown") == 0) key = VK_NEXT;
+        else if (_wcsicmp(t, L"scrolllock") == 0) key = VK_SCROLL;
+        else if (_wcsicmp(t, L"pause") == 0) key = VK_PAUSE;
+        else return false;
+    }
+    return true;
+}
 INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 
 BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
@@ -47,6 +80,14 @@ BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
     c.limiter_mode = clamp_int(get(L"limiter_mode", 1), 0, 2);
     c.limiter_gpu = get(L"limiter_gpu", 1) != 0;
     c.frame_trace = get(L"frame_trace", 1) != 0;
+    c.osd = get(L"osd", 0) != 0;
+    c.osd_corner = clamp_int(get(L"osd_corner", 0), 0, 3);
+    wchar_t key[64];
+    GetPrivateProfileStringW(L"tessera", L"osd_key", L"shift+f12", key, 64, ini);
+    if (!parse_key(key, c.osd_key, c.osd_mods)) {
+        c.osd_key = 0x7B;  // a typo: the default
+        c.osd_mods = 1;
+    }
     c.limiter_reflex = get(L"limiter_reflex", 0) != 0;
     c.limiter_vblank = get(L"limiter_vblank", 0) != 0;
     c.rtss_osd = get(L"rtss_osd", 0) != 0;
@@ -87,11 +128,11 @@ void config_load() { InitOnceExecuteOnce(&g_once, load_once, nullptr, nullptr); 
 
 void config_log() {
     const Config& c = g_config;
-    logf("config: process %d priority %d residency %d fps_limit %d.%03d%s limiter_mode %d limiter_gpu %d limiter_reflex %d limiter_vblank %d (lead %d us, tear line %d us) rtss_osd %d limiter_game_sleep %d max_frame_latency %d frame_trace %d "
+    logf("config: process %d priority %d residency %d fps_limit %d.%03d%s limiter_mode %d limiter_gpu %d limiter_reflex %d limiter_vblank %d (lead %d us, tear line %d us) rtss_osd %d limiter_game_sleep %d max_frame_latency %d frame_trace %d osd %d (key 0x%x mods %d corner %d) "
          "vram_budget_mb %d "
          "flip_model %d workset %d mip_residency %d mip_ram_mb %d mip_force_evict %d rt_recycle %d ue_cvars %d "
          "present_cpu_sets %d texture_dedup %d stream_io %d mip_prediction %d mip_streaming %d mip_feedback %d texture_quality %d",
-         c.process, c.priority, c.residency, c.fps_limit_mhz / 1000, c.fps_limit_mhz % 1000, c.fps_auto ? " (auto)" : "", c.limiter_mode, c.limiter_gpu, c.limiter_reflex, c.limiter_vblank, c.limiter_vblank_lead_us, c.limiter_tearline_us, c.rtss_osd, c.limiter_game_sleep, c.max_frame_latency, c.frame_trace, c.vram_budget_mb,
+         c.process, c.priority, c.residency, c.fps_limit_mhz / 1000, c.fps_limit_mhz % 1000, c.fps_auto ? " (auto)" : "", c.limiter_mode, c.limiter_gpu, c.limiter_reflex, c.limiter_vblank, c.limiter_vblank_lead_us, c.limiter_tearline_us, c.rtss_osd, c.limiter_game_sleep, c.max_frame_latency, c.frame_trace, c.osd, c.osd_key, c.osd_mods, c.osd_corner, c.vram_budget_mb,
          c.flip_model, c.workset, c.mip_residency, c.mip_ram_mb, c.mip_force_evict, c.rt_recycle, c.ue_cvars,
          c.present_cpu_sets, c.texture_dedup, c.stream_io, c.mip_prediction, c.mip_streaming, c.mip_feedback, c.texture_quality);
 }

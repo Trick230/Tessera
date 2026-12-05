@@ -402,3 +402,216 @@ int limiter_lifetime(bool d3d12) {
     std::printf("OK: devices released and recreated\n");
     return 0;
 }
+
+// D6 on-screen display (osd=1 in tessera.ini): after a few presents a
+// sequential flip swap chain's back buffer holds an earlier frame with the
+// box copied in: its background colour at the top left corner, the rest as
+// the app left it.
+//   d3d11_smoke --osd [d3d12]   (d3d12: run with the layer as dxgi.dll)
+namespace {
+constexpr UINT kOsdW = 320, kOsdH = 180;
+
+bool osd_pixels_ok(const uint8_t* px, UINT pitch, const uint8_t outside[4]) {
+    const uint8_t* in = px + pitch * 10 + 4 * 10;  // inside the box (margin 8): background
+    const uint8_t* out = px + pitch * (kOsdH - 2) + 4 * (kOsdW - 2);
+    std::printf("box pixel %u %u %u %u, outside %u %u %u %u\n", in[0], in[1], in[2], in[3], out[0], out[1], out[2],
+                out[3]);
+    return in[0] == 16 && in[1] == 16 && in[2] == 16 && in[3] == 255 && std::memcmp(out, outside, 4) == 0;
+}
+
+// Saves the readback as a 24-bit BMP (RGBA rows), for a look at the box.
+void save_bmp(const wchar_t* path, const uint8_t* px, UINT pitch) {
+    FILE* f = nullptr;
+    if (!path || _wfopen_s(&f, path, L"wb") || !f) return;
+    const uint32_t row = (kOsdW * 3 + 3) & 0xFFFFFFFCu, size = 54 + row * kOsdH;
+    uint8_t h[54] = {'B', 'M'};
+    std::memcpy(h + 2, &size, 4);
+    h[10] = 54;
+    h[14] = 40;
+    std::memcpy(h + 18, &kOsdW, 4);
+    std::memcpy(h + 22, &kOsdH, 4);
+    h[26] = 1;
+    h[28] = 24;
+    std::fwrite(h, 1, 54, f);
+    std::vector<uint8_t> line(row, 0);
+    for (int y = static_cast<int>(kOsdH) - 1; y >= 0; --y) {
+        for (UINT x = 0; x < kOsdW; ++x) {
+            const uint8_t* p = px + pitch * y + 4 * x;
+            line[x * 3] = p[2];
+            line[x * 3 + 1] = p[1];
+            line[x * 3 + 2] = p[0];
+        }
+        std::fwrite(line.data(), 1, row, f);
+    }
+    std::fclose(f);
+}
+
+int osd_d3d11(HWND wnd, const wchar_t* bmp) {
+    IDXGIFactory2* factory = nullptr;
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev,
+                                 nullptr, &ctx)) ||
+        FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+        return bench_fail("device");
+    DXGI_SWAP_CHAIN_DESC1 d = {};
+    d.Width = kOsdW;
+    d.Height = kOsdH;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    d.BufferCount = 2;
+    d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    IDXGISwapChain1* sc = nullptr;
+    if (FAILED(factory->CreateSwapChainForHwnd(dev, wnd, &d, nullptr, nullptr, &sc))) return bench_fail("swap chain");
+    const float blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    // With a picture asked for: two seconds of uneven frames, for the text and graph.
+    const int frames = bmp ? 120 : 6;
+    for (int i = 0; i < frames; ++i) {
+        if (bmp) Sleep(i % 30 == 29 ? 45 : 14);
+        ID3D11Texture2D* bb = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        sc->GetBuffer(0, IID_PPV_ARGS(&bb));
+        dev->CreateRenderTargetView(bb, nullptr, &rtv);
+        ctx->ClearRenderTargetView(rtv, blue);
+        rtv->Release();
+        bb->Release();
+        if (FAILED(sc->Present(0, 0))) return bench_fail("present");
+    }
+    // Buffer 0 is now the frame presented two presents ago.
+    ID3D11Texture2D* bb = nullptr;
+    sc->GetBuffer(0, IID_PPV_ARGS(&bb));
+    D3D11_TEXTURE2D_DESC t;
+    bb->GetDesc(&t);
+    t.Usage = D3D11_USAGE_STAGING;
+    t.BindFlags = 0;
+    t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    t.MiscFlags = 0;
+    ID3D11Texture2D* st = nullptr;
+    dev->CreateTexture2D(&t, nullptr, &st);
+    ctx->CopyResource(st, bb);
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (!st || FAILED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &m))) return bench_fail("readback");
+    const uint8_t outside[4] = {0, 0, 255, 255};
+    const bool ok = osd_pixels_ok(static_cast<const uint8_t*>(m.pData), m.RowPitch, outside);
+    save_bmp(bmp, static_cast<const uint8_t*>(m.pData), m.RowPitch);
+    ctx->Unmap(st, 0);
+    st->Release();
+    bb->Release();
+    sc->Release();
+    ctx->Release();
+    dev->Release();
+    factory->Release();
+    return ok ? (std::printf("OK: box drawn\n"), 0) : bench_fail("box not in the back buffer");
+}
+
+int osd_d3d12(HWND wnd) {
+    ID3D12Device* dev = nullptr;
+    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) return bench_fail("device");
+    D3D12_COMMAND_QUEUE_DESC qd = {};
+    ID3D12CommandQueue* queue = nullptr;
+    IDXGIFactory2* factory = nullptr;
+    if (FAILED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+        return bench_fail("queue");
+    DXGI_SWAP_CHAIN_DESC1 d = {};
+    d.Width = kOsdW;
+    d.Height = kOsdH;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    d.BufferCount = 2;
+    d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    IDXGISwapChain1* sc1 = nullptr;
+    IDXGISwapChain3* sc = nullptr;
+    if (FAILED(factory->CreateSwapChainForHwnd(queue, wnd, &d, nullptr, nullptr, &sc1)) ||
+        FAILED(sc1->QueryInterface(IID_PPV_ARGS(&sc))))
+        return bench_fail("swap chain");
+    UINT last = 0;
+    for (int i = 0; i < 6; ++i) {
+        last = sc->GetCurrentBackBufferIndex();
+        if (FAILED(sc->Present(0, 0))) return bench_fail("present");
+    }
+    // Copy the buffer presented last to a readback buffer.
+    ID3D12Resource* bb = nullptr;
+    sc->GetBuffer(last, IID_PPV_ARGS(&bb));
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+    UINT64 total = 0;
+    const D3D12_RESOURCE_DESC bd = bb->GetDesc();
+    dev->GetCopyableFootprints(&bd, 0, 1, 0, &fp, nullptr, nullptr, &total);
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd = {};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = total;
+    rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* rb = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                            IID_PPV_ARGS(&rb))) ||
+        FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, IID_PPV_ARGS(&list))) ||
+        FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+        return bench_fail("readback objects");
+    D3D12_RESOURCE_BARRIER bar = {};
+    bar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bar.Transition.pResource = bb;
+    bar.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+    bar.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &bar);
+    D3D12_TEXTURE_COPY_LOCATION src = {}, dst = {};
+    src.pResource = bb;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.pResource = rb;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = fp;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    std::swap(bar.Transition.StateBefore, bar.Transition.StateAfter);
+    list->ResourceBarrier(1, &bar);
+    list->Close();
+    ID3D12CommandList* lists[] = {list};
+    queue->ExecuteCommandLists(1, lists);
+    queue->Signal(fence, 1);
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    fence->SetEventOnCompletion(1, ev);
+    WaitForSingleObject(ev, 5000);
+    CloseHandle(ev);
+    void* p = nullptr;
+    D3D12_RANGE all = {0, static_cast<SIZE_T>(total)};
+    if (FAILED(rb->Map(0, &all, &p))) return bench_fail("map");
+    // The back buffers were never rendered: zero outside the box.
+    const uint8_t outside[4] = {0, 0, 0, 0};
+    const bool ok = osd_pixels_ok(static_cast<const uint8_t*>(p), fp.Footprint.RowPitch, outside);
+    rb->Unmap(0, nullptr);
+    fence->Release();
+    list->Release();
+    alloc->Release();
+    rb->Release();
+    bb->Release();
+    sc->Release();
+    sc1->Release();
+    factory->Release();
+    queue->Release();
+    dev->Release();
+    return ok ? (std::printf("OK: box drawn\n"), 0) : bench_fail("box not in the back buffer");
+}
+}  // namespace
+
+int osd_mode(bool d3d12, const wchar_t* bmp) {
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"tessera_osd";
+    RegisterClassW(&wc);
+    RECT r = {0, 0, static_cast<LONG>(kOsdW), static_cast<LONG>(kOsdH)};
+    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    const HWND wnd = CreateWindowExW(0, wc.lpszClassName, L"osd", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0,
+                                     r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!wnd) return bench_fail("window");
+    const int rc = d3d12 ? osd_d3d12(wnd) : osd_d3d11(wnd, bmp);
+    DestroyWindow(wnd);
+    return rc;
+}

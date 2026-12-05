@@ -584,8 +584,14 @@ std::atomic<const void*> g_trace_chain{nullptr};
 std::atomic<uint64_t> g_trace_seen{0};  // GetTickCount64 of its last present
 }  // namespace
 
-bool pacing_trace_chain(const void* chain) {
-    if (!config().frame_trace) return false;
+ID3D12CommandQueue* pacing_queue(IDXGISwapChain* sc) {
+    ChainFence* f = chain_of(sc);
+    return f ? f->queue : nullptr;
+}
+
+bool pacing_trace_chain(const void* chain) { return config().frame_trace && pacing_main_chain(chain); }
+
+bool pacing_main_chain(const void* chain) {
     if (const void* p = limiter::primary()) return p == chain;
     const uint64_t now = GetTickCount64();
     const void* cur = g_trace_chain.load(std::memory_order_relaxed);
