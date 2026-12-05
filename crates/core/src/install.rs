@@ -252,6 +252,10 @@ pub struct AdvancedSettings {
     pub limiter_game_sleep: bool,
     pub limiter_reflex: bool,
     pub rtss_osd: bool,
+    /// The layer's own on-screen display and its corner (0 top left, 1 top
+    /// right, 2 bottom left, 3 bottom right).
+    pub osd: bool,
+    pub osd_corner: u32,
     pub d3d11_call_diagnostics: bool,
     pub present_cpu_sets: bool,
     pub mip_residency: bool,
@@ -275,6 +279,8 @@ impl Default for AdvancedSettings {
             limiter_game_sleep: false,
             limiter_reflex: false,
             rtss_osd: false,
+            osd: false,
+            osd_corner: 0,
             d3d11_call_diagnostics: false,
             present_cpu_sets: false,
             mip_residency: false,
@@ -312,6 +318,8 @@ pub fn advanced_settings(dir: &Path) -> AdvancedSettings {
             "limiter_game_sleep" => out.limiter_game_sleep = value != 0,
             "limiter_reflex" => out.limiter_reflex = value != 0,
             "rtss_osd" => out.rtss_osd = value != 0,
+            "osd" => out.osd = value != 0,
+            "osd_corner" => out.osd_corner = value.min(3),
             "d3d11_call_diagnostics" => out.d3d11_call_diagnostics = value != 0,
             "present_cpu_sets" => out.present_cpu_sets = value != 0,
             "mip_residency" => out.mip_residency = value != 0,
@@ -354,7 +362,8 @@ pub fn save_advanced_setting(dir: &Path, key: &str, value: u32, stream_levels: O
         "limiter_vblank_lead_us" | "limiter_tearline_us" => u32::MAX,
         "max_frame_latency" => 16,
         "limiter_mode" => 2,
-        "limiter_gpu" | "limiter_vblank" | "limiter_game_sleep" | "limiter_reflex" | "rtss_osd" => 1,
+        "limiter_gpu" | "limiter_vblank" | "limiter_game_sleep" | "limiter_reflex" | "rtss_osd" | "osd" => 1,
+        "osd_corner" => 3,
         "stream_io" | "texture_quality" => 2,
         "present_cpu_sets" | "mip_residency" | "mip_prediction" | "mip_streaming" |
         "texture_dedup" | "mip_feedback" | "d3d11_call_diagnostics" => 1,
@@ -655,6 +664,21 @@ mod tests {
                    (0, false, true, 8000, -1200, true));
         assert_eq!(TEARLINE_US[nearest(&TEARLINE_US, s.limiter_tearline_us)], -1000);
         assert_eq!(VBLANK_LEAD_US[nearest(&VBLANK_LEAD_US, s.limiter_vblank_lead_us)], 4000);
+    }
+
+    #[test]
+    fn osd_settings_read_and_save() {
+        let t = tempfile::tempdir().unwrap();
+        let s = advanced_settings(t.path());
+        assert_eq!((s.osd, s.osd_corner), (false, 0));
+        fs::write(t.path().join(INI), "[tessera]\nosd=1\nosd_corner=9\nosd_key=ctrl+f11\n").unwrap();
+        let s = advanced_settings(t.path());
+        assert_eq!((s.osd, s.osd_corner), (true, 3));
+        fs::write(t.path().join(MARKER), "proxy=d3d11.dll\n").unwrap();
+        save_advanced_setting(t.path(), "osd_corner", 1, None).unwrap();
+        assert!(save_advanced_setting(t.path(), "osd_corner", 4, None).is_err());
+        let text = fs::read_to_string(t.path().join(INI)).unwrap();
+        assert!(text.contains("osd_corner=1") && text.contains("osd_key=ctrl+f11"));
     }
 
     #[test]

@@ -190,11 +190,15 @@ Measure cache reuse per shader stage and pipeline on the tested GPU and driver. 
 - **D2** Stutter report by cause, built in the app: shaders, resource creation, VRAM over budget,
   I/O, pacing, game logic.
 - **D3** Optional system test, in the app, outside the game: DPC, disk, throttling.
-- **D4** Stats in the RTSS OSD (optional; no own overlay).
+- **D4** Stats in the RTSS OSD (`rtss_osd`, optional).
 - **D5** Frame trace (`frame_trace`, on): per frame the frame start, present, GPU finish (D3D11/D3D12
   fence) and refresh rate; the app draws on-screen (estimated), CPU (what RTSS shows) and animation
   error lines and counts the stutters a CPU graph misses. Built 2026-12-05; the screen estimate is not
   yet checked against PresentMon on a game.
+- **D6** Own on-screen display (`osd`, off; the author asked for one cheaper than RTSS's): FPS, frame
+  time and a frame time graph drawn on the CPU and copied into the frame before the present (one GPU
+  copy, no shaders, never a wait), D3D11/D3D12/Vulkan, Shift+F12 toggle. Built 2026-12-05; smoke checks
+  the box in the presented image on all three APIs; not yet tried in a game.
 
 ### Infrastructure and coexistence (C)
 

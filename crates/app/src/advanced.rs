@@ -69,6 +69,8 @@ impl Facts {
             limiter_game_sleep: current.limiter_game_sleep,
             limiter_reflex: current.limiter_reflex,
             rtss_osd: current.rtss_osd,
+            osd: current.osd,
+            osd_corner: current.osd_corner as i32,
             d3d11_call_diagnostics: current.d3d11_call_diagnostics,
             present_cpu_sets: current.present_cpu_sets,
             hybrid: self.hybrid,
