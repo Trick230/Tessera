@@ -191,7 +191,7 @@ focus, the primary monitor).
 
 The app's Settings tab sets these keys for an installed game: Limiter mode, Follow the GPU (`limiter_gpu`), Hold
 the game thread (`limiter_game_sleep`), Lock to refresh (`limiter_vblank`, with its lead and tear line), NVIDIA
-Reflex (`limiter_reflex`) and Limiter in RTSS overlay (`rtss_osd`); most show only while an FPS limit is set.
+Reflex (`limiter_reflex`); most show only while an FPS limit is set. `rtss_osd` has no switch in the app.
 
 When the limiter is on it is in charge: it never yields to Reflex, NVAPI or Vulkan low-latency modes,
 frame generation (Smooth Motion, XeSS-FG, FidelityFX), RTSS or the NVIDIA limiter.
@@ -222,7 +222,7 @@ no spike is averaged away):
 - On screen: estimated from the GPU finish, the present and V-Sync (no sooner than its sync interval of
   refreshes after the frame before). Exact with VRR or without V-Sync; on a fixed refresh display the real
   flip can be up to one refresh later.
-- CPU: present to present, what RTSS shows.
+- CPU: present to present, what a CPU-side frame time graph shows.
 - Animation error: frame start interval minus on-screen interval; motion is uneven when it is off zero.
 
 Stutters on screen count intervals over twice their median, with how many a CPU graph would miss and how many
