@@ -20,8 +20,13 @@ struct Box {
 
 // Once per present of the main chain, before drawing: takes the frame
 // time, polls the toggle key. True when the box is to be drawn this frame
-// on a `width` x `height` back buffer (`box` filled; it fits inside).
+// on a `width` x `height` back buffer (`box` filled; it fits inside). The
+// picture is redone at most 60 times a second (the graph scrolls; text and
+// scale twice a second); in between the last one is copied again.
 bool frame(int width, int height, Box& box);
+
+// Changes whenever the picture does (never 0): write() it again only then.
+uint32_t version();
 
 // Writes the box in `kind`'s pixel format, rows `pitch` bytes apart. `pq`:
 // a 10-bit HDR10 (ST.2084) target, the colours encoded at about 200 nits.
