@@ -27,6 +27,12 @@ pub const REC_SLOW_D3D11: u16 = 13;
 pub const REC_MIP_SHADER_MISS: u16 = 14;
 pub const REC_STREAM_IO: u16 = 15;
 pub const REC_MIP_SHADER_CREATE: u16 = 16;
+pub const REC_FRAME_GPU: u16 = 17;
+pub const REC_DISPLAY: u16 = 18;
+/// `flags` of REC_FRAME (D5): V-Sync interval in the low bits when known.
+pub const FRAME_SYNC_MASK: u32 = 0xFF;
+pub const FRAME_SYNC_KNOWN: u32 = 0x100;
+pub const FRAME_TEARING: u32 = 0x200;
 pub const REC_END: u16 = 0xFFFF;
 
 pub const CALL_PRESENT_THREAD: u32 = 0x8000_0000;
@@ -584,6 +590,182 @@ pub fn reset_safe_mode(exe: &Path) -> std::io::Result<()> {
     }
 }
 
+/// D5: one frame as a CPU-side graph (RTSS) sees it and as it most likely
+/// reached the screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TraceFrame {
+    /// Present call, seconds from the first traced frame.
+    pub t_s: f64,
+    /// Present to present: what a CPU-side frame time graph shows.
+    pub cpu_ms: f64,
+    /// Estimated on-screen interval: the frame shows once the GPU finished
+    /// it, and with V-Sync no sooner than `sync` refreshes after the frame
+    /// before (exact with VRR or without V-Sync; on a fixed refresh display
+    /// the real flip can be up to one refresh later).
+    pub display_ms: f64,
+    /// Frame start interval (when the game began the frame, a stand-in for
+    /// its simulation clock) minus the on-screen interval: motion on screen
+    /// is uneven when this is off zero, even with an even frame rate.
+    pub anim_err_ms: Option<f64>,
+    /// The GPU finish of this frame was measured (else the present stands in).
+    pub gpu: bool,
+}
+
+/// D5: the session's frames on the three clocks, with the stutters each
+/// one shows. None for sessions recorded without frame tracing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FrameTrace {
+    pub frames: Vec<TraceFrame>,
+    /// Last refresh rate seen, mHz (0 unknown).
+    pub refresh_mhz: u32,
+    /// On-screen intervals over twice their median: the stutters a player sees.
+    pub display_stutters: u64,
+    /// CPU spikes (over twice the CPU median) that did not reach the screen:
+    /// the frame queue absorbed them.
+    pub absorbed_spikes: u64,
+    /// Screen stutters with no CPU spike: invisible on a CPU-side graph.
+    pub hidden_stutters: u64,
+    pub display_p50_ms: f64,
+    pub display_p99_ms: f64,
+    pub anim_err_p99_ms: f64,
+}
+
+/// Gaps longer than this (loading, pause, alt-tab) start the trace over.
+const TRACE_GAP_S: f64 = 1.0;
+
+pub fn frame_trace(b: &[u8]) -> Result<Option<FrameTrace>, Error> {
+    let (header, hs, rs) = parse_header(b)?;
+    let freq = header.qpc_frequency.max(1) as f64;
+    struct F {
+        index: u64,
+        present: u64,
+        start: Option<u64>,
+        sync: Option<u32>,
+    }
+    let mut frames = Vec::new();
+    let mut gpu = std::collections::HashMap::new();
+    let mut refresh: Vec<(u64, u32)> = Vec::new();
+    for r in records(b, hs, rs) {
+        match r.kind {
+            REC_FRAME if r.bytes != 0 => {
+                let start = (r.d != 0 && r.d != u32::MAX)
+                    .then(|| r.qpc.saturating_sub((r.d as f64 * freq / 1e6) as u64));
+                let sync = (r.flags & FRAME_SYNC_KNOWN != 0).then_some(r.flags & FRAME_SYNC_MASK);
+                frames.push(F { index: r.bytes, present: r.qpc, start, sync });
+            }
+            // Only samples taken as the GPU finished: a late bound (the
+            // waiter was busy or timed out) would draw a stutter that never was.
+            REC_FRAME_GPU if r.a == 1 => {
+                gpu.insert(r.bytes, r.qpc);
+            }
+            REC_DISPLAY => refresh.push((r.qpc, r.a)),
+            _ => {}
+        }
+    }
+    if frames.len() < 2 {
+        return Ok(None);
+    }
+    frames.sort_unstable_by_key(|f| f.index);
+    refresh.sort_unstable_by_key(|r| r.0);
+    let ms = |ticks: f64| ticks * 1000.0 / freq;
+    let t0 = frames[0].present;
+    let mut out = FrameTrace { refresh_mhz: refresh.last().map_or(0, |r| r.1), ..Default::default() };
+    let mut at_refresh = 0usize;
+    let mut cur_mhz = 0u32;
+    // Previous frame: present, on-screen time, start (all in ticks).
+    let mut prev: Option<(f64, f64, Option<f64>)> = None;
+    // GPU finish after the present, last measured: stands in for frames
+    // without a sample (a GPU-bound frame would otherwise look ready at once).
+    let mut lag = 0.0f64;
+    for f in &frames {
+        while at_refresh < refresh.len() && refresh[at_refresh].0 <= f.present {
+            cur_mhz = refresh[at_refresh].1;
+            at_refresh += 1;
+        }
+        let present = f.present as f64;
+        let done = gpu.get(&f.index).map(|&g| g as f64);
+        if let Some(g) = done {
+            lag = (g - present).max(0.0);
+        }
+        let ready = done.map_or(present + lag, |g| g.max(present));
+        let start = f.start.map(|s| s as f64);
+        let Some((p_present, p_shown, p_start)) = prev else {
+            prev = Some((present, ready, start));
+            continue;
+        };
+        if present - p_present > TRACE_GAP_S * freq || present < p_present {
+            prev = Some((present, ready, start));
+            continue;
+        }
+        let floor = match (f.sync, cur_mhz) {
+            (Some(n), mhz) if n > 0 && mhz > 0 => p_shown + n as f64 * freq * 1000.0 / mhz as f64,
+            _ => 0.0,
+        };
+        let shown = ready.max(floor).max(p_shown);
+        let display_ms = ms(shown - p_shown);
+        out.frames.push(TraceFrame {
+            t_s: (f.present - t0) as f64 / freq,
+            cpu_ms: ms(present - p_present),
+            display_ms,
+            anim_err_ms: match (start, p_start) {
+                (Some(s), Some(ps)) if s >= ps => Some(ms(s - ps) - display_ms),
+                _ => None,
+            },
+            gpu: done.is_some(),
+        });
+        prev = Some((present, shown, start));
+    }
+    if out.frames.is_empty() {
+        return Ok(None);
+    }
+    let median = |mut v: Vec<f64>| {
+        v.sort_unstable_by(f64::total_cmp);
+        v
+    };
+    let disp = median(out.frames.iter().map(|f| f.display_ms).collect());
+    let cpu = median(out.frames.iter().map(|f| f.cpu_ms).collect());
+    let pick = |v: &[f64], p: f64| v[((p / 100.0 * v.len() as f64).ceil() as usize).clamp(1, v.len()) - 1];
+    out.display_p50_ms = pick(&disp, 50.0);
+    out.display_p99_ms = pick(&disp, 99.0);
+    let errs = median(out.frames.iter().filter_map(|f| f.anim_err_ms.map(f64::abs)).collect());
+    if !errs.is_empty() {
+        out.anim_err_p99_ms = pick(&errs, 99.0);
+    }
+    let (d_lim, c_lim) = (2.0 * out.display_p50_ms, 2.0 * pick(&cpu, 50.0));
+    for f in &out.frames {
+        let (d, c) = (f.display_ms > d_lim, f.cpu_ms > c_lim);
+        out.display_stutters += d as u64;
+        out.hidden_stutters += (d && !c) as u64;
+        out.absorbed_spikes += (c && !d) as u64;
+    }
+    Ok(Some(out))
+}
+
+/// D5: the trace in `n` equal time slices for a graph: per slice the worst
+/// CPU interval, the worst on-screen interval and the largest animation
+/// error (absolute), so no spike is averaged away. Slices with no frame
+/// repeat the previous values.
+pub fn trace_slices(t: &FrameTrace, n: usize) -> Vec<[f64; 3]> {
+    let mut out = vec![[0.0f64; 3]; n];
+    let (Some(first), Some(last)) = (t.frames.first(), t.frames.last()) else { return out };
+    let span = (last.t_s - first.t_s).max(1e-6);
+    let mut seen = vec![false; n];
+    for f in &t.frames {
+        let i = (((f.t_s - first.t_s) / span * n as f64) as usize).min(n - 1);
+        let s = &mut out[i];
+        s[0] = s[0].max(f.cpu_ms);
+        s[1] = s[1].max(f.display_ms);
+        s[2] = s[2].max(f.anim_err_ms.map_or(0.0, f64::abs));
+        seen[i] = true;
+    }
+    for i in 1..n {
+        if !seen[i] {
+            out[i] = out[i - 1];
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,5 +1024,54 @@ mod tests {
         assert_eq!(k, safe_mode_key(std::ffi::OsStr::new(r"\\?\C:\Games\A\game.exe")));
         assert_ne!(k, safe_mode_key(std::ffi::OsStr::new(r"C:\Games\B\game.exe")));
         assert_eq!(safe_mode_key(std::ffi::OsStr::new("")), 0xcbf2_9ce4_8422_2325);
+    }
+
+    fn frame(b: &mut Vec<u8>, index: u64, present_us: u64, start_to_present_us: u32, sync: u32) {
+        rec_full(b, present_us, REC_FRAME, FRAME_SYNC_KNOWN | sync, [0, 0, 0, start_to_present_us], index);
+    }
+
+    #[test]
+    fn frame_trace_separates_screen_stutters_from_cpu_spikes() {
+        // 1 MHz clock (1 tick = 1 us), 60 Hz, V-Sync on.
+        let mut b = header(1_000_000);
+        rec_full(&mut b, 0, REC_DISPLAY, 0, [60_000, 0, 0, 0], 0);
+        let mut present = 0u64;
+        for i in 1..=40u64 {
+            // Frame 20: the CPU is 10 ms late but the GPU had frames queued:
+            // the present comes late, the screen keeps its cadence.
+            // Frame 30: the CPU is on time but the GPU finishes 20 ms late.
+            present += if i == 20 { 26_667 } else if i == 21 { 6_667 } else { 16_667 };
+            frame(&mut b, i, present, 12_000, 1);
+            let gpu = if i == 30 { present + 30_000 } else { present + 2_000 };
+            rec_full(&mut b, gpu, REC_FRAME_GPU, 0, [1, 0, 0, 0], i);
+        }
+        let t = frame_trace(&b).unwrap().unwrap();
+        assert_eq!(t.frames.len(), 39);
+        assert_eq!(t.refresh_mhz, 60_000);
+        assert!((t.display_p50_ms - 16.667).abs() < 0.01, "{}", t.display_p50_ms);
+        // Frame 30 shows late on screen without a CPU spike: hidden from a CPU graph.
+        assert_eq!(t.hidden_stutters, 1);
+        assert_eq!(t.display_stutters, 1);
+        // Frame 20's CPU spike (26.7 ms): on screen at most one refresh late.
+        assert!(t.frames[18].cpu_ms > 26.0);
+        assert_eq!(t.absorbed_spikes, 0, "26.7 ms is under twice 16.7");
+        let s = trace_slices(&t, 10);
+        assert_eq!(s.len(), 10);
+        assert!(s.iter().any(|v| v[1] > 30.0), "the screen stutter survives slicing");
+    }
+
+    #[test]
+    fn frame_trace_needs_traced_frames_and_restarts_after_gaps() {
+        let mut b = header(1_000_000);
+        rec(&mut b, 10_000, REC_FRAME, 10_000, 0, 0);
+        rec(&mut b, 20_000, REC_FRAME, 10_000, 0, 0);
+        assert_eq!(frame_trace(&b).unwrap(), None, "files before frame tracing");
+        let mut b = header(1_000_000);
+        for (i, p) in [(1u64, 10_000u64), (2, 20_000), (3, 3_000_000), (4, 3_010_000)] {
+            frame(&mut b, i, p, 0, 0);
+        }
+        let t = frame_trace(&b).unwrap().unwrap();
+        assert_eq!(t.frames.len(), 2, "the 3 s gap is not a frame");
+        assert!(t.frames.iter().all(|f| (f.display_ms - 10.0).abs() < 1e-6 && !f.gpu && f.anim_err_ms.is_none()));
     }
 }

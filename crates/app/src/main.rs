@@ -277,6 +277,53 @@ fn shader_text(exe: &Path, sum: Option<&session::Summary>) -> String {
     parts.join("; ")
 }
 
+/// D5: the three frame time lines and their reading.
+fn trace_view(info: &mut SessionInfo, t: &session::FrameTrace) {
+    const N: usize = 500;
+    // Scale: room above the usual frame, never so tall that a stutter
+    // flattens the rest; values above the top are drawn at the top.
+    let top = (t.display_p50_ms * 3.0).max(t.display_p99_ms * 1.25).clamp(8.0, 100.0);
+    let top = (top / 5.0).ceil() * 5.0;
+    let slices = session::trace_slices(t, N);
+    let line = |k: usize| {
+        let mut p = String::with_capacity(N * 14);
+        for (i, v) in slices.iter().enumerate() {
+            let x = i as f64 * 1000.0 / (N - 1) as f64;
+            let y = 100.0 - (v[k] / top).min(1.0) * 100.0;
+            p.push_str(&format!("{}{x:.1} {y:.1} ", if i == 0 { "M " } else { "L " }));
+        }
+        SharedString::from(p)
+    };
+    info.trace = true;
+    info.trace_cpu = line(0);
+    info.trace_display = line(1);
+    info.trace_anim = if t.frames.iter().any(|f| f.anim_err_ms.is_some()) { line(2) } else { SharedString::new() };
+    info.trace_top = format!("{} ms", num(top, 0)).into();
+    let mut text = format!(
+        "On screen: {} stutters (frame {} ms, p99 {} ms).",
+        t.display_stutters,
+        num(t.display_p50_ms, 1),
+        num(t.display_p99_ms, 1)
+    );
+    if t.hidden_stutters > 0 {
+        text.push_str(&format!(" {} of them do not show on a CPU graph like RTSS's.", t.hidden_stutters));
+    }
+    if t.absorbed_spikes > 0 {
+        text.push_str(&format!(" {} CPU spikes never reached the screen (the frame queue covered them).", t.absorbed_spikes));
+    }
+    if t.anim_err_p99_ms > 0.0 {
+        text.push_str(&format!(
+            " Animation error p99 {} ms: how far motion on screen strays from the game's own timing.",
+            num(t.anim_err_p99_ms, 1)
+        ));
+    }
+    if !t.frames.iter().any(|f| f.gpu) {
+        text.push_str(" No GPU times (Vulkan or an old driver): the screen line follows the presents.");
+    }
+    text.push_str(" Screen times are estimated: exact with VRR or without V-Sync, up to one refresh early on a fixed refresh display.");
+    info.trace_summary = text.into();
+}
+
 /// Fills the panel for the last session. Also returns the real VRAM budget
 /// seen in it (MB, 0 if unknown) and the cap its working set suggests (M11),
 /// for the budget cap choices, and the shaders
@@ -397,6 +444,9 @@ fn session_info(exe: &Path) -> (SessionInfo, (u32, Option<u32>), Option<(u64, u6
         advice.push("The session did not end cleanly (crash or forced close). If it happens again, safe mode turns the layer off.".to_string());
     }
     info.advice = s(advice.join("\n"));
+    if let Some(t) = std::fs::read(&path).ok().and_then(|b| session::frame_trace(&b).ok().flatten()) {
+        trace_view(&mut info, &t);
+    }
 
     // Details.
     info.frames = s(format!("{} in {}", sum.frames, duration(sum.duration_s)));

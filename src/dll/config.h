@@ -17,6 +17,7 @@ struct Config {
     int limiter_tearline_us = 0;  // scan line sync (limiter_vblank, no V-Sync): present this long after the blank starts
     bool limiter_game_sleep = false;  // P1 mode 1: hold the game thread's frame start (Reflex, Anti-Lag 2, XeLL)
     bool rtss_osd = false;      // D4: limiter numbers in RTSS's on-screen display (when RTSS runs)
+    bool frame_trace = true;    // D5: per frame start, present, GPU done and refresh rate in the session
     bool limiter_gpu = true;    // P1 mode 1: hold frame starts on GPU completion when the GPU is the limit
     bool limiter_reflex = false;  // P1: NVIDIA Reflex low latency mode + boost for D3D11/D3D12/Vulkan games without it
     int max_frame_latency = 0;  // P3: DXGI maximum frame latency, 0 = leave the game's

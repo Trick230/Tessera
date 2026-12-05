@@ -17,6 +17,7 @@
 #include "log.h"
 #include "nvapi.h"
 #include "osd.h"
+#include "session.h"
 
 namespace tessera {
 namespace {
@@ -51,8 +52,18 @@ struct ChainFence : IUnknown {
     bool reflex_tried = false;      // limiter_reflex: injection tried on this chain's device
     IUnknown* reflex_dev = nullptr;  // the device it runs on (not owned: the chain holds it)
     limiter::GpuFence api{};
+    // D5 frame tracing: a second fence, signalled before every present of
+    // this chain (the limiter's is signalled only when it paces, and its
+    // values mean frames of the paced chain). Made on the first traced present.
+    ID3D11DeviceContext4* tctx = nullptr;
+    ID3D11Fence* t11 = nullptr;
+    ID3D12Fence* t12 = nullptr;
+    uint64_t tvalue = 0;
+    bool tmade = false;
+    bool tbad = false;  // no fence: frames of this chain have no GPU time
 
-    void free_fence() {
+    // The limiter's fence only (it failed to make one; the trace's stays).
+    void free_limiter() {
         if (ctx) ctx->Release();
         if (f11) f11->Release();
         if (f12) f12->Release();
@@ -61,6 +72,15 @@ struct ChainFence : IUnknown {
         f11 = nullptr;
         f12 = nullptr;
         event = nullptr;
+    }
+    void free_fence() {
+        free_limiter();
+        if (tctx) tctx->Release();
+        if (t11) t11->Release();
+        if (t12) t12->Release();
+        tctx = nullptr;
+        t11 = nullptr;
+        t12 = nullptr;
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
         if (!out) return E_POINTER;
@@ -141,7 +161,7 @@ bool fence_make(ChainFence& f) {
     }
     const bool ok = f.f11 || f.f12;
     if (!ok) {
-        f.free_fence();
+        f.free_limiter();
         f.unsupported = true;
     }
     logf("limiter GPU feedback: %s", !ok ? "unavailable" : f.f12 ? "D3D12 fence" : "D3D11 fence");
@@ -160,6 +180,36 @@ void fence_submit(void* self) {
         f.api.value = v;
     }
     if (f.ctx) f.ctx->Flush();  // the frame's commands to the GPU now, not after the wait
+}
+
+// The chain's trace fence (D5), made once; the same rules as fence_make.
+bool trace_make(ChainFence& f) {
+    f.tmade = true;
+    if (f.queue) {
+        ID3D12Device* d = nullptr;
+        if (SUCCEEDED(f.queue->GetDevice(IID_PPV_ARGS(&d)))) {
+            if (FAILED(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f.t12)))) f.t12 = nullptr;
+            d->Release();
+        }
+    } else if (f.dev11) {
+        ID3D11Device5* d5 = nullptr;
+        if (SUCCEEDED(f.dev11->QueryInterface(IID_PPV_ARGS(&d5)))) {
+            ID3D11DeviceContext* ctx = nullptr;
+            d5->GetImmediateContext(&ctx);
+            if (ctx && SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&f.tctx))) &&
+                FAILED(d5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&f.t11))))
+                f.t11 = nullptr;
+            if (ctx) ctx->Release();
+            d5->Release();
+        }
+    }
+    f.tbad = !f.t11 && !f.t12;
+    if (f.tbad) {
+        if (f.tctx) f.tctx->Release();
+        f.tctx = nullptr;
+    }
+    logf("frame trace GPU: %s", f.tbad ? "unavailable" : f.t12 ? "D3D12 fence" : "D3D11 fence");
+    return !f.tbad;
 }
 
 bool gpu_feedback() { return config().limiter_gpu && config().limiter_mode == limiter::kLowLatency; }
@@ -306,6 +356,7 @@ void display_update(HWND hwnd, bool full) {
         read_display(mon, mi, d);
         if (config().limiter_vblank) open_scanout(mi, d);
         g_display_at.store(next, std::memory_order_release);
+        if (config().frame_trace) session_display(d.refresh_mhz);
         const int64_t r = d.refresh_mhz > 0 ? d.refresh_mhz : 60000;  // unknown: 60 Hz
         const int rate = static_cast<int>(std::max<int64_t>(20000, r - r * r / 3600000));
         if (config().fps_auto) {
@@ -336,7 +387,7 @@ void display_update(HWND hwnd, bool full) {
 // Called for every present; looks the display up only for the paced chain
 // (or before any), every kDisplayCheck presents.
 void track_display(const void* chain, HWND hwnd_or_null, IDXGISwapChain* sc) {
-    if (!config().fps_auto && !config().limiter_vblank) return;
+    if (!config().fps_auto && !config().limiter_vblank && !config().frame_trace) return;
     const void* p = limiter::primary();
     if (p && p != chain) return;
     const int n = g_display_count.fetch_add(1, std::memory_order_relaxed);
@@ -528,6 +579,38 @@ uint32_t pace_after_present(IDXGISwapChain* sc) {
     return limiter::after_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr);
 }
 
+namespace {
+std::atomic<const void*> g_trace_chain{nullptr};
+std::atomic<uint64_t> g_trace_seen{0};  // GetTickCount64 of its last present
+}  // namespace
+
+bool pacing_trace_chain(const void* chain) {
+    if (!config().frame_trace) return false;
+    if (const void* p = limiter::primary()) return p == chain;
+    const uint64_t now = GetTickCount64();
+    const void* cur = g_trace_chain.load(std::memory_order_relaxed);
+    if (cur != chain) {
+        if (cur && now - g_trace_seen.load(std::memory_order_relaxed) <= 1000) return false;
+        if (!g_trace_chain.compare_exchange_strong(cur, chain)) return false;
+    }
+    g_trace_seen.store(now, std::memory_order_relaxed);
+    return true;
+}
+
+void pacing_trace_gpu(IDXGISwapChain* sc, uint64_t index) {
+    if (!index || !config().frame_trace) return;
+    ChainFence* f = chain_of(sc);
+    if (!f || f->tbad || (!f->tmade && !trace_make(*f))) return;
+    const uint64_t v = f->tvalue + 1;
+    if (FAILED(f->t12 ? f->queue->Signal(f->t12, v) : f->tctx->Signal(f->t11, v))) return;
+    f->tvalue = v;
+    void* ev = trace_gpu_begin(index);
+    if (!ev) return;
+    const HRESULT hr = f->t12 ? f->t12->SetEventOnCompletion(v, ev) : f->t11->SetEventOnCompletion(v, ev);
+    if (SUCCEEDED(hr)) trace_gpu_commit();
+    else trace_gpu_cancel();
+}
+
 void pacing_track(IDXGISwapChain* sc, IUnknown* dev) {
     if (!sc || !dev) return;
     ID3D12CommandQueue* q = nullptr;
@@ -547,6 +630,8 @@ void pacing_track(IDXGISwapChain* sc, IUnknown* dev) {
         c.queue = q;
         c.value = 0;
         c.made = c.unsupported = c.reflex_tried = false;
+        c.tvalue = 0;
+        c.tmade = c.tbad = false;
         c.reflex_dev = nullptr;
         c.api = {&c, 0, fence_done, fence_wait, fence_submit};
         c.sc.store(sc, std::memory_order_release);

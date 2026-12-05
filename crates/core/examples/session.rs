@@ -5,7 +5,7 @@
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(path) = args.next() else {
-        eprintln!("usage: session <file.tsess> [--mips | --mip-misses | --stream-io]");
+        eprintln!("usage: session <file.tsess> [--mips | --mip-misses | --stream-io | --trace]");
         std::process::exit(2)
     };
     let path = std::path::Path::new(&path);
@@ -13,6 +13,7 @@ fn main() {
         Some("--mips") => Some(print_quality(path)),
         Some("--mip-misses") => Some(print_mip_misses(path)),
         Some("--stream-io") => Some(print_stream_io(path)),
+        Some("--trace") => Some(print_trace(path)),
         _ => None,
     };
     if let Some(result) = detail {
@@ -139,6 +140,27 @@ fn print_quality(path: &std::path::Path) -> Result<(), tessera_core::session::Er
     println!("{compressed} recompressed texture allocations, {bytes} BC bytes");
     for (texture, (mip, count)) in mips {
         println!("{texture:016x}  mip {mip}  ({count} samples)");
+    }
+    Ok(())
+}
+
+fn print_trace(path: &std::path::Path) -> Result<(), tessera_core::session::Error> {
+    let data = std::fs::read(path)?;
+    let Some(t) = tessera_core::session::frame_trace(&data)? else {
+        println!("no frame trace");
+        return Ok(());
+    };
+    let gpu = t.frames.iter().filter(|f| f.gpu).count();
+    println!("frames {}  with GPU time {gpu}  refresh {:.3} Hz", t.frames.len(), t.refresh_mhz as f64 / 1000.0);
+    println!(
+        "screen     p50 {:.2} ms  p99 {:.2} ms  stutters {}  (hidden from CPU {}, CPU spikes absorbed {})",
+        t.display_p50_ms, t.display_p99_ms, t.display_stutters, t.hidden_stutters, t.absorbed_spikes
+    );
+    println!("animation  error p99 {:.2} ms", t.anim_err_p99_ms);
+    println!("t_s,cpu_ms,display_ms,anim_err_ms,gpu");
+    for f in t.frames.iter().take(20) {
+        let e = f.anim_err_ms.map_or(String::new(), |e| format!("{e:.3}"));
+        println!("{:.4},{:.3},{:.3},{e},{}", f.t_s, f.cpu_ms, f.display_ms, f.gpu as u8);
     }
     Ok(())
 }

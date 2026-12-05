@@ -191,6 +191,10 @@ Measure cache reuse per shader stage and pipeline on the tested GPU and driver. 
   I/O, pacing, game logic.
 - **D3** Optional system test, in the app, outside the game: DPC, disk, throttling.
 - **D4** Stats in the RTSS OSD (optional; no own overlay).
+- **D5** Frame trace (`frame_trace`, on): per frame the frame start, present, GPU finish (D3D11/D3D12
+  fence) and refresh rate; the app draws on-screen (estimated), CPU (what RTSS shows) and animation
+  error lines and counts the stutters a CPU graph misses. Built 2026-12-05; the screen estimate is not
+  yet checked against PresentMon on a game.
 
 ### Infrastructure and coexistence (C)
 
@@ -349,7 +353,7 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
    default changes; the FSR 3.1 frame generation hold (at its prepare dispatch, before the frame's command
    list is submitted, possibly on a render thread) is unmeasured. Also unmeasured on hardware: scan line sync
    (where the tear lands: `limiter_tearline_us`) and `limiter_reflex` (RTX 4060) against RTSS's S-Sync and
-   Reflex limiter.
+   Reflex limiter. D5's on-screen line against PresentMon's display times (one elevated minute).
 2. U1 A/B in FF7R: base `ue_streaming` vs `ue_drs_off` vs `ue_rt_grow` (2 rounds), then `ue_pool_vram`,
    `ue_shaders_on_load`, `ue_load_limits`. Then decide whether `ue_streaming` and R1 become defaults for
    Unreal games (both measured as gains).
