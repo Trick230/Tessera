@@ -38,6 +38,8 @@ struct Slot {
 Slot* g_ring = nullptr;
 std::atomic<uint64_t> g_head{0};
 std::atomic<int64_t> g_last_present{0};
+std::atomic<uint64_t> g_frame_index{0};
+std::atomic<int64_t> g_frame_start{0};  // QPC, 0 = taken or unknown
 uint64_t g_tail = 0;  // writer only
 uint64_t g_dropped = 0;
 uint64_t g_written = 0;
@@ -330,15 +332,23 @@ void session_push(TesseraRecord& r) {
     s.seq.store(i + 1, std::memory_order_release);
 }
 
-void session_frame(uint32_t wait_us, uint32_t start_wait_us) {
+uint64_t session_frame(uint32_t wait_us, uint32_t start_wait_us, uint32_t frame_flags, bool traced) {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     const int64_t prev = g_last_present.exchange(now.QuadPart, std::memory_order_relaxed);
+    const int64_t start = traced ? g_frame_start.exchange(0, std::memory_order_relaxed) : 0;
+    const uint64_t index = traced ? g_frame_index.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
     TesseraRecord r = {};
     r.qpc = static_cast<uint64_t>(now.QuadPart);
     r.kind = TESSERA_REC_FRAME;
     r.b = wait_us;
     r.c = start_wait_us;
+    r.flags = frame_flags;
+    r.bytes = index;
+    if (start && start <= now.QuadPart) {
+        const uint64_t us = static_cast<uint64_t>(now.QuadPart - start) * 1000000u / static_cast<uint64_t>(g_freq.QuadPart);
+        r.d = us > 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<uint32_t>(us);
+    }
     // prev > now: two threads presenting (secondary swapchain); report 0.
     if (prev && prev <= now.QuadPart) {
         const uint64_t us = static_cast<uint64_t>(now.QuadPart - prev) * 1000000u / static_cast<uint64_t>(g_freq.QuadPart);
@@ -347,7 +357,134 @@ void session_frame(uint32_t wait_us, uint32_t start_wait_us) {
     session_push(r);
     workset_frame();
     residency_frame();
+    return index;
 }
+
+void session_frame_start() {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    g_frame_start.store(now.QuadPart, std::memory_order_relaxed);
+}
+
+void session_display(int refresh_mhz) {
+    if (!g_enabled) return;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    TesseraRecord r = {};
+    r.qpc = static_cast<uint64_t>(now.QuadPart);
+    r.kind = TESSERA_REC_DISPLAY;
+    r.a = refresh_mhz > 0 ? static_cast<uint32_t>(refresh_mhz) : 0;
+    session_push(r);
+}
+
+// ---- D5 frame tracing: when the GPU finished each frame. The presenting
+// thread signals a fence of its own and registers a slot's event with it
+// (trace_gpu_begin/commit); one waiter thread takes the slots in order and
+// timestamps each event as it fires. It never touches a D3D object, so a
+// device or swap chain going away only leaves an event that never fires:
+// dropped after a second, and that event is replaced (a late signal must not
+// reach the slot's next frame).
+namespace {
+constexpr int kTraceSlots = 8;  // frames the GPU may be behind; more are not traced
+struct TraceSlot {
+    HANDLE ev = nullptr;          // manual reset; replaced by the waiter only while the slot is free
+    uint64_t index = 0;
+    int64_t begin = 0;            // QPC when the fence was signalled: the GPU finished after it
+    std::atomic<int> state{0};    // 0 free, 2 armed (owned by the waiter)
+};
+TraceSlot g_trace[kTraceSlots];
+uint64_t g_trace_put = 0;  // under g_trace_lock
+SRWLOCK g_trace_lock = SRWLOCK_INIT;
+HANDLE g_trace_wake = nullptr;
+INIT_ONCE g_trace_once = INIT_ONCE_STATIC_INIT;
+bool g_trace_on = false;
+
+DWORD WINAPI trace_main(void*) {
+    const int64_t near_ticks = g_freq.QuadPart / 5000;  // 200 us
+    uint64_t get = 0;
+    int64_t last_wake = 0;
+    bool last_exact = false;
+    for (;;) {
+        TraceSlot& s = g_trace[get % kTraceSlots];
+        if (s.state.load(std::memory_order_acquire) != 2) {
+            WaitForSingleObject(g_trace_wake, 1000);
+            continue;
+        }
+        // Not fired yet: the wait ends as the GPU finishes. Already fired:
+        // it finished after the signal and after the frame before (in queue
+        // order); exact when either bound is within 200 us of now.
+        bool exact = WaitForSingleObject(s.ev, 0) != WAIT_OBJECT_0;
+        const DWORD w = exact ? WaitForSingleObject(s.ev, 1000) : WAIT_OBJECT_0;
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        if (w == WAIT_OBJECT_0) {
+            if (!exact)
+                exact = now.QuadPart - s.begin <= near_ticks ||
+                        (last_exact && last_wake && now.QuadPart - last_wake <= near_ticks);
+            last_exact = exact;
+            TesseraRecord r = {};
+            r.qpc = static_cast<uint64_t>(now.QuadPart);
+            r.kind = TESSERA_REC_FRAME_GPU;
+            r.a = exact ? 1u : 0u;
+            r.bytes = s.index;
+            session_push(r);
+            last_wake = now.QuadPart;
+        } else {
+            HANDLE fresh = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (fresh) {
+                CloseHandle(s.ev);
+                s.ev = fresh;
+            }  // else keep it: a stale signal costs one wrong sample, not a crash
+            last_wake = 0;
+            last_exact = false;
+        }
+        s.state.store(0, std::memory_order_release);
+        ++get;
+    }
+}
+
+BOOL CALLBACK trace_start(PINIT_ONCE, void*, void**) {
+    if (!g_enabled || !config().frame_trace) return TRUE;
+    g_trace_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_trace_wake) return TRUE;
+    for (TraceSlot& t : g_trace)
+        if (!(t.ev = CreateEventW(nullptr, TRUE, FALSE, nullptr))) return TRUE;
+    HANDLE th = CreateThread(nullptr, 64 * 1024, trace_main, nullptr, 0, nullptr);
+    if (!th) return TRUE;
+    // Timestamps are taken as the thread wakes: it must not queue behind the game's threads.
+    SetThreadPriority(th, THREAD_PRIORITY_HIGHEST);
+    CloseHandle(th);
+    g_trace_on = true;
+    logf("frame trace: on");
+    return TRUE;
+}
+}  // namespace
+
+void* trace_gpu_begin(uint64_t index) {
+    if (!index || !config().frame_trace) return nullptr;
+    InitOnceExecuteOnce(&g_trace_once, trace_start, nullptr, nullptr);
+    if (!g_trace_on || !TryAcquireSRWLockExclusive(&g_trace_lock)) return nullptr;
+    TraceSlot& s = g_trace[g_trace_put % kTraceSlots];
+    if (s.state.load(std::memory_order_acquire) != 0) {
+        ReleaseSRWLockExclusive(&g_trace_lock);
+        return nullptr;
+    }
+    ResetEvent(s.ev);
+    s.index = index;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    s.begin = now.QuadPart;
+    return s.ev;  // the lock is held until commit or cancel
+}
+
+void trace_gpu_commit() {
+    g_trace[g_trace_put % kTraceSlots].state.store(2, std::memory_order_release);
+    ++g_trace_put;
+    ReleaseSRWLockExclusive(&g_trace_lock);
+    SetEvent(g_trace_wake);
+}
+
+void trace_gpu_cancel() { ReleaseSRWLockExclusive(&g_trace_lock); }
 
 void session_shutdown() {
     if (!g_started) return;

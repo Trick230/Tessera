@@ -535,6 +535,12 @@ HRESULT STDMETHODCALLTYPE hk_CreateSwapChainForComposition(IDXGIFactory2* self, 
     return hr;
 }
 
+// D5: the present's V-Sync for the session's frame record.
+static uint32_t frame_flags(UINT sync, UINT flags) {
+    return (sync & TESSERA_FRAME_SYNC_MASK) | TESSERA_FRAME_SYNC_KNOWN |
+           ((flags & DXGI_PRESENT_ALLOW_TEARING) ? TESSERA_FRAME_TEARING : 0u);
+}
+
 HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags) {
     Depth depth;
     FlipFrame ff;
@@ -552,14 +558,22 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags
         if (ff.skip) return S_OK;
     }
     using F = decltype(&hk_Present);
-    if (frame) session_frame(pace_before_present(self, sync, flags), g_start_wait.exchange(0, std::memory_order_relaxed));
+    bool traced = false;
+    if (frame) {
+        const uint32_t waited = pace_before_present(self, sync, flags);
+        traced = pacing_trace_chain(self);
+        pacing_trace_gpu(self, session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed), frame_flags(sync, flags), traced));
+    }
     const HRESULT hr = orig<F>(g_present, self)(self, sync, flags);
     flip_after_present(ff);
     if (managed) residency_after_present();
     else if (frame) workset_after_present(self);
     if (config().mip_feedback) feedback_after_present(self);
     if (config().texture_quality == 2) quality_after_present(self);
-    if (frame && SUCCEEDED(hr)) g_start_wait.store(pace_after_present(self), std::memory_order_relaxed);
+    if (frame && SUCCEEDED(hr)) {
+        g_start_wait.store(pace_after_present(self), std::memory_order_relaxed);
+        if (traced) session_frame_start();
+    }
     return hr;
 }
 
@@ -581,14 +595,22 @@ HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* self, UINT sync, UINT fla
         if (ff.skip) return S_OK;
     }
     using F = decltype(&hk_Present1);
-    if (frame) session_frame(pace_before_present(self, sync, flags), g_start_wait.exchange(0, std::memory_order_relaxed));
+    bool traced = false;
+    if (frame) {
+        const uint32_t waited = pace_before_present(self, sync, flags);
+        traced = pacing_trace_chain(self);
+        pacing_trace_gpu(self, session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed), frame_flags(sync, flags), traced));
+    }
     const HRESULT hr = orig<F>(g_present1, self)(self, sync, flags, params);
     flip_after_present(ff);
     if (managed) residency_after_present();
     else if (frame) workset_after_present(self);
     if (config().mip_feedback) feedback_after_present(self);
     if (config().texture_quality == 2) quality_after_present(self);
-    if (frame && SUCCEEDED(hr)) g_start_wait.store(pace_after_present(self), std::memory_order_relaxed);
+    if (frame && SUCCEEDED(hr)) {
+        g_start_wait.store(pace_after_present(self), std::memory_order_relaxed);
+        if (traced) session_frame_start();
+    }
     return hr;
 }
 

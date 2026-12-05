@@ -116,6 +116,11 @@ function CheckPacing {
             $vlog = "$env:TESSERA_DATA_DIR\logs\$exeName.log"
             Check "$api limiter GPU feedback: $fence" ((Test-Path $vlog) -and
                 (Select-String -Path $vlog -Pattern "limiter GPU feedback: $fence" -SimpleMatch -Quiet))
+            # D5 frame trace: GPU finish times on D3D11/D3D12 (Vulkan records start and present only).
+            if ($api -ne "vulkan") {
+                Check "$api frame trace GPU: $fence" ((Test-Path $vlog) -and
+                    (Select-String -Path $vlog -Pattern "frame trace GPU: $fence" -SimpleMatch -Quiet))
+            }
         }
         # GPU feedback must not keep the game's device alive (recreation, D3D12 device removal).
         # Control first: without feedback the runtime itself must release and recover.

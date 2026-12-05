@@ -30,9 +30,14 @@
 #define TESSERA_FLAG_RESIDENCY_CANDIDATE 0x02000000u
 
 enum TesseraRecordKind {
-    TESSERA_REC_FRAME = 1,      // a = CPU frame time in us (0 on the first frame),
+    TESSERA_REC_FRAME = 1,      // qpc = the Present call (after the limiter's wait),
+                                // a = CPU frame time in us (0 on the first frame),
                                 // b = frame limiter wait before this Present in us,
-                                // c = limiter wait at the start of this frame in us
+                                // c = limiter wait at the start of this frame in us,
+                                // d = frame start (the presenting thread released after the
+                                // previous Present) to this Present in us, 0 unknown,
+                                // flags = TESSERA_FRAME_* bits, bytes = frame index (from 1;
+                                // 0 in files written before frame tracing)
     TESSERA_REC_TEXTURE2D = 2,  // a = width, b = height, c = mips | array << 8,
                                 // d = usage | misc << 8, flags = bind, bytes = estimate
     TESSERA_REC_BUFFER = 3,     // a = byte width, d = usage | misc << 8, flags = bind, bytes = a
@@ -67,6 +72,11 @@ enum TesseraRecordKind {
     TESSERA_REC_STREAM_IO = 15, // format = TesseraStreamIoKind, a = byte count, b/c = file key low/high,
                                 // bytes = file offset, qpc = demand start or successful prefetch return
     TESSERA_REC_MIP_SHADER_CREATE = 16, // b/c = shader object key low/high, bytes = hash, flags = FOREIGN if applicable
+    TESSERA_REC_FRAME_GPU = 17, // qpc = the GPU finished the work submitted before that frame's
+                                // Present, bytes = its frame index, a = 1 when observed as it
+                                // happened (within ~0.1 ms), 0 when qpc is only a later bound
+    TESSERA_REC_DISPLAY = 18,   // the presenting window's monitor (written when it changes):
+                                // a = refresh rate in mHz, 0 unknown
     TESSERA_REC_END = 0xFFFF,   // a = records dropped (ring overrun), bytes = records written
 };
 
@@ -84,6 +94,13 @@ enum TesseraStreamIoKind {
     TESSERA_STREAM_STARTUP_PREFETCH = 2,
     TESSERA_STREAM_MATERIAL_PREFETCH = 3,
 };
+
+// `flags` of TESSERA_REC_FRAME: the sync interval (V-Sync: refreshes per
+// present, 0 = none) in the low 8 bits when TESSERA_FRAME_SYNC_KNOWN is set.
+#define TESSERA_FRAME_SYNC_MASK 0xFFu
+#define TESSERA_FRAME_SYNC_KNOWN 0x100u
+// The present may tear (DXGI_PRESENT_ALLOW_TEARING, Vulkan immediate mode).
+#define TESSERA_FRAME_TEARING 0x200u
 
 #define TESSERA_CALL_PRESENT_THREAD 0x80000000u
 enum TesseraD3D11Call {

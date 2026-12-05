@@ -15,8 +15,24 @@ bool session_safe_mode();
 // Lock-free; callable from any thread. Never blocks, never allocates.
 void session_push(TesseraRecord& r);
 // wait_us: time the frame limiter waited before this Present; start_wait_us:
-// time it held the start of this frame, after the previous Present.
-void session_frame(uint32_t wait_us, uint32_t start_wait_us);
+// time it held the start of this frame, after the previous Present;
+// frame_flags: TESSERA_FRAME_* bits; traced: the chain frame tracing follows
+// (pacing_trace_chain). Call right before the real Present. Returns the
+// frame's trace index (from 1), 0 when not traced.
+uint64_t session_frame(uint32_t wait_us, uint32_t start_wait_us, uint32_t frame_flags, bool traced);
+// The traced chain's presenting thread starts its next frame (after the Present returned and
+// the limiter's start hold).
+void session_frame_start();
+
+// Frame tracing (frame_trace=1): the GPU finishing frame `index`. Returns an
+// event to pass to the fence's SetEventOnCompletion, or null (off, or the
+// waiter is behind); then exactly one of trace_gpu_commit / trace_gpu_cancel.
+// A waiter thread timestamps the event and writes TESSERA_REC_FRAME_GPU.
+void* trace_gpu_begin(uint64_t index);
+void trace_gpu_commit();
+void trace_gpu_cancel();
+// The presenting window's monitor refresh rate changed (TESSERA_REC_DISPLAY).
+void session_display(int refresh_mhz);
 
 // Per-game data file: <data dir>\<sub>\<exe name>-<path key>.<ext> (same key as
 // the safe-mode counter); creates <sub>. out holds MAX_PATH. After session_init.

@@ -207,6 +207,29 @@ Which DLL the app installs:
 On D3D12 and Vulkan the memory, residency, presentation and texture modules stay idle and the app hides
 their options.
 
+### Frame times (`frame_trace`)
+
+A CPU-side frame time graph (RTSS's) measures the time between presents. What reaches the screen can differ:
+a CPU spike is hidden when frames were queued, and a GPU-late frame, a missed refresh or uneven game timing
+stutter on screen while the presents stay even. With `frame_trace=1` (default) the session records per
+frame: the frame start (the presenting thread released after the previous present and the limiter's
+hold), the present call, the GPU finishing the frame's work (D3D11 and D3D12: a fence of the layer's own,
+signalled before each present and timestamped by a waiter thread, logged as `frame trace GPU: D3D11
+fence`) and the monitor's refresh rate.
+
+The app's Session tab draws three lines over the session (each point the worst frame of its time slice, so
+no spike is averaged away):
+- On screen: estimated from the GPU finish, the present and V-Sync (no sooner than its sync interval of
+  refreshes after the frame before). Exact with VRR or without V-Sync; on a fixed refresh display the real
+  flip can be up to one refresh later.
+- CPU: present to present, what RTSS shows.
+- Animation error: frame start interval minus on-screen interval; motion is uneven when it is off zero.
+
+Stutters on screen count intervals over twice their median, with how many a CPU graph would miss and how many
+CPU spikes never reached the screen. Vulkan records the frame start and the present only (no GPU times). With
+administrator rights, PresentMon's display times (`MsBetweenDisplayChange`) are the reference to check it.
+`cargo run -p tessera-core --example session -- <file.tsess> --trace` prints the numbers.
+
 Benches: `d3d11_smoke --limiter-bench <fps> <csv> [d3d12]` measures the three modes on a D3D11 (or D3D12
 flip) swap chain with a noisy synthetic load; `tessera_vulkan_present <fps> <csv>` (built with `-Vulkan`)
 does the same on Vulkan, with the layer copied next to it as `vulkan-1.dll`.
@@ -248,7 +271,7 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
   keeps shader model 5.0), SPIR-V under `vulkan/`, GLSL under `opengl/`.
 - `tessera.exe --prepare-quality "<game-exe>"` runs the offline recompression check.
 - `tessera.exe --prepare-d3d12-capture <game-exe> <capture>` imports a D3D12 pipeline recording.
-- `cargo run -p tessera-core --example session -- <file.tsess> [--mips]` prints a session.
+- `cargo run -p tessera-core --example session -- <file.tsess> [--mips | --trace]` prints a session.
 - `cargo run -p tessera-core --example layer -- calls <session.tsess>` exports slow D3D11 context calls and
   creates as CSV, to match against a PresentMon capture taken with `--v1_metrics --qpc_time`.
 - `cargo run -p tessera-core --example layer -- ue <dir> <exe>` rewrites the Unreal cvar lines of a `tessera.ini`.
