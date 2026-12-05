@@ -742,6 +742,7 @@ fn game_settings(
     (budget_mb, suggest_mb): (u32, Option<u32>),
     facts: advanced::Facts,
     d3d11: bool,
+    (layer_apis, layer_api_index): (Vec<SharedString>, i32),
 ) -> (GameSettings, SettingsLists) {
     let cur = install::settings(dir);
     let mut fps: Vec<u32> = FPS_CHOICES.to_vec();
@@ -791,6 +792,8 @@ fn game_settings(
         }),
         vram_index: idx(&vram, cur.vram_budget_mb),
         vram_hint: hint.into(),
+        layer_apis: ModelRc::new(VecModel::from(layer_apis)),
+        layer_api_index,
         advanced: facts.view(install::advanced_settings(dir)),
     };
     (gs, SettingsLists {
@@ -860,7 +863,11 @@ fn show_requested_view(ui: &MainWindow, st: &mut State) {
     let (settings, lists) = match (view.facts, game.exe_dir()) {
         (Some(facts), Some(dir)) => {
             let ue_exe = game.exe.clone().filter(|_| is_unreal(game) && game.scan.architecture == Some(Architecture::X64));
-            let (settings, lists) = game_settings(dir, ue_exe, view.budget, facts, game.layer_proxy() == Some(install::PROXY_D3D11));
+            let proxies = game.layer_proxies();
+            let apis = proxies.iter().map(|&p| SharedString::from(proxy_api_name(p))).collect();
+            let index = proxies.iter().position(|&p| Some(p) == game.layer_proxy()).unwrap_or(0) as i32;
+            let (settings, lists) =
+                game_settings(dir, ue_exe, view.budget, facts, game.layer_proxy() == Some(install::PROXY_D3D11), (apis, index));
             (settings, Some(lists))
         }
         _ => (GameSettings::default(), None),
@@ -1011,6 +1018,7 @@ fn refresh(ui: &MainWindow, state: &Shared, added: Option<String>) {
         ));
         let icons = games.iter()
             .filter_map(|game| Some((game.entry.root.clone(), art::icon(game)?))).collect();
+        let updated = update_installed_layers(&games);
         let ms = t.elapsed().as_millis();
         let _ = weak.upgrade_in_event_loop(move |ui| {
             let mut st = state.lock().unwrap();
@@ -1045,7 +1053,8 @@ fn refresh(ui: &MainWindow, state: &Shared, added: Option<String>) {
             }
             start_view_worker(&ui, &state, &mut st);
             ui.set_busy(false);
-            ui.set_status_text(format!("{n} games found in {ms} ms").into());
+            let note = if updated > 0 { format!(", layer updated in {updated}") } else { String::new() };
+            ui.set_status_text(format!("{n} games found in {ms} ms{note}").into());
         });
     });
 }
@@ -1367,6 +1376,53 @@ fn clear_shader_action(ui: &MainWindow, state: &Shared, view_idx: i32) {
     });
 }
 
+fn proxy_api_name(proxy: &str) -> &'static str {
+    match proxy {
+        install::PROXY_DXGI => "D3D12",
+        install::PROXY_VULKAN => "Vulkan",
+        _ => "D3D11",
+    }
+}
+
+/// Reinstalls the layer of the selected game under the proxy of another API.
+fn layer_api_action(ui: &MainWindow, state: &Shared, view_idx: i32, api_idx: i32) {
+    let mut st = state.lock().unwrap();
+    let Some(&gi) = st.view.get(view_idx as usize) else { return };
+    let g = &st.games[gi];
+    let Some(dir) = g.exe_dir().map(Path::to_path_buf) else { return };
+    let Some(&proxy) = g.layer_proxies().get(api_idx as usize) else { return };
+    let Some(architecture) = g.scan.architecture else { return };
+    if !g.install.is_installed() || g.layer_proxy() == Some(proxy) || !g.can_install() {
+        return;
+    }
+    if g.exe.as_deref().is_some_and(tessera_core::warm::is_running) {
+        ui.set_status_text("Close the game first: the layer is installed or removed only while it is not running".into());
+        request_view(ui, state, &mut st, view_idx, true);
+        return;
+    }
+    let msg = match install::switch_proxy(&dir, &payload_path(architecture, proxy), proxy) {
+        Ok(_) => format!("The layer now loads with {} ({proxy}). Applies the next time the game starts", proxy_api_name(proxy)),
+        Err(e) => format!("Error: {e}"),
+    };
+    st.games[gi].install = install::state(&dir, proxy);
+    apply_view(ui, &mut st);
+    request_view(ui, state, &mut st, view_idx, true);
+    ui.set_status_text(msg.into());
+}
+
+/// Puts the app's current layer in games where an older one is installed
+/// (only while the game is not running). Returns how many were updated.
+fn update_installed_layers(games: &[GameInfo]) -> usize {
+    games.iter().filter(|g| {
+        let (Some(dir), Some(architecture)) = (g.exe_dir(), g.scan.architecture) else { return false };
+        let Some(proxy) = install::installed_proxy(dir) else { return false };
+        let payload = payload_path(architecture, &proxy);
+        install::layer_outdated(dir, &payload)
+            && !g.exe.as_deref().is_some_and(tessera_core::warm::is_running)
+            && install::install(dir, &payload, &proxy).is_ok()
+    }).count()
+}
+
 /// Runs install/uninstall on the selected game and refreshes its row.
 fn layer_action(ui: &MainWindow, state: &Shared, view_idx: i32, do_install: bool) {
     let mut st = state.lock().unwrap();
@@ -1638,6 +1694,10 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let (w, s) = (ui.as_weak(), state.clone());
         ui.on_install(move |i| layer_action(&w.unwrap(), &s, i, true));
+    }
+    {
+        let (w, s) = (ui.as_weak(), state.clone());
+        ui.on_layer_api_changed(move |i, api| layer_api_action(&w.unwrap(), &s, i, api));
     }
     {
         let (w, s) = (ui.as_weak(), state.clone());

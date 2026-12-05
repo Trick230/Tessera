@@ -456,6 +456,50 @@ pub fn apply_ue_cvars(dir: &Path, exe: &Path, vram_mb: u32) -> io::Result<UeCvar
     Ok(report)
 }
 
+/// Installs the layer under another proxy name (a game that runs on D3D11 or
+/// D3D12: d3d11.dll or dxgi.dll), keeping the game's tessera.ini settings.
+pub fn switch_proxy(dir: &Path, payload: &Path, proxy: &str) -> io::Result<InstallState> {
+    let Some(m) = read_marker(dir) else {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "Tessera is not installed here"));
+    };
+    if m.proxy.eq_ignore_ascii_case(proxy) {
+        return install(dir, payload, proxy);
+    }
+    if !payload.is_file() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("layer not found: {}", payload.display())));
+    }
+    let saved = fs::read_to_string(dir.join(INI)).unwrap_or_default();
+    uninstall(dir)?;
+    let state = install(dir, payload, proxy)?;
+    let _g = INI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let keep: Vec<(String, String)> = saved.lines().filter_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        let k = k.trim();
+        (!k.is_empty() && !k.eq_ignore_ascii_case("next")).then(|| (k.to_string(), v.trim().to_string()))
+    }).collect();
+    let keys: Vec<(&str, Option<&str>)> = keep.iter().map(|(k, v)| (k.as_str(), Some(v.as_str()))).collect();
+    set_keys(dir, &keys)?;
+    Ok(state)
+}
+
+/// The installed layer DLL differs from `payload` (the app was updated).
+pub fn layer_outdated(dir: &Path, payload: &Path) -> bool {
+    let Some(m) = read_marker(dir) else { return false };
+    let (Ok(a), Ok(b)) = (fs::metadata(dir.join(&m.proxy)), fs::metadata(payload)) else { return false };
+    if a.len() != b.len() {
+        return true;
+    }
+    match (fs::read(dir.join(&m.proxy)), fs::read(payload)) {
+        (Ok(x), Ok(y)) => x != y,
+        _ => false,
+    }
+}
+
+/// The proxy name the layer is installed under, if it is.
+pub fn installed_proxy(dir: &Path) -> Option<String> {
+    read_marker(dir).map(|m| m.proxy)
+}
+
 /// Removes our layer and restores a chained DLL to its original name.
 pub fn uninstall(dir: &Path) -> io::Result<InstallState> {
     let _g = INI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -625,6 +669,27 @@ mod tests {
         assert!(save_advanced_setting(t.path(), "limiter_tearline", TEARLINE_US.len() as u32, None).is_err());
         let s = advanced_settings(t.path());
         assert_eq!((s.limiter_tearline_us, s.limiter_vblank_lead_us, s.limiter_mode), (-1000, 500, 2));
+    }
+
+    #[test]
+    fn switch_proxy_keeps_settings_and_updates_outdated() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a.dll"), t.path().join("b.dll"));
+        fs::write(&a, b"layer one").unwrap();
+        fs::write(&b, b"layer two!").unwrap();
+        let game = t.path().join("game");
+        fs::create_dir(&game).unwrap();
+        install(&game, &a, PROXY_D3D11).unwrap();
+        fs::write(game.join(INI), "[tessera]\nnext=\nfps_limit=60\nlimiter_mode=0\n").unwrap();
+        assert!(!layer_outdated(&game, &a));
+        assert!(layer_outdated(&game, &b));
+        switch_proxy(&game, &b, PROXY_DXGI).unwrap();
+        assert!(!game.join(PROXY_D3D11).exists());
+        assert_eq!(fs::read(game.join(PROXY_DXGI)).unwrap(), b"layer two!");
+        assert_eq!(installed_proxy(&game).as_deref(), Some(PROXY_DXGI));
+        let ini = fs::read_to_string(game.join(INI)).unwrap();
+        assert!(ini.contains("fps_limit=60") && ini.contains("limiter_mode=0"), "{ini}");
+        assert_eq!(ini.matches("next=").count(), 1, "{ini}");
     }
 
 }

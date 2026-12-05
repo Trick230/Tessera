@@ -49,10 +49,24 @@ impl GameInfo {
         self.anticheat.is_empty() && self.exe.is_some() && self.scan.architecture.is_some() && self.layer_proxy().is_some()
     }
 
-    /// The DLL name the layer is installed under: d3d11.dll for D3D11 games,
-    /// dxgi.dll for D3D12 games without D3D11, vulkan-1.dll for Vulkan-only games.
+    /// The DLL name the layer is installed under: the installed one, else
+    /// d3d11.dll for D3D11 games, dxgi.dll for D3D12 games without D3D11,
+    /// vulkan-1.dll for Vulkan-only games.
     pub fn layer_proxy(&self) -> Option<&'static str> {
+        if let InstallState::Installed { proxy, .. } = &self.install {
+            let known = [install::PROXY_D3D11, install::PROXY_DXGI, install::PROXY_VULKAN];
+            if let Some(p) = known.into_iter().find(|p| p.eq_ignore_ascii_case(proxy)) {
+                return Some(p);
+            }
+        }
         layer_proxy(self.scan.all())
+    }
+
+    /// Every proxy the layer can load as for this game, one per API it uses.
+    pub fn layer_proxies(&self) -> Vec<&'static str> {
+        let apis = self.scan.all();
+        [(ApiSet::D3D11, install::PROXY_D3D11), (ApiSet::D3D12, install::PROXY_DXGI), (ApiSet::VULKAN, install::PROXY_VULKAN)]
+            .into_iter().filter(|&(api, _)| apis.has(api)).map(|(_, p)| p).collect()
     }
 }
 
