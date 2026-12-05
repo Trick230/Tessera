@@ -357,3 +357,48 @@ int limiter_gpubench(int fps) {
     DestroyWindow(wnd);
     return 0;
 }
+
+// The layer must not keep a game's device alive: create, present, destroy and
+// recreate on the same window; D3D12 also recovers from a removed device.
+//   d3d11_smoke --limiter-lifetime [d3d12]   (d3d12: run with the layer as dxgi.dll)
+int limiter_lifetime(bool d3d12) {
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"tessera_limiter_lifetime";
+    RegisterClassW(&wc);
+    const HWND wnd = CreateWindowExW(0, wc.lpszClassName, L"limiter lifetime", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0,
+                                     320, 180, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!wnd) return bench_fail("window");
+    for (int round = 0; round < 4; ++round) {
+        if (round) Sleep(1100);  // the limiter takes a new chain after a second of silence
+        IUnknown* keep = nullptr;
+        IDXGISwapChain* sc = d3d12 ? d3d12_swapchain(wnd, &keep) : d3d11_swapchain(wnd, &keep);
+        if (!sc) {
+            std::printf("round %d: ", round);
+            return bench_fail("recreate on the same window");
+        }
+        ID3D12Device* dev12 = nullptr;
+        if (d3d12) static_cast<ID3D12CommandQueue*>(keep)->GetDevice(IID_PPV_ARGS(&dev12));
+        for (int i = 0; i < 30; ++i)
+            if (FAILED(sc->Present(0, 0))) return bench_fail("present");
+        if (d3d12 && round % 2) {
+            ID3D12Device5* dev5 = nullptr;
+            if (!dev12 || FAILED(dev12->QueryInterface(IID_PPV_ARGS(&dev5)))) return bench_fail("ID3D12Device5");
+            dev5->RemoveDevice();
+            dev5->Release();
+            HRESULT hr = S_OK;
+            for (int i = 0; i < 10 && SUCCEEDED(hr); ++i) hr = sc->Present(0, 0);
+            std::printf("round %d: present after RemoveDevice 0x%08lx\n", round, static_cast<unsigned long>(hr));
+        }
+        sc->Release();
+        const ULONG keep_refs = keep->Release();
+        const ULONG dev_refs = dev12 ? dev12->Release() : 0;
+        std::printf("round %d: references left: %s %lu, device %lu\n", round, d3d12 ? "queue" : "device", keep_refs,
+                    d3d12 ? dev_refs : keep_refs);
+        if (keep_refs || dev_refs) return bench_fail("device kept alive");
+    }
+    DestroyWindow(wnd);
+    std::printf("OK: devices released and recreated\n");
+    return 0;
+}
