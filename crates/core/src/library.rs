@@ -360,7 +360,41 @@ pub fn epic_games() -> Vec<GameEntry> {
         .filter(|dir| seen.insert(install_key(dir)))
         .filter_map(|dir| std::fs::read_to_string(dir.join("installations.jsonl")).ok())
         .flat_map(|text| parse_epic_preview(&text)));
+    // Epic games installed by Legendary or Heroic (which runs Legendary with its own config).
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let legendary = [
+        std::env::var_os("LEGENDARY_CONFIG_PATH").map(PathBuf::from),
+        appdata.map(|p| p.join(r"heroic\legendaryConfig\legendary")),
+        home.map(|p| p.join(r".config\legendary")),
+    ];
+    seen.clear();
+    games.extend(legendary.into_iter().flatten()
+        .filter(|dir| seen.insert(install_key(dir)))
+        .filter_map(|dir| std::fs::read_to_string(dir.join("installed.json")).ok())
+        .flat_map(|text| parse_legendary_installed(&text)));
     games
+}
+
+/// Legendary's installed.json: an object of games keyed by app name.
+fn parse_legendary_installed(text: &str) -> Vec<GameEntry> {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str(text.trim_start_matches('\u{feff}')) else {
+        return Vec::new();
+    };
+    map.values().filter_map(|v| {
+        if v["is_dlc"].as_bool() == Some(true) ||
+            !v["platform"].as_str().is_none_or(|p| p.eq_ignore_ascii_case("Windows")) {
+            return None;
+        }
+        let root = PathBuf::from(v["install_path"].as_str()?);
+        if !root.is_absolute() || !root.is_dir() {
+            return None;
+        }
+        let name = v["title"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            .map(str::to_owned).or_else(|| root.file_name().map(|s| s.to_string_lossy().into_owned()))?;
+        let exe_hint = v["executable"].as_str().filter(|e| !e.is_empty()).and_then(|exe| epic_exe_hint(&root, exe));
+        Some(GameEntry { name, root, store: Store::Epic, exe_hint, steam_appid: None })
+    }).collect()
 }
 
 fn read_epic_manifests(dir: &Path) -> Vec<GameEntry> {
@@ -606,5 +640,23 @@ mod tests {
         assert!(!is_not_a_game("Game"));
         assert!(is_not_a_game("application"));
         assert!(parse_appinfo(b"junk", &wanted, &mut HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn legendary_installed_lists_games_not_dlc() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Example");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = serde_json::to_string(&root).unwrap();
+        let text = format!(
+            r#"{{"Example": {{"title": "Example Game", "install_path": {path}, "executable": "Bin/Example.exe", "is_dlc": false, "platform": "Windows"}},
+                "Extra": {{"title": "Example DLC", "install_path": {path}, "executable": "", "is_dlc": true, "platform": "Windows"}}}}"#
+        );
+        let games = parse_legendary_installed(&text);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].name, "Example Game");
+        assert_eq!(games[0].store, Store::Epic);
+        assert_eq!(games[0].exe_hint.as_deref(), Some(Path::new("Bin/Example.exe")));
+        assert!(parse_legendary_installed("not json").is_empty());
     }
 }
