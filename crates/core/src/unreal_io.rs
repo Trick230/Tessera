@@ -23,6 +23,8 @@ struct Toc<'a> {
     partition_count: u32,
     partition_size: u64,
     encrypted: bool,
+    /// Version 10 containers encrypted another way than AES-ECB (with IVs): not read.
+    other_cipher: bool,
     ue5: bool,
 }
 
@@ -31,7 +33,7 @@ impl<'a> Toc<'a> {
         let header = take(&mut data, HEADER_SIZE)?;
         let version = header[16];
         let field = |at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) as usize;
-        if &header[..16] != b"-==--==--==--==-" || !(1..=8).contains(&version)
+        if &header[..16] != b"-==--==--==--==-" || !(1..=10).contains(&version)
             || field(20) != HEADER_SIZE || field(32) != 12 || field(44) == 0 {
             return None;
         }
@@ -57,6 +59,8 @@ impl<'a> Toc<'a> {
         Some(Self {
             ids, ranges, blocks, methods, method_width, block_size: field(44),
             partition_count, partition_size, encrypted: header[80] & 2 != 0,
+            // Version 10 names the encryption method (byte 81: 0 none, 1 AES).
+            other_cipher: version >= 10 && header[80] & 2 != 0 && header[81] > 1,
             ue5: version >= 5 || (ids.chunks_exact(12).any(|id| id[11] == 6)
                 && !ids.chunks_exact(12).any(|id| id[11] == 10)),
         })
@@ -67,6 +71,17 @@ impl<'a> Toc<'a> {
         let start = (index - 1).checked_mul(self.method_width)?;
         let name = self.methods.get(start..start.checked_add(self.method_width)?)?;
         Some(name.split(|&b| b == 0).next()?)
+    }
+
+    /// Whether any compression method of the container is Oodle.
+    fn uses_oodle(&self) -> bool {
+        (1..=self.methods.len() / self.method_width.max(1))
+            .any(|i| self.method(i).is_some_and(|m| m.eq_ignore_ascii_case(b"Oodle")))
+    }
+
+    /// Encrypted and not readable: no key, or a cipher this reader does not know.
+    fn locked(&self, key: Option<&PakKey>) -> bool {
+        self.encrypted && (key.is_none() || self.other_cipher)
     }
 
     fn shader_types(&self) -> (u8, u8) {
@@ -174,7 +189,7 @@ impl<'a> Catalog<'a> {
             let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else { continue };
             let Some(toc) = Toc::parse(&map) else { continue };
             let key = key(path);
-            if toc.encrypted && key.is_none() { continue; }
+            if toc.locked(key) { continue; }
             let index = catalog.archives.len();
             let group_type = toc.shader_types().1;
             for (chunk, id) in toc.ids.chunks_exact(12).enumerate() {
@@ -202,12 +217,17 @@ impl<'a> Catalog<'a> {
     }
 }
 
+/// Whether an IoStore table compresses with Oodle.
+pub(crate) fn uses_oodle(toc: &[u8]) -> bool {
+    Toc::parse(toc).is_some_and(|toc| toc.uses_oodle())
+}
+
 pub(crate) fn scan(toc: &[u8], path: &Path, key: Option<&PakKey>, oodle: Option<Oodle>,
                    mut read_external: impl FnMut(&[u8], &mut Vec<u8>) -> Option<()>,
                    mut found: impl FnMut(Payload, &[u8])) -> PakScan {
     let mut result = PakScan::default();
     let Some(toc) = Toc::parse(toc) else { return result };
-    if toc.encrypted && key.is_none() {
+    if toc.locked(key) {
         result.locked = true;
         return result;
     }
@@ -314,5 +334,15 @@ mod tests {
         let result = scan(&toc, &path, Some(&key), None, |_, _| None,
                           |_, bytes| assert_eq!(bytes, b"cdefg"));
         assert_eq!((result.packages, result.unreadable, result.locked), (1, 0, false));
+
+        // Version 10 reads the same; another encryption method (byte 81) stays locked even with a key.
+        toc[16] = 10;
+        toc[81] = 1;
+        let result = scan(&toc, &path, Some(&key), None, |_, _| None,
+                          |_, bytes| assert_eq!(bytes, b"cdefg"));
+        assert_eq!((result.packages, result.locked), (1, false));
+        toc[81] = 2;
+        let other = scan(&toc, &path, Some(&key), None, |_, _| None, |_, _| panic!("unknown cipher emitted bytes"));
+        assert!(other.locked);
     }
 }

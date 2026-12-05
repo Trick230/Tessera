@@ -43,6 +43,27 @@ pub fn find(root: &Path) -> Option<PathBuf> {
     })
 }
 
+fn oodle_version(path: &Path) -> Option<u32> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    name.strip_prefix("oo2core_")?.strip_suffix("_win64.dll")?.parse().ok()
+}
+
+/// The newest `oo2core_*_win64.dll` that another installed Steam or Epic game
+/// ships, for games that link Oodle into their executable. Looks only where
+/// games keep it: the install folder and Unreal's Engine/Binaries/ThirdParty/Oodle/Win64.
+pub fn installed() -> Option<PathBuf> {
+    static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FOUND.get_or_init(|| {
+        let games = crate::library::steam_games().into_iter().chain(crate::library::epic_games());
+        games.flat_map(|g| [g.root.clone(), g.root.join(r"Engine\Binaries\ThirdParty\Oodle\Win64")])
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flat_map(|rd| rd.flatten().map(|e| e.path()))
+            .filter_map(|p| Some((oodle_version(&p)?, p)))
+            .max_by_key(|(version, _)| *version)
+            .map(|(_, p)| p)
+    }).clone()
+}
+
 #[cfg(windows)]
 pub fn load(dll: &Path) -> Option<Oodle> {
     use std::ffi::c_void;
