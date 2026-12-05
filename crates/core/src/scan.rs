@@ -1117,7 +1117,7 @@ pub fn scan_dir(dir: &Path) -> (Vec<Shader>, ScanStats) {
 fn scan_paths(dir: &Path, paths: &[PathBuf], key: Option<&PakKey>,
               detected: Option<&crate::unreal_key::DetectedKeys>, api: ShaderApi) -> Found {
     let oodle = oodle::find(dir).and_then(|p| oodle::load(&p))
-        .or_else(|| external_oodle().and_then(|p| oodle::load(&p)));
+        .or_else(|| external_oodle(dir).and_then(|p| oodle::load(&p)));
     // Each thread may hold a few STREAM_CAP buffers (a stream and the streams
     // inside it), so the thread count bounds the scan's memory.
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(SCAN_THREADS);
@@ -1246,7 +1246,7 @@ fn install_key(exe: &Path, root: &Path) -> String {
         path.hash(&mut key);
         fs::metadata(path).ok().and_then(|meta| meta.modified().ok()).hash(&mut key);
     }
-    if let Some(path) = external_oodle() {
+    if let Some(path) = external_oodle(root) {
         path.hash(&mut key);
         if let Ok(meta) = fs::metadata(path) {
             meta.len().hash(&mut key);
@@ -1261,8 +1261,19 @@ fn install_key(exe: &Path, root: &Path) -> String {
     format!("tessera-scan 26 {:016x}", key.finish())
 }
 
-fn external_oodle() -> Option<PathBuf> {
-    std::env::var_os("TESSERA_OODLE_DLL").filter(|p| !p.is_empty()).map(PathBuf::from)
+/// The Oodle decoder from outside the game: `TESSERA_OODLE_DLL`, else, when the
+/// game compresses its IoStore containers with Oodle and ships no decoder
+/// (it is linked into the executable), one another installed game ships.
+fn external_oodle(root: &Path) -> Option<PathBuf> {
+    std::env::var_os("TESSERA_OODLE_DLL").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| {
+        let needs = walkdir::WalkDir::new(root).max_depth(5).into_iter().filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("utoc")))
+            .any(|e| fs::File::open(e.path()).ok()
+                // SAFETY: read-only mapping of a table the game does not write while closed.
+                .and_then(|file| unsafe { memmap2::Mmap::map(&file) }.ok())
+                .is_some_and(|map| crate::unreal_io::uses_oodle(&map)));
+        (needs && oodle::find(root).is_none()).then(oodle::installed).flatten()
+    })
 }
 
 fn unreal_key_reference(exe: &Path) -> Option<PathBuf> {

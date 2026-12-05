@@ -341,9 +341,12 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
 
 ## Shader discovery
 
-- Unreal: PAK (legacy and modern indexes), IoStore (including encrypted blocks), shader libraries up to
-  5.8. The AES key is detected from the executable. If an Oodle-compressed build ships without a decoder,
-  set `TESSERA_OODLE_DLL` to a trusted, compatible 64-bit Oodle DLL.
+- Unreal: PAK (legacy and modern indexes), IoStore (table versions 1 to 10, including encrypted blocks), shader
+  libraries up to 5.8. The AES key is detected from the executable; containers it cannot open stay locked.
+  An executable that hides its imports (packed or encrypted) takes the graphics API from the game's own log.
+  When the containers use Oodle and the game ships no decoder (it is linked into the executable), the scan
+  uses the newest `oo2core_*_win64.dll` another installed Steam or Epic game ships; `TESSERA_OODLE_DLL`
+  names a trusted, compatible 64-bit Oodle DLL instead.
 - Unity: asset bundles, WebGL data archives (gzip, Brotli), APK assets, Vulkan modules (SMOL-V).
 - Godot: `.pck` packs beside the executable, embedded in it or appended to it (formats 1 to 4, Godot 3 and 4).
   Encrypted packs and files are opened with the key found in the executable. The renderer the project
