@@ -117,6 +117,20 @@ function CheckPacing {
             Check "$api limiter GPU feedback: $fence" ((Test-Path $vlog) -and
                 (Select-String -Path $vlog -Pattern "limiter GPU feedback: $fence" -SimpleMatch -Quiet))
         }
+        # GPU feedback must not keep the game's device alive (recreation, D3D12 device removal).
+        # Control first: without feedback the runtime itself must release and recover.
+        foreach ($api in "d3d11", "d3d12") {
+            $dir = if ($api -eq "d3d11") { $run } else { $proxy }
+            $env:TESSERA_DATA_DIR = Join-Path $dir "data-life-$api"
+            Set-Content "$dir\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_gpu=0" -Encoding ascii
+            & "$dir\d3d11_smoke.exe" --limiter-lifetime $api | Write-Host
+            if ($LASTEXITCODE) { "SKIP $api device lifetime (fails without GPU feedback too)"; continue }
+            Set-Content "$dir\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_gpu=1" -Encoding ascii
+            & "$dir\d3d11_smoke.exe" --limiter-lifetime $api | Write-Host
+            $life = $LASTEXITCODE
+            $fed = @(Get-ChildItem "$env:TESSERA_DATA_DIR\logs\*.log" | Select-String "limiter GPU feedback: D3D1" -SimpleMatch).Count
+            Check "$api GPU feedback releases the device ($fed of 4 rounds fed)" ($life -eq 0 -and $fed -eq 4)
+        }
         # GPU-bound load: GPU feedback (limiter_gpu) keeps frames from queuing in the swap chain.
         $gpu = @{}
         foreach ($on in 0, 1) {
