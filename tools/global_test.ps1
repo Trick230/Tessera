@@ -15,14 +15,19 @@
 #       -GameDir "D:\Steam\steamapps\common\FINAL FANTASY VII REMAKE\End\Binaries\Win64" `
 #       -ExeName ff7remake_.exe -PresentMon build\bench\pm\PresentMon-2.6.0-x64.exe
 # Limiter comparison: a variant "ext:<name>" is a run without the layer for
-# another limiter (RTSS, the NVIDIA limiter, Special K, the game's Reflex);
-# the script waits for Enter while you set it up (and turn the previous one
-# off), e.g. -FpsLimit 60 -NoWarmup -Variants
-# "limiter_mode=1;ext:rtss-front;ext:rtss-async;ext:nvcp;ext:sk;limiter_mode=1;ext:rtss-front;..."
+# another limiter (RTSS, the NVIDIA or AMD limiter, Special K, framepacer, the
+# game's Reflex); the script waits for Enter while you set it up, and before
+# the next run without it, while you turn it off. With -FpsLimit set, the
+# "on" runs change only the limiter keys (no mip_residency), e.g. -FpsLimit 60
+# -NoWarmup -Variants
+# "limiter_mode=1;ext:rtss-front;ext:rtss-async;ext:nvcp;ext:framepacer;limiter_mode=1;ext:rtss-front;..."
+# -Api d3d12 or vulkan installs the layer as dxgi.dll or vulkan-1.dll (as the
+# app does for those games); -X86 uses the 32-bit layer.
 # The summary adds display-side numbers per run: cadence (MsBetweenDisplayChange
 # p99 deviation from its median), present-to-screen time (MsUntilDisplayed)
-# and input-to-photon latency (MsAllInputToPhotonLatency, needs input during
-# the route) when the PresentMon version reports them.
+# input-to-photon latency (MsAllInputToPhotonLatency, needs input during
+# the route) and PC latency (MsPCLatency, games that send Reflex or other
+# latency markers) when the PresentMon version reports them.
 # -Auto records at whatever the game shows after -Settle seconds (no player).
 # The "on" runs use the game's tessera.ini with mip_residency=1 and fps_limit
 # set to -FpsLimit (0 by default, so the limiter does not bias the
@@ -40,6 +45,8 @@ param(
     [switch]$NoWarmup,
     [int]$Settle = 60,
     [int]$FpsLimit = 0,
+    [ValidateSet("d3d11", "d3d12", "vulkan")][string]$Api = "d3d11",
+    [switch]$X86,
     [switch]$Auto,
     [string]$Steam = "C:\Program Files (x86)\Steam\steam.exe",
     [string]$OutDir = "",
@@ -56,7 +63,11 @@ if (-not $OutDir) { $OutDir = Join-Path $root "build\global" }
 . "$root\tools\paths.ps1"
 $layer = Join-Path $root "$cargoOut\examples\layer.exe"
 $sessionExe = Join-Path $root "$cargoOut\examples\session.exe"
-$payload = Join-Path $root "$cargoOut\tessera_d3d11.dll"
+$proxy = @{ d3d11 = "d3d11.dll"; d3d12 = "dxgi.dll"; vulkan = "vulkan-1.dll" }[$Api]
+$payloadName = @{ d3d11 = "tessera_d3d11"; d3d12 = "tessera_dxgi"; vulkan = "tessera_vulkan" }[$Api] + $(if ($X86) { "_x86" } else { "" }) + ".dll"
+$payload = Join-Path $root "$cargoOut\$payloadName"
+# A limiter comparison changes only the limiter: no texture module in the "on" runs.
+$limiterTest = $FpsLimit -gt 0
 $PresentMon = (Resolve-Path $PresentMon).Path
 $procName = [IO.Path]::GetFileNameWithoutExtension($ExeName)
 $data = Join-Path $env:LOCALAPPDATA "Tessera"
@@ -88,7 +99,7 @@ Add-Type -Name W -Namespace Tessera -MemberDefinition (
 $saveLayer = Join-Path $OutDir "restore.layer"
 $saveIni = Join-Path $OutDir "restore.ini"
 function Restore-Game($installed, $iniText) {
-    if ($installed) { & $layer install $GameDir $payload | Out-Null } else { & $layer uninstall $GameDir | Out-Null }
+    if ($installed) { & $layer install $GameDir $payload $proxy | Out-Null } else { & $layer uninstall $GameDir | Out-Null }
     if ($null -ne $iniText) { Set-Content -Path $ini -Value $iniText -NoNewline -Encoding ascii }
     elseif (Test-Path $ini) { Remove-Item $ini }
     Remove-Item $saveLayer, $saveIni -ErrorAction SilentlyContinue
@@ -104,7 +115,7 @@ $iniBackup = $null
 if (Test-Path $ini) { $iniBackup = Get-Content $ini -Raw; Set-Content -Path $saveIni -Value $iniBackup -NoNewline -Encoding ascii }
 function Write-TestIni {
     param([string]$extra = "")
-    $want = [ordered]@{ mip_residency = "1"; fps_limit = "$FpsLimit" }
+    $want = if ($limiterTest) { [ordered]@{ fps_limit = "$FpsLimit" } } else { [ordered]@{ mip_residency = "1"; fps_limit = "$FpsLimit" } }
     foreach ($kv in ($extra -split "," | Where-Object { $_ -match "=" })) { $k, $v = $kv -split "=", 2; $want[$k.Trim()] = $v.Trim() }
     $lines = if ($iniBackup) { @($iniBackup -split "`r?`n" | Where-Object { $_ -ne "" }) } else { @("[tessera]") }
     foreach ($k in $want.Keys) {
@@ -114,14 +125,20 @@ function Write-TestIni {
     Set-Content -Path $ini -Value $lines -Encoding ascii
 }
 
-$initial = (& $layer status $GameDir) -join ""
+$initial = (& $layer status $GameDir $proxy) -join ""
+# Installed under another proxy (a D3D11 + D3D12 game tested with -Api d3d12):
+# switching here could not be put back as found.
+if ($initial -match 'Installed \{ proxy: "([^"]+)"' -and $Matches[1] -ne $proxy) {
+    throw "the layer is installed as $($Matches[1]); uninstall it in the app first, or use the -Api that matches it"
+}
 Set-Content -Path $saveLayer -Value $initial -Encoding ascii
-Log "layer initially: $initial; on runs: mip_residency=1 fps_limit=$FpsLimit, the rest from tessera.ini"
+Log "layer initially: $initial; on runs ($Api, $payloadName as $proxy): $(if ($limiterTest) { '' } else { 'mip_residency=1 ' })fps_limit=$FpsLimit, the rest from tessera.ini"
 try {
     # Run 0 (without the layer, left out of the means) warms the driver's
     # shader cache and the file cache, so the first counted run is not the
     # only one paying for the first time through the route.
     $first = if ($NoWarmup -or $Variants.Count) { 1 } else { 0 }
+    $lastExt = $null  # the external limiter the previous run used, still on
     if ($Variants.Count) { $Runs = $Variants.Count }
     for ($i = $first; $i -le $Runs; $i++) {
         $variant = if ($Variants.Count) { $Variants[$i - 1].Trim() } else { "" }
@@ -129,7 +146,7 @@ try {
         $on = $i -gt 0 -and -not $ext -and $(if ($Variants.Count) { $variant -ne "off" } else { ($i % 2) -eq 0 })
         $mode = if ($i -eq 0) { "warm" } elseif ($ext) { "ext-" + ($Matches[1] -replace "\W+", "_") } elseif (-not $on) { "off" } elseif ($variant) { "on-" + ($variant -replace "\W+", "_") } else { "on" }
         if ($on) {
-            & $layer install $GameDir $payload | Out-Null
+            & $layer install $GameDir $payload $proxy | Out-Null
             if (-not $LASTEXITCODE) {
                 Write-TestIni $variant
                 # U1 lines follow the run's keys (ue_streaming, ue_drs_off, ...).
@@ -140,13 +157,20 @@ try {
             # A crash in an earlier run must not put this one in safe mode.
             $safe = @(Get-ChildItem (Join-Path $data "safemode") -Filter "$ExeName*.count" -ErrorAction SilentlyContinue)
             if ($safe.Count) { $safe | Remove-Item; Log "run ${i}: safe-mode counter cleared" }
-        } elseif (((& $layer status $GameDir) -join "") -notmatch "NotInstalled") { & $layer uninstall $GameDir | Out-Null }
+        } elseif (((& $layer status $GameDir $proxy) -join "") -notmatch "NotInstalled") { & $layer uninstall $GameDir | Out-Null }
         if ($LASTEXITCODE) { throw "layer $mode failed" }
-        if ($ext) {
+        $extName = if ($ext) { $mode -replace '^ext-', '' } else { $null }
+        if ($lastExt -and $lastExt -ne $extName) {
             [console]::Beep(500, 300)
-            Read-Host "run $i ($mode): set up $($mode -replace '^ext-', '') now (and turn the other limiters off), then press Enter" | Out-Null
+            Read-Host "run $i ($mode): turn $lastExt off now, then press Enter" | Out-Null
+            Log "run ${i}: $lastExt turned off by the player"
+        }
+        if ($ext -and $lastExt -ne $extName) {
+            [console]::Beep(500, 300)
+            Read-Host "run $i ($mode): set up $extName now (and turn the other limiters off), then press Enter" | Out-Null
             Log "run ${i}: $mode set up by the player"
         }
+        $lastExt = $extName
         $start = Get-Date
         Start-Process $Steam -ArgumentList "-applaunch $AppId $LaunchArgs"
         $p = $null
@@ -202,8 +226,9 @@ try {
 } catch {
     Log "error: $_"
 } finally {
+    if ($lastExt) { Log "the last run used ${lastExt}: turn it off before playing normally" }
     Restore-Game ($initial -notmatch "NotInstalled") $iniBackup
-    Log "layer restored: $((& $layer status $GameDir) -join ''), tessera.ini restored"
+    Log "layer restored: $((& $layer status $GameDir $proxy) -join ''), tessera.ini restored"
 }
 
 # Frame times per run, then off against on (means over the runs).
@@ -224,6 +249,7 @@ $rows = Get-ChildItem (Join-Path $OutDir "run*_*.csv") | Sort-Object { [int]($_.
     if ($disp.Count) { $dm = Pct $disp 50; $cad = Pct @($disp | ForEach-Object { [math]::Abs($_ - $dm) } | Sort-Object) 99 }
     $until = & $colv "MsUntilDisplayed"
     $lat = & $colv "MsAllInputToPhotonLatency"
+    $pcl = & $colv "MsPCLatency"
     $avgOf = { param($a) if ($a.Count) { ($a | Measure-Object -Average).Average } else { [double]::NaN } }
     $secs = ($v | Measure-Object -Sum).Sum / 1000
     [pscustomobject]@{
@@ -233,6 +259,7 @@ $rows = Get-ChildItem (Join-Path $OutDir "run*_*.csv") | Sort-Object { [int]($_.
         Hitches = 60 * @($v | Where-Object { $_ -gt 2 * $p50 }).Count / $secs
         Over50 = 60 * @($v | Where-Object { $_ -gt 50 }).Count / $secs
         Cad99 = $cad; Until = (& $avgOf $until); Lat = (& $avgOf $lat); Lat99 = $(if ($lat.Count) { Pct $lat 99 } else { [double]::NaN })
+        Pcl = (& $avgOf $pcl); Pcl99 = $(if ($pcl.Count) { Pct $pcl 99 } else { [double]::NaN })
     }
 }
 $out = @()
@@ -240,8 +267,8 @@ $out += "Frame times (ms; hitches = frames over 2x the median, per minute; ! = t
 foreach ($r in $rows) {
     $out += "{0,-30} n={1,6}  fps {2,6:N1}  p50 {3,6:N2}  p99 {4,6:N2}  p99.9 {5,6:N2}  max {6,7:N1}  hitches/min {7,6:N1}  >50ms/min {8,5:N1}" -f `
         $r.Run, $r.Frames, $r.Fps, $r.P50, $r.P99, $r.P999, $r.Max, $r.Hitches, $r.Over50
-    $out += "{0,-30} display cadence p99 dev {1,6:N2}  present-to-screen {2,6:N2}  input-to-photon mean {3,6:N2} p99 {4,6:N2}" -f `
-        "", $r.Cad99, $r.Until, $r.Lat, $r.Lat99
+    $out += "{0,-30} display cadence p99 dev {1,6:N2}  present-to-screen {2,6:N2}  input-to-photon mean {3,6:N2} p99 {4,6:N2}  PC latency mean {5,6:N2} p99 {6,6:N2}" -f `
+        "", $r.Cad99, $r.Until, $r.Lat, $r.Lat99, $r.Pcl, $r.Pcl99
 }
 foreach ($m in @($rows | ForEach-Object { $_.Mode } | Select-Object -Unique)) {
     $g = @($rows | Where-Object { $_.Mode -eq $m -and $_.Run -notmatch "!$" })
@@ -249,8 +276,8 @@ foreach ($m in @($rows | ForEach-Object { $_.Mode } | Select-Object -Unique)) {
     $mean = { param($k) ($g | Measure-Object -Property $k -Average).Average }
     $out += "{0,-30} runs={1}  fps {2,6:N1}  p50 {3,6:N2}  p99 {4,6:N2}  p99.9 {5,6:N2}  hitches/min {6,6:N1}  >50ms/min {7,5:N1}" -f `
         "mean $m", $g.Count, (& $mean Fps), (& $mean P50), (& $mean P99), (& $mean P999), (& $mean Hitches), (& $mean Over50)
-    $out += "{0,-30} display cadence p99 dev {1,6:N2}  present-to-screen {2,6:N2}  input-to-photon mean {3,6:N2} p99 {4,6:N2}" -f `
-        "", (& $mean Cad99), (& $mean Until), (& $mean Lat), (& $mean Lat99)
+    $out += "{0,-30} display cadence p99 dev {1,6:N2}  present-to-screen {2,6:N2}  input-to-photon mean {3,6:N2} p99 {4,6:N2}  PC latency mean {5,6:N2} p99 {6,6:N2}" -f `
+        "", (& $mean Cad99), (& $mean Until), (& $mean Lat), (& $mean Lat99), (& $mean Pcl), (& $mean Pcl99)
 }
 if (-not $rows) { $out += "no PresentMon CSVs: nothing measured (see run*.pm.txt)" }
 
