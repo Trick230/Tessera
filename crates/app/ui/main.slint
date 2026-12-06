@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { Palette } from "std-widgets.slint";
-// Exo 2 (SIL OFL 1.1, see fonts/OFL-Exo2.txt) is the face of the whole app.
-import "./fonts/Exo2-Regular.ttf";
-import "./fonts/Exo2-Medium.ttf";
-import "./fonts/Exo2-SemiBold.ttf";
-import "./fonts/Exo2-Bold.ttf";
 
 export struct GameRow {
     name: string,
@@ -187,7 +182,10 @@ global Theme {
     out property <color> sand: dark ? #3a6fb0 : #8fbfff;
     out property <color> umber: dark ? #34445a : #c2dbff;
     out property <color> slate: dark ? #2c2f36 : #dde6f2;
-    out property <string> display: "Exo 2";
+    // Windows 11's own face (installed with the system, so not bundled): Text
+    // is tuned for small sizes, Display for titles and big numbers.
+    out property <string> display: "Segoe UI Variable Text";
+    out property <string> heading: "Segoe UI Variable Display";
     out property <string> mono: "Consolas";
     out property <string> icons: "Segoe Fluent Icons";
     // Control fills and stroke.
@@ -583,6 +581,7 @@ component Readout inherits VerticalLayout {
     Text {
         text: root.value;
         color: root.flagged ? Theme.warn : Theme.text;
+        font-family: Theme.heading;
         font-size: 28px;
         letter-spacing: 0px;
         font-weight: 600;
@@ -1035,6 +1034,7 @@ component Detail inherits Rectangle {
                 Text {
                     text: root.game.name;
                     color: Theme.text;
+                    font-family: Theme.heading;
                     font-size: 24px;
                     letter-spacing: 0px;
                     font-weight: 700;
