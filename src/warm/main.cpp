@@ -1020,6 +1020,14 @@ int run(Device& w, const std::wstring& base, const std::vector<Shader>& shaders,
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    // Opt out of EcoQoS: Windows runs a window-less background process on the
+    // efficiency cores only, and the driver's compiles here are CPU-bound
+    // (Fortnite DXIL on an i7-13700F: 8 E-cores at 100%, P-cores idle).
+    PROCESS_POWER_THROTTLING_STATE pt = {};
+    pt.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pt.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    pt.StateMask = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof pt);
     if (argc >= 3 && wcscmp(argv[1], L"--replay-d3d12") == 0) {
         bool warp = false, progress = false;
         const wchar_t* log = nullptr;
@@ -1047,9 +1055,11 @@ int wmain(int argc, wchar_t** argv) {
     const bool progress = argc > 4 && wcscmp(argv[4], L"--progress") == 0;
     if (argc > 5 && wcscmp(argv[5], L"--d3d12") == 0) {
         bool warp = false;
-        // Half the hardware threads: the driver compiles on the calling thread
-        // and each compile holds its own memory.
-        unsigned threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+        // Every hardware thread, below normal priority so the PC stays
+        // responsive: the driver compiles on the calling thread (Fortnite DXIL,
+        // i7-13700F: 8 threads 110/s, 24 threads 178/s, +300 MB).
+        unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1u, 64u);
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
         for (int i = 6; i < argc; ++i) {
             if (wcscmp(argv[i], L"--warp") == 0) warp = true;
             else if (wcscmp(argv[i], L"--threads") == 0 && i + 1 < argc) threads = std::clamp(_wtoi(argv[++i]), 1, 64);

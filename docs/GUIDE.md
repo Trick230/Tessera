@@ -367,7 +367,7 @@ These are D3D11 previews, off by default, in the app's Textures tab (performance
 - D3D11: every shader is created and used in a draw or dispatch that draws nothing (`tessera_warm.exe`,
   copied under the game's executable name because the driver cache is keyed by it).
 - D3D12: vertex, pixel, geometry, hull, domain, mesh, amplification and compute shaders (DXIL and DXBC) are built into pipelines on several threads
-  (`--threads N`, default half the hardware threads, at most 8). The root signature is the shader's own,
+  (`--threads N`, default every hardware thread, at below-normal priority; the tool opts out of EcoQoS, which would keep a window-less process on efficiency cores). The root signature is the shader's own,
   else one of the game's (embedded in its shaders or serialized in its files; the runtime rejects one that
   does not cover the shader), else one made from the shader's bindings (its reflection, or its declarations when the reflection was
   stripped). A pixel shader is paired with a
