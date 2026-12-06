@@ -307,8 +307,8 @@ component Btn inherits Rectangle {
     animate background, border-color { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     animate opacity { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     // Squashes on press and springs back with a wobble.
-    transform-scale: ta.pressed && root.enabled ? 0.92 : 1;
-    animate transform-scale { duration: 340ms; easing: cubic-bezier(0.3, 1.9, 0.5, 1); }
+    transform-scale: ta.pressed && root.enabled ? 0.95 : 1;
+    animate transform-scale { duration: 200ms; easing: cubic-bezier(0.25, 1.25, 0.5, 1); }
     row := HorizontalLayout {
         padding-left: root.text == "" ? 9px : root.flat ? 10px : 14px;
         padding-right: root.text == "" ? 9px : root.flat ? 10px : 14px;
@@ -359,9 +359,9 @@ component Toggle inherits Rectangle {
         drop-shadow-blur: 2px;
         drop-shadow-offset-y: 1px;
         drop-shadow-color: #0000004d;
-        transform-scale: ta.pressed ? 0.8 : 1;
+        transform-scale: ta.pressed ? 0.85 : 1;
         animate x { duration: 180ms; easing: ease-out; }
-        animate transform-scale { duration: 320ms; easing: ease-out-back; }
+        animate transform-scale { duration: 200ms; easing: cubic-bezier(0.25, 1.25, 0.5, 1); }
     }
     ta := TouchArea {
         enabled: root.enabled;
@@ -445,10 +445,10 @@ component Stepper inherits Rectangle {
                 transform-scale: 1;
                 states [
                     entering when root.shifting : {
-                        transform-scale: 0.6;
+                        transform-scale: 0.8;
                         opacity: 0;
                         out {
-                            animate transform-scale { duration: 320ms; easing: ease-out-back; }
+                            animate transform-scale { duration: 220ms; easing: cubic-bezier(0.25, 1.25, 0.5, 1); }
                             animate opacity { duration: 140ms; easing: ease-out; }
                         }
                     }
@@ -763,9 +763,9 @@ component Reveal inherits Rectangle {
     preferred-height: lay.preferred-height;
     min-width: lay.min-width;
     opacity: 0;
-    transform-scale: 0.94;
+    transform-scale: 0.97;
     animate opacity { duration: root.duration * 0.6; delay: root.delay; easing: ease-out; }
-    animate transform-scale { duration: root.duration * 1.5; delay: root.delay; easing: ease-out-back; }
+    animate transform-scale { duration: root.duration; delay: root.delay; easing: cubic-bezier(0.25, 1.25, 0.5, 1); }
     init => {
         self.opacity = 1;
         self.transform-scale = 1;
@@ -809,7 +809,7 @@ component Disclosure inherits Rectangle {
             font-size: 11px;
             color: ta.has-hover ? Theme.text : Theme.dim;
             transform-rotation: root.open ? 90deg : 0deg;
-            animate transform-rotation { duration: 380ms; easing: cubic-bezier(0.3, 1.9, 0.5, 1); }
+            animate transform-rotation { duration: 220ms; easing: cubic-bezier(0.25, 1.25, 0.5, 1); }
         }
         Text { text: root.text; color: ta.has-hover ? Theme.text : Theme.dim; font-size: 13px; font-weight: 600; vertical-alignment: center; }
     }
@@ -1092,16 +1092,16 @@ component Detail inherits Rectangle {
                 width: root.tab == 0 ? session-tab.width : root.tab == 3 ? shaders-tab.width :
                     root.tab == 1 ? settings-tab.width : root.tab == 4 ? textures-tab.width : files-tab.width;
                 height: 32px;
-                border-radius: 16px;
+                border-radius: Theme.r-ctl;
                 background: Theme.fill-hover;
                 // It jumps to the new tab and pops there.
                 transform-scale: 1;
                 states [
                     pop when root.entering-page : {
-                        transform-scale: 0.75;
+                        transform-scale: 0.9;
                         opacity: 0.3;
                         out {
-                            animate transform-scale { duration: 340ms; easing: ease-out-back; }
+                            animate transform-scale { duration: 220ms; easing: cubic-bezier(0.25, 1.25, 0.5, 1); }
                             animate opacity { duration: 120ms; easing: ease-out; }
                         }
                     }
@@ -1129,8 +1129,8 @@ component Detail inherits Rectangle {
             transform-scale: 1;
             states [
                 popping when root.entering-page : {
-                    transform-scale: 0.965;
-                    out { animate transform-scale { duration: 380ms; easing: ease-out-back; } }
+                    transform-scale: 0.98;
+                    out { animate transform-scale { duration: 240ms; easing: cubic-bezier(0.25, 1.25, 0.5, 1); } }
                 }
             ]
             content := VerticalLayout {
@@ -1792,8 +1792,8 @@ export component MainWindow inherits Window {
                         transform-scale: 1;
                         states [
                             pop when self.popping : {
-                                transform-scale: 0.88;
-                                out { animate transform-scale { duration: 340ms; easing: ease-out-back; } }
+                                transform-scale: 0.94;
+                                out { animate transform-scale { duration: 220ms; easing: cubic-bezier(0.25, 1.25, 0.5, 1); } }
                             }
                         ]
                     }
@@ -1825,7 +1825,7 @@ export component MainWindow inherits Window {
                             font-size: 15px;
                             color: root.show-app-settings ? Theme.text : Theme.dim;
                             transform-rotation: root.show-app-settings ? 90deg : 0deg;
-                            animate transform-rotation { duration: 520ms; easing: cubic-bezier(0.3, 1.6, 0.5, 1); }
+                            animate transform-rotation { duration: 300ms; easing: cubic-bezier(0.25, 1.25, 0.5, 1); }
                         }
                         Text {
                             text: "Settings";
@@ -1923,15 +1923,15 @@ export component MainWindow inherits Window {
                 x: (parent.width - self.width) / 2;
                 y: parent.height - self.height - 18px;
                 opacity: self.shown ? 1 : 0;
-                border-radius: 20px;
+                border-radius: Theme.r-card;
                 background: Theme.raised;
                 border-width: 1px;
                 border-color: Theme.stroke;
                 drop-shadow-blur: 18px;
                 drop-shadow-offset-y: 4px;
                 drop-shadow-color: #00000059;
-                transform-scale: self.shown ? 1 : 0.7;
-                animate transform-scale { duration: 360ms; easing: ease-out-back; }
+                transform-scale: self.shown ? 1 : 0.9;
+                animate transform-scale { duration: 240ms; easing: cubic-bezier(0.25, 1.25, 0.5, 1); }
                 animate opacity { duration: 200ms; easing: ease-out; }
                 toast-row := HorizontalLayout {
                     padding-left: 16px;
