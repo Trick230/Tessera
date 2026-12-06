@@ -153,19 +153,26 @@ fn status_label(s: &InstallState) -> String {
     }
 }
 
-fn row(g: &GameInfo, icon: Option<&art::Pixels>) -> GameRow {
+/// The header's API stepper, in a fixed order (it also picks the layer), and the
+/// installed layer's API with its place in that list (0 when not installed).
+fn header_apis(g: &GameInfo) -> (Vec<&'static str>, Option<&'static str>, i32) {
     let d3d11 = can_prepare(g);
-    let mut shader_apis = g.graphics_apis().names();
-    // The header's API stepper also picks the layer: the installed layer's API comes first.
-    let installed = g.install.is_installed().then(|| g.layer_proxy().map(proxy_api_name)).flatten();
-    shader_apis.sort_by_key(|api| match *api {
-        api if Some(api) == installed => -1,
+    let mut apis = g.graphics_apis().names();
+    apis.sort_by_key(|api| match *api {
         "D3D12" => 0,
         "D3D11" if d3d11 => 1,
         "OpenGL" => 2,
         "Vulkan" => 3,
         _ => 4,
     });
+    let installed = g.install.is_installed().then(|| g.layer_proxy().map(proxy_api_name)).flatten();
+    let index = apis.iter().position(|&a| Some(a) == installed).unwrap_or(0) as i32;
+    (apis, installed, index)
+}
+
+fn row(g: &GameInfo, icon: Option<&art::Pixels>) -> GameRow {
+    let d3d11 = can_prepare(g);
+    let (shader_apis, installed, layer_api_index) = header_apis(g);
     let s = |v: String| SharedString::from(v);
     GameRow {
         name: s(g.entry.name.clone()),
@@ -188,6 +195,7 @@ fn row(g: &GameInfo, icon: Option<&art::Pixels>) -> GameRow {
         d3d11,
         shader_apis: ModelRc::new(VecModel::from(shader_apis.into_iter().map(SharedString::from).collect::<Vec<_>>())),
         layer_api: installed.unwrap_or_default().into(),
+        layer_api_index,
         icon: icon.cloned().map(slint::Image::from_rgba8).unwrap_or_default(),
         initial: s(g.entry.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default()),
     }
@@ -1496,7 +1504,7 @@ fn layer_api_action(ui: &MainWindow, state: &Shared, view_idx: i32, api: &str) {
     }
     if g.exe.as_deref().is_some_and(tessera_core::warm::is_running) {
         ui.set_status_text("Close the game first: the layer is installed or removed only while it is not running".into());
-        ui.set_shader_api_index(0); // back to the installed layer's API (listed first)
+        ui.set_shader_api_index(header_apis(g).2); // back to the installed layer's API
         request_view(ui, state, &mut st, view_idx, true);
         return;
     }
@@ -1506,7 +1514,7 @@ fn layer_api_action(ui: &MainWindow, state: &Shared, view_idx: i32, api: &str) {
     };
     st.games[gi].install = install::state(&dir, proxy);
     apply_view(ui, &mut st);
-    ui.set_shader_api_index(0); // the rows list the installed layer's API first
+    ui.set_shader_api_index(header_apis(&st.games[gi]).2);
     request_view(ui, state, &mut st, view_idx, true);
     ui.set_status_text(msg.into());
 }
@@ -1554,7 +1562,9 @@ fn layer_action(ui: &MainWindow, state: &Shared, view_idx: i32, do_install: bool
     };
     st.games[gi].install = install::state(&dir, proxy);
     apply_view(ui, &mut st);
-    ui.set_shader_api_index(0); // the rows list the installed layer's API first
+    if do_install {
+        ui.set_shader_api_index(header_apis(&st.games[gi]).2);
+    }
     request_view(ui, state, &mut st, view_idx, true); // the settings card follows the install state
     ui.set_status_text(msg.into());
 }

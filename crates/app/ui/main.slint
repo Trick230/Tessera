@@ -19,6 +19,7 @@ export struct GameRow {
     shader-apis: [string],
     // API of the installed layer (D3D11, D3D12, Vulkan), empty when not installed.
     layer-api: string,
+    layer-api-index: int,
     // First letter, shown when there is no icon.
     initial: string,
     // Library icon, empty when there is no image.
@@ -1714,7 +1715,7 @@ export component MainWindow inherits Window {
     property <bool> prepare-shaders: (root.shader-api == "D3D11" && root.cur.d3d11) || root.shader-api == "D3D12"
         || (root.shader-api == "Vulkan" && (root.shader-states.vulkan.native-precompile || root.shader-states.vulkan.recording));
     property <bool> scan-shaders: (root.shader-api == "Vulkan" && !root.prepare-shaders) || root.shader-api == "OpenGL";
-    changed shader-game => { root.shader-api-index = 0; }
+    changed shader-game => { root.shader-api-index = root.cur.layer-api-index; }
     changed shader-api-count => {
         if root.shader-api-index >= root.shader-api-count { root.shader-api-index = 0; }
     }
