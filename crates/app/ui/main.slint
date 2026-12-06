@@ -1301,7 +1301,7 @@ component Detail inherits Rectangle {
                     }
                     if root.settings.fps-index > 0 && root.settings.advanced.limiter-mode != 2: OptionSwitch {
                         label: "Lock to refresh";
-                        help: "Experimental. Fixed-refresh displays with the limit at the refresh rate: with V-Sync each frame lands just before a refresh; without it the tear line stays in place.";
+                        help: "Fixed-refresh displays with the limit at the refresh rate or a whole fraction of it: with V-Sync each frame lands just before a refresh; without it the tear line stays in place.";
                         checked: root.settings.advanced.limiter-vblank;
                         enabled: !root.busy;
                         changed(value) => { root.advanced-changed("limiter_vblank", value ? 1 : 0); }

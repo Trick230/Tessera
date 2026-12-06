@@ -87,7 +87,7 @@ function CheckPacing {
         Copy-Item -LiteralPath $exe -Destination $proxy
         $dxgi = Join-Path $root "$native\tests\d3d11_smoke\tessera_dxgi.dll"
         Copy-Item -LiteralPath $dxgi -Destination "$proxy\dxgi.dll"
-        Set-Content "$proxy\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1" -Encoding ascii
+        Set-Content "$proxy\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1`nlimiter_vblank=0" -Encoding ascii
         $apis = @("d3d11", "d3d12")
         # Vulkan through vulkan-1.dll, when the optional Vulkan bench is built (build.ps1 -Vulkan).
         $vkBuild = if ($X86) { "$buildRoot\vulkan-x86" } else { "$buildRoot\vulkan-x64" }
@@ -97,13 +97,13 @@ function CheckPacing {
             New-Item -ItemType Directory -Path $vk -Force | Out-Null
             Copy-Item -LiteralPath $vkBench -Destination $vk
             Copy-Item -LiteralPath (Join-Path $root "$native\tests\d3d11_smoke\tessera_vulkan.dll") -Destination "$vk\vulkan-1.dll"
-            Set-Content "$vk\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1" -Encoding ascii
+            Set-Content "$vk\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1`nlimiter_vblank=0" -Encoding ascii
             $apis += "vulkan"
         } else { "SKIP vulkan limiter bench (not built)" }
         foreach ($api in $apis) {
             $dir = switch ($api) { "d3d11" { $run } "d3d12" { $proxy } default { $vk } }
             $env:TESSERA_DATA_DIR = Join-Path $dir "data-bench-$api"
-            if ($api -eq "d3d11") { Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1" -Encoding ascii }
+            if ($api -eq "d3d11") { Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1`nlimiter_vblank=0" -Encoding ascii }
             if ($api -eq "vulkan") { & "$vk\tessera_vulkan_present.exe" 60 "$env:TESSERA_DATA_DIR.csv" | Write-Host }
             else { & "$dir\d3d11_smoke.exe" --limiter-bench 60 "$env:TESSERA_DATA_DIR.csv" $api | Write-Host }
             $out = & "$run\d3d11_smoke.exe" --limiter-report "$env:TESSERA_DATA_DIR\sessions" "$env:TESSERA_DATA_DIR.csv" 60
@@ -156,7 +156,7 @@ function CheckPacing {
         # GPU-bound load: GPU feedback (limiter_gpu) keeps frames from queuing in the swap chain.
         $gpu = @{}
         foreach ($on in 0, 1) {
-            Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1`nlimiter_gpu=$on" -Encoding ascii
+            Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1`nlimiter_gpu=$on`nlimiter_vblank=0" -Encoding ascii
             $out = & "$run\d3d11_smoke.exe" --limiter-gpubench 60
             "limiter_gpu=$on $out" | Write-Host
             if ("$out" -match 'latency mean=([0-9.]+) .*fps=([0-9.]+)') { $gpu[$on] = @([double]$Matches[1], [double]$Matches[2]) }

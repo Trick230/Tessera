@@ -272,7 +272,7 @@ impl Default for AdvancedSettings {
             max_frame_latency: 0,
             limiter_mode: 1,
             limiter_gpu: true,
-            limiter_vblank: false,
+            limiter_vblank: true,
             limiter_vblank_lead_us: VBLANK_LEAD_US[0],
             limiter_tearline_us: 0,
             limiter_game_sleep: false,
@@ -654,7 +654,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let s = advanced_settings(t.path());
         assert_eq!((s.limiter_mode, s.limiter_gpu, s.limiter_vblank, s.limiter_vblank_lead_us, s.limiter_tearline_us),
-                   (1, true, false, 2000, 0));
+                   (1, true, true, 2000, 0));
         fs::write(t.path().join(INI), "[tessera]\nlimiter_mode=0\nlimiter_gpu=0\nlimiter_vblank=1\nlimiter_vblank_lead_us=99999\nlimiter_tearline_us=-1200\n").unwrap();
         let s = advanced_settings(t.path());
         assert_eq!((s.limiter_mode, s.limiter_gpu, s.limiter_vblank, s.limiter_vblank_lead_us, s.limiter_tearline_us),

@@ -104,8 +104,8 @@ focus, the primary monitor).
   (`NvAPI_D3D_SetSleepMode` on the game's device, through the game's NVAPI or the driver's `nvapi64.dll` from
   System32) and calls `NvAPI_D3D_Sleep` at each frame start, right after the present and before the limiter's
   own hold. One swap chain sleeps at a time: the one the limiter paces, or another once it has not presented
-  for a second. The
-  driver then keeps a GPU-bound game from queueing frames, so `limiter_gpu`'s hold is left out while it runs;
+  for a second. `limiter_gpu`'s hold stays on with it: in a GPU-bound bench injected Reflex alone left
+  about a second of frames queued, the hold about 27 ms;
   the cap stays the limiter's (no Reflex interval). A game seen setting its own sleep mode or calling
   `NvAPI_D3D_Sleep` owns Reflex (on or off in its menu) and injection stops. The log shows `reflex: injected`,
   `reflex: not available (...)` or `reflex: the game sets its own sleep mode`. Only Reflex calls from modules in
@@ -123,7 +123,7 @@ focus, the primary monitor).
   timer's measured wake-up lateness (97th percentile + 0.1 ms, between 0.2 and 4 ms). Between clock polls
   that stretch waits in a light state, about a microsecond at a time: `TPAUSE` on Intel CPUs with WAITPKG,
   `MWAITX` on AMD, `PAUSE` otherwise; it frees the core's other hardware thread and draws less power.
-- `limiter_vblank=1` (off by default; D3D11, D3D12 and Vulkan, limiter modes 0 and 1): on a fixed-refresh display with
+- `limiter_vblank=1` (on by default, `0` turns it off; D3D11, D3D12 and Vulkan, limiter modes 0 and 1): on a fixed-refresh display with
   V-Sync and the cap within 0.5% of the refresh rate or of a whole fraction of it (`fps_limit=59.94` on a
   59.94 Hz display, 60 also locks; 60 on 240 Hz, every fourth blank), presents are locked to the display's
   vertical blanks, read from the scan line (D3DKMT). The interval becomes that whole number of refresh periods
