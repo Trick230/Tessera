@@ -145,9 +145,6 @@ export struct GameSettings {
     vram-options: [string],
     vram-index: int,
     vram-hint: string,
-    // APIs the layer can load with for this game (D3D11, D3D12, Vulkan), when more than one.
-    layer-apis: [string],
-    layer-api-index: int,
     advanced: AdvancedOptions,
 }
 
@@ -990,7 +987,7 @@ component Detail inherits Rectangle {
     callback pipeline-session(bool);
     callback settings-changed(bool, bool, bool, bool, bool, int, int);
     callback advanced-changed(string, int);
-    callback layer-api-changed(int);
+    callback layer-api-changed(string);
     callback prepare-quality();
     callback driver-limit-changed(int);
     // Header actions: the API to prepare shaders for, install, prepare, uninstall.
@@ -1048,6 +1045,8 @@ component Detail inherits Rectangle {
                         model: root.shader-apis;
                         current-index <=> root.shader-api-index;
                         enabled: !root.busy;
+                        // One choice: the API shown here is the one the layer loads with.
+                        selected => { root.layer-api-changed(root.shader-apis[self.current-index]); }
                     }
                     if root.game.can-install && !root.game.installed && !root.game.blocked: Btn {
                         primary: true;
@@ -1282,17 +1281,6 @@ component Detail inherits Rectangle {
                         spacing: 22px;
                         Group {
                             title: "Frame rate";
-                    if root.settings.layer-apis.length > 1: PropRow {
-                        label: "Layer loads with";
-                        help: "This game can run on more than one graphics API. Pick the one it runs on (its launch options or settings decide): the layer does nothing on the other.";
-                        Stepper {
-                            width: 170px;
-                            enabled: !root.busy;
-                            model: root.settings.layer-apis;
-                            current-index: root.settings.layer-api-index;
-                            selected => { root.layer-api-changed(self.current-index); }
-                        }
-                    }
                     PropRow {
                         label: "FPS limit";
                         help: "Even frame pacing on D3D11, D3D12 and Vulkan. The limits divide the display's refresh rate, so every frame shows for the same time. Auto stays just below a G-Sync/FreeSync display's refresh rate. Stays in charge with Reflex or frame generation.";
@@ -1704,12 +1692,12 @@ export component MainWindow inherits Window {
     callback app-theme-changed(AppTheme);
     callback startup-changed(bool);
     callback filter-changed(string);
-    callback install(int);
+    callback install(int, string);
     callback uninstall(int);
     callback open-folder(int);
     callback settings-changed(int, bool, bool, bool, bool, bool, int, int);
     callback advanced-changed(int, string, int);
-    callback layer-api-changed(int, int);
+    callback layer-api-changed(int, string);
     callback prepare-quality(int);
     callback driver-limit-changed(int, int);
 
@@ -1718,7 +1706,7 @@ export component MainWindow inherits Window {
     property <GameRow> cur: root.games[root.selected];
     property <string> shader-game: root.cur.root;
     property <int> shader-api-count: root.cur.shader-apis.length;
-    property <int> shader-api-index: 0;
+    in-out property <int> shader-api-index: 0;
     property <string> shader-api: root.has-sel && root.shader-api-index < root.shader-api-count
         ? root.cur.shader-apis[root.shader-api-index] : "";
     property <bool> prepare-shaders: (root.shader-api == "D3D11" && root.cur.d3d11) || root.shader-api == "D3D12"
@@ -1874,7 +1862,7 @@ export component MainWindow inherits Window {
                     warm-label: root.prepare-shaders ? "Prepare " + root.shader-api + " shaders"
                         : "Scan " + root.shader-api + " shaders";
                     tab <=> root.tab;
-                    install => { root.install(root.selected); }
+                    install => { root.install(root.selected, root.shader-api); }
                     uninstall => { root.uninstall(root.selected); }
                     warm => { root.warm-shaders(root.selected, root.shader-api); }
                     open-folder => { root.open-folder(root.selected); }
@@ -1884,7 +1872,7 @@ export component MainWindow inherits Window {
                     pipeline-session(verify) => { root.pipeline-session(root.selected, root.shader-api, verify); }
                     settings-changed(p, r, fl, rc, u, f, v) => { root.settings-changed(root.selected, p, r, fl, rc, u, f, v); }
                     advanced-changed(key, value) => { root.advanced-changed(root.selected, key, value); }
-                    layer-api-changed(index) => { root.layer-api-changed(root.selected, index); }
+                    layer-api-changed(api) => { root.layer-api-changed(root.selected, api); }
                     prepare-quality => { root.prepare-quality(root.selected); }
                     driver-limit-changed(index) => { root.driver-limit-changed(root.selected, index); }
                 }
