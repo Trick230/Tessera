@@ -36,7 +36,7 @@ function CheckPacing {
             }
             Check "60 FPS cap with an external cap of $ext" $ok
         }
-        Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60" -Encoding ascii
+        Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_reflex=1" -Encoding ascii
         & "$run\d3d11_smoke.exe" --pacing driver | Write-Host
         Check "cap stays in charge through Reflex and NVAPI cap changes" ($LASTEXITCODE -eq 0)
         # Fractional cap (19.802 ms) and fps_limit=auto (refresh - refresh^2/3600, logged).

@@ -99,7 +99,7 @@ focus, the primary monitor).
   for 600 frames after repeated 100 ms fence timeouts (loading screens). On D3D11 the frame's commands are
   also flushed before the present waits for its target, so the GPU works during that wait. The fence is
   freed with its swap chain. Needs D3D11.4 (Windows 10 1703) for D3D11; `limiter_gpu=0` turns it off.
-- `limiter_reflex=1` (on by default, `0` turns it off; D3D11, D3D12 and Vulkan on NVIDIA, any limiter mode, also without `fps_limit`):
+- `limiter_reflex=1` (off by default; D3D11, D3D12 and Vulkan on NVIDIA, any limiter mode, also without `fps_limit`):
   for a game that does not use NVIDIA Reflex, the layer turns on the driver's Reflex low latency mode and boost
   (`NvAPI_D3D_SetSleepMode` on the game's device, through the game's NVAPI or the driver's `nvapi64.dll` from
   System32) and calls `NvAPI_D3D_Sleep` at each frame start, right after the present and before the limiter's
@@ -111,6 +111,9 @@ focus, the primary monitor).
   `reflex: not available (...)` or `reflex: the game sets its own sleep mode`. Only Reflex calls from modules in
   the game's folder are seen: a game calling Reflex from a module elsewhere would sleep twice per frame, so
   leave `limiter_reflex` off there.
+  Measured (FF7R, 60 FPS on 240 Hz with the lock, PresentMon, one 30 s run each): frame start to display p50
+  18.6 ms either way, p90 22.8 ms on against 18.7 off, p99 31.1 against 26.9, frames off cadence 7.5% against
+  5.8%. The limiter already holds the frame start, so Reflex has nothing left to gain there; hence off.
   Vulkan (Vulkan 1.1 instance or newer): when a device with swap chains offers `VK_NV_low_latency2` and the game does not
   enable it itself, the layer adds it at device creation (with `VK_KHR_present_id` and timeline semaphores), creates swap chains with latency mode
   on, calls `vkSetLatencySleepModeNV` (low latency + boost) and, at each frame start, `vkLatencySleepNV` and waits
