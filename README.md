@@ -12,7 +12,7 @@
 
 [![Tessera session panel](docs/assets/hero.png)](docs/assets/hero.png)
 
-<sub>The session panel after one run of the D3D11 test program at a 60 FPS cap, in a sample library of three synthetic game folders.</sub>
+<sub>The session panel after a run of the D3D11 test program's limiter bench at a 60 FPS cap (the bench injects the four stutters), in a sample library of three synthetic game folders.</sub>
 
 Stutters come from shaders compiled the first time something appears, data loaded while you move through the world, running out of video memory and uneven frame pacing. Tessera does the heavy work in a small app before the game starts; while you play, only a light graphics layer runs, loaded by the game itself like any other DLL in its folder. Nothing is injected, nothing stays in the background, and nothing outside the game is changed.
 
@@ -23,7 +23,7 @@ Stutters come from shaders compiled the first time something appears, data loade
 
 - **Shaders ready before the first frame.** Finds the game's shaders on disk, or records them while you play, and warms the driver's cache ahead of time.
 - **Smoother traversal.** Learns which files the game reads together and loads them early, at low priority.
-- **Steady frame times.** A precise frame limiter, lower input latency and per-game scheduling, in Direct3D 11, Direct3D 12 and Vulkan games.
+- **Steady frame times.** A frame limiter that offers only caps dividing your display's refresh rate and lines frames up with it, plus lower input latency and per-game scheduling, in Direct3D 11, Direct3D 12 and Vulkan games.
 - **Less video memory, no pop-in.** Keeps memory close to what is on screen; removed texture detail comes back before it is drawn.
 - **Quality is never traded silently.** A lossy step, such as recompressing a texture, is used only if the [FLIP](https://github.com/NVlabs/flip) metric confirms the difference is invisible.
 - **Every session explained.** Frame time percentiles, stutters per minute, video memory used and the likely cause.
@@ -35,14 +35,14 @@ Stutters come from shaders compiled the first time something appears, data loade
 | App: library, detection, install/uninstall, session panel | Works |
 | Shader discovery and warming (Unreal, Unity, Godot, recompiled games, D3D11/D3D12/Vulkan bytecode) | Works; first-session stutter test still to do |
 | D3D12 and Vulkan pipeline recording and offline replay | Works as a tool; game benefit not yet measured |
-| Frame limiter (D3D11, D3D12, Vulkan), process tweaks, frame latency (D3D11) | Works on a synthetic bench; game test still to do |
+| Frame limiter (D3D11, D3D12, Vulkan), process tweaks, frame latency (D3D11) | 60 FPS at 240 Hz: 2.1% of frames off cadence (RTSS 3.6%, the game's own cap 30%) |
 | Unreal texture streaming profile | 47.8 / 51.5 → 59.8 FPS at a 60 cap; off by default |
 | Render target reuse | Hitches over 50 ms: 8.0 → 1.5 per minute at 4K; off by default |
 | Texture memory saving (tiled textures, deduplication, recompression) | Tested synthetically; needs a game and GPU that qualify |
 | File prefetch and texture prediction | Prefetch works in game; stutter reduction not yet shown |
 | Direct3D 12 optimization layer | Not started (recording tools exist) |
 
-Game numbers: Final Fantasy VII Remake on an RTX 4060 (Direct3D 11), from Tessera's session recordings with the feature off and on. Findings and what is left: [`docs/PLAN.md`](docs/PLAN.md).
+Game numbers: Final Fantasy VII Remake on an RTX 4060 (Direct3D 11), from Tessera's session recordings with the feature off and on; limiter cadence from PresentMon (frames whose animation error exceeds 2 ms). Findings and what is left: [`docs/PLAN.md`](docs/PLAN.md).
 
 ## Installation
 
@@ -59,13 +59,13 @@ Needs Windows 10 or 11 (x64) and the [Visual C++ Redistributable](https://learn.
 
 ## Usage
 
-1. **Open `tessera.exe`.** Steam and Epic games appear in the **Library**; add other folders in **Settings**.
-2. **Pick a game.** The app shows its graphics API, engine and anti-cheat.
-3. **Shaders → Prepare shaders.** Run it again after a game or driver update; the app tells you when it is out of date.
-4. **Install layer** (optional). Settings in the **Session**, **Textures** and **Settings** tabs apply the next time the game starts.
+1. **Open `tessera.exe`.** Steam and Epic games appear in the list; add other folders in **Settings** at the bottom of it.
+2. **Pick a game.** The header shows its graphics API, engine, store and whether the layer is on.
+3. **Prepare shaders** (top right). Run it again after a game or driver update; the **Shaders** tab tells you when it is out of date.
+4. **Install layer** (optional). Choices in the **Settings** and **Textures** tabs apply the next time the game starts; the FPS limit lists only caps that divide your display's refresh rate.
 5. **Play as usual**, from any launcher, then close the game and open the **Session** tab.
 
-**Uninstall** puts the game folder back as it was. Direct3D 11 games get every feature; in Direct3D 12 and Vulkan games the layer runs the frame limiter, the process tweaks and session recording. Options and command-line tools: [`docs/GUIDE.md`](docs/GUIDE.md).
+**Uninstall** puts the game folder back as it was. Direct3D 11 games get every feature; in Direct3D 12 and Vulkan games the layer runs the frame limiter, the process tweaks and session recording. A game that offers both Direct3D 12 and 11 gets the Direct3D 12 layer; pick D3D11 under **Layer loads with** for every feature. Options and command-line tools: [`docs/GUIDE.md`](docs/GUIDE.md).
 
 ## How it works
 
