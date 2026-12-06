@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { Palette, ScrollView } from "std-widgets.slint";
+import { Palette } from "std-widgets.slint";
 // Inter (SIL OFL 1.1, see fonts/OFL-Inter.txt) is the face of the whole app.
 import "./fonts/Inter-Regular.ttf";
 import "./fonts/Inter-Medium.ttf";
@@ -162,7 +162,7 @@ export enum FolderSource { Game, Library, Legacy }
 // macOS-like greys (Apple's label and separator tones) with the system
 // blue as the one accent: selection, primary action, switches, the
 // on-screen line. Other colour is kept for state (ok, warning, error).
-// Square corners and short linear motion.
+// Softly rounded corners and short eased motion.
 global Theme {
     in property <bool> dark: true;
     out property <color> bg: dark ? #1c1c1e : #f5f5f7;
@@ -198,14 +198,14 @@ global Theme {
     out property <color> stroke: dark ? #ffffff14 : #0000001f;
     out property <color> track: dark ? #ffffff1f : #00000024;
     out property <color> track-hover: dark ? #ffffff2b : #00000033;
-    // Square corners; blue switches with white knobs.
-    out property <length> r-ctl: 0px;
-    out property <length> r-card: 0px;
+    // Softly rounded corners; blue pill switches with white knobs.
+    out property <length> r-ctl: 6px;
+    out property <length> r-card: 10px;
     out property <color> graphite: dark ? #8e8e93 : #8e8e93;
     out property <color> knob: #ffffff;
     out property <color> ring: dark ? #0a84ff99 : #007aff80;
-    // Motion: short and linear.
-    out property <duration> quick: 90ms;
+    // Motion: short, easing out.
+    out property <duration> quick: 160ms;
 }
 
 // The mark: a 3x3 patch of mosaic tiles. While busy, the tiles breathe in a
@@ -221,9 +221,51 @@ component Mark inherits Rectangle {
         y: Math.floor(i / 3) * (root.tile + root.gap);
         width: root.tile;
         height: root.tile;
-        border-radius: 0;
+        border-radius: root.tile / 3;
         background: c;
         opacity: root.busy ? 0.3 + 0.7 * Math.abs(Math.sin((animation-tick() / 1400ms - (Math.mod(i, 3) + Math.floor(i / 3)) * 0.09) * 180deg)) : 1;
+    }
+}
+
+// Scroll area with an overlay bar that shows only while scrolling, as on
+// macOS. Takes ScrollView's content-height and gives its visible-width.
+component Scroller inherits Rectangle {
+    in property <length> content-width;  // the content always fills the width
+    in property <length> content-height;
+    out property <length> visible-width: self.width;
+    in-out property <length> content-y <=> fl.content-y;
+    property <bool> scrolling;
+    clip: true;
+    fl := Flickable {
+        width: root.width;
+        height: root.height;
+        content-width: root.width;
+        content-height: root.content-height;
+        changed content-y => {
+            root.scrolling = true;
+            hide.running = false;
+            hide.running = true;
+        }
+        @children
+    }
+    hide := Timer {
+        interval: 900ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.scrolling = false;
+        }
+    }
+    if root.content-height > root.height: Rectangle {
+        property <length> track: root.height - 8px;
+        x: root.width - 7px;
+        width: 4px;
+        height: max(28px, self.track * root.height / root.content-height);
+        y: 4px + (self.track - self.height) * clamp(-fl.content-y / (root.content-height - root.height), 0, 1);
+        border-radius: 2px;
+        background: Theme.faint;
+        opacity: root.scrolling ? 0.8 : 0;
+        animate opacity { duration: 300ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     }
 }
 
@@ -264,8 +306,8 @@ component Btn inherits Rectangle {
         ? (ta.pressed ? Theme.accent.darker(0.15) : ta.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
         : (ta.pressed ? Theme.fill-press : ta.has-hover ? Theme.fill-hover : root.flat ? transparent : Theme.fill);
     opacity: root.enabled ? 1 : 0.4;
-    animate background, border-color { duration: Theme.quick; easing: linear; }
-    animate opacity { duration: Theme.quick; easing: linear; }
+    animate background, border-color { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    animate opacity { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     row := HorizontalLayout {
         padding-left: root.flat ? 10px : 14px;
         padding-right: root.flat ? 10px : 14px;
@@ -299,24 +341,24 @@ component Toggle inherits Rectangle {
     callback toggled;
     width: 40px;
     height: 22px;
-    border-radius: 0;
+    border-radius: self.height / 2;
     opacity: root.enabled ? 1 : 0.45;
     background: root.checked
         ? (ta.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
         : (ta.has-hover ? Theme.track-hover : Theme.track);
-    animate background { duration: Theme.quick; easing: linear; }
+    animate background { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     knob := Rectangle {
         property <length> d: 18px;
         width: ta.pressed ? 22px : self.d;
         height: self.d;
-        border-radius: 0;
+        border-radius: self.height / 2;
         y: (root.height - self.height) / 2;
         x: root.checked ? root.width - self.width - 2px : 2px;
         background: Theme.knob;
         drop-shadow-blur: 2px;
         drop-shadow-offset-y: 1px;
         drop-shadow-color: #0000004d;
-        animate x, width { duration: Theme.quick; easing: linear; }
+        animate x, width { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     }
     ta := TouchArea {
         enabled: root.enabled;
@@ -332,7 +374,7 @@ component StepArrow inherits Rectangle {
     in property <bool> enabled;
     callback clicked;
     width: 32px;
-    border-radius: 0;
+    border-radius: 4px;
     background: ta.pressed && root.enabled ? Theme.fill-press : ta.has-hover && root.enabled ? Theme.fill-hover : transparent;
     animate background { duration: 90ms; }
     Icon {
@@ -512,14 +554,7 @@ component GameItem inherits Rectangle {
     callback hovered;
     border-radius: Theme.r-ctl;
     background: root.selected ? Theme.selection : ta.has-hover ? Theme.hover : transparent;
-    Rectangle {
-        x: 0;
-        width: 2px;
-        height: parent.height;
-        border-radius: 0;
-        background: Theme.accent;
-        visible: root.selected;
-    }
+    animate background { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 10px;
@@ -529,7 +564,7 @@ component GameItem inherits Rectangle {
             Rectangle {
                 width: 24px;
                 height: 24px;
-                border-radius: 0;
+                border-radius: 5px;
                 clip: true;
                 background: Theme.fill-hover;
                 if root.game.icon.width > 0: Image {
@@ -579,7 +614,7 @@ component Tab inherits Rectangle {
     width: label.preferred-width + 26px;
     height: 40px;
     background: ta.pressed ? Theme.fill-hover : ta.has-hover ? Theme.hover : transparent;
-    animate background { duration: Theme.quick; easing: linear; }
+    animate background { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     label := Text {
         text: root.text;
         color: root.active ? Theme.text : ta.has-hover ? Theme.dim.brighter(0.25) : Theme.dim;
@@ -587,7 +622,7 @@ component Tab inherits Rectangle {
         font-weight: root.active ? 600 : 500;
         horizontal-alignment: center;
         vertical-alignment: center;
-        animate color { duration: Theme.quick; easing: linear; }
+        animate color { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     }
     ta := TouchArea {
         clicked => { root.clicked(); }
@@ -653,7 +688,7 @@ component ShaderLine inherits HorizontalLayout {
     in property <ShaderRow> check;
     property <color> tint: root.check.tone == 1 ? Theme.ok : root.check.tone == 2 ? Theme.warn : root.check.tone == 3 ? Theme.bad : Theme.faint;
     spacing: 14px;
-    Rectangle { width: 3px; border-radius: 0; background: root.tint; }
+    Rectangle { width: 3px; border-radius: 1.5px; background: root.tint; }
     VerticalLayout {
         spacing: 4px;
         HorizontalLayout {
@@ -684,7 +719,7 @@ component PropRow inherits Rectangle {
     min-height: lay.min-height;
     preferred-height: lay.preferred-height;
     background: ta.has-hover ? Theme.hover : transparent;
-    animate background { duration: Theme.quick; easing: linear; }
+    animate background { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     // Behind the row: hovering it shows its help in the bar under the page.
     ta := TouchArea {
         changed has-hover => { if self.has-hover { Hint.text = root.help; } }
@@ -718,6 +753,8 @@ component Group inherits VerticalLayout {
         background: Theme.surface;
         border-width: 1px;
         border-color: Theme.line;
+        border-radius: Theme.r-card;
+        clip: true;
         VerticalLayout {
             padding: 1px;
             @children
@@ -794,7 +831,7 @@ component FolderList inherits VerticalLayout {
     }
 }
 
-component AppSettings inherits ScrollView {
+component AppSettings inherits Scroller {
     in property <AppTheme> theme;
     in-out property <bool> start-with-windows;
     in property <[string]> game-folders;
@@ -975,13 +1012,13 @@ component Detail inherits Rectangle {
                         root.tab == 1 ? settings-tab.width : root.tab == 4 ? textures-tab.width : files-tab.width) - 24px;
                     height: 2px;
                     background: Theme.accent;
-                    animate x, width { duration: Theme.quick * 2; easing: linear; }
+                    animate x, width { duration: Theme.quick * 2; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
                 }
             }
             Hairline { }
         }
 
-        page := ScrollView {
+        page := Scroller {
             vertical-stretch: 1;
             content-width: self.visible-width;
             content-height: content.preferred-height;
@@ -990,9 +1027,9 @@ component Detail inherits Rectangle {
                 opacity: 1;
                 states [
                     entering when root.entering-page : {
-                        y: 6px;
-                        opacity: 0.78;
-                        out { animate y, opacity { duration: 140ms; easing: linear; } }
+                        y: 10px;
+                        opacity: 0;
+                        out { animate y, opacity { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); } }
                     }
                 ]
                 width: page.visible-width;
@@ -1040,7 +1077,7 @@ component Detail inherits Rectangle {
                     }
                     if root.session.causes != "": HorizontalLayout {
                         spacing: 12px;
-                        Rectangle { width: 2px; border-radius: 0; background: Theme.warn; }
+                        Rectangle { width: 2px; border-radius: 1px; background: Theme.warn; }
                         Text { text: root.session.causes; color: Theme.text; font-size: 13px; wrap: word-wrap; }
                     }
                     Disclosure { text: "Details"; open <=> root.show-details; }
@@ -1661,7 +1698,7 @@ export component MainWindow inherits Window {
                                 padding: 8px;
                                 spacing: 8px;
                                 SearchField { edited(t) => { root.filter-changed(t); } }
-                                list := ScrollView {
+                                list := Scroller {
                                     vertical-stretch: 1;
                                     content-width: self.visible-width;
                                     content-height: root.games.length * root.row-h;
