@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { Palette } from "std-widgets.slint";
-// Inter (SIL OFL 1.1, see fonts/OFL-Inter.txt) is the face of the whole app.
-import "./fonts/Inter-Regular.ttf";
-import "./fonts/Inter-Medium.ttf";
-import "./fonts/Inter-SemiBold.ttf";
-import "./fonts/Inter-Bold.ttf";
+// Exo 2 (SIL OFL 1.1, see fonts/OFL-Exo2.txt) is the face of the whole app.
+import "./fonts/Exo2-Regular.ttf";
+import "./fonts/Exo2-Medium.ttf";
+import "./fonts/Exo2-SemiBold.ttf";
+import "./fonts/Exo2-Bold.ttf";
 
 export struct GameRow {
     name: string,
@@ -187,7 +187,7 @@ global Theme {
     out property <color> sand: dark ? #3a6fb0 : #8fbfff;
     out property <color> umber: dark ? #34445a : #c2dbff;
     out property <color> slate: dark ? #2c2f36 : #dde6f2;
-    out property <string> display: "Inter";
+    out property <string> display: "Exo 2";
     out property <string> mono: "Consolas";
     out property <string> icons: "Segoe Fluent Icons";
     // Control fills and stroke.
@@ -584,7 +584,7 @@ component Readout inherits VerticalLayout {
         text: root.value;
         color: root.flagged ? Theme.warn : Theme.text;
         font-size: 28px;
-        letter-spacing: -0.6px;
+        letter-spacing: 0px;
         font-weight: 600;
         overflow: elide;
     }
@@ -1036,7 +1036,7 @@ component Detail inherits Rectangle {
                     text: root.game.name;
                     color: Theme.text;
                     font-size: 24px;
-                    letter-spacing: -0.4px;
+                    letter-spacing: 0px;
                     font-weight: 700;
                     overflow: elide;
                     vertical-alignment: center;
