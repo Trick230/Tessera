@@ -170,6 +170,12 @@ fn header_apis(g: &GameInfo) -> (Vec<&'static str>, Option<&'static str>, i32) {
     (apis, installed, index)
 }
 
+/// Per header API: the layer can load with it.
+fn header_layer_ok(g: &GameInfo) -> Vec<bool> {
+    let proxies = g.layer_proxies();
+    header_apis(g).0.iter().map(|&a| proxies.iter().any(|&p| proxy_api_name(p) == a)).collect()
+}
+
 fn row(g: &GameInfo, icon: Option<&art::Pixels>) -> GameRow {
     let d3d11 = can_prepare(g);
     let (shader_apis, installed, layer_api_index) = header_apis(g);
@@ -196,6 +202,7 @@ fn row(g: &GameInfo, icon: Option<&art::Pixels>) -> GameRow {
         shader_apis: ModelRc::new(VecModel::from(shader_apis.into_iter().map(SharedString::from).collect::<Vec<_>>())),
         layer_api: installed.unwrap_or_default().into(),
         layer_api_index,
+        layer_ok: ModelRc::new(VecModel::from(header_layer_ok(g))),
         icon: icon.cloned().map(slint::Image::from_rgba8).unwrap_or_default(),
         initial: s(g.entry.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default()),
     }
