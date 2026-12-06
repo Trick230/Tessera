@@ -64,7 +64,7 @@ impl GameInfo {
 
     /// Every proxy the layer can load as for this game, one per API it uses.
     pub fn layer_proxies(&self) -> Vec<&'static str> {
-        let apis = self.scan.all();
+        let apis = self.graphics_apis();  // what the game draws with, not every API its executable names
         [(ApiSet::D3D11, install::PROXY_D3D11), (ApiSet::D3D12, install::PROXY_DXGI), (ApiSet::VULKAN, install::PROXY_VULKAN)]
             .into_iter().filter(|&(api, _)| apis.has(api)).map(|(_, p)| p).collect()
     }
@@ -200,6 +200,19 @@ mod tests {
         assert_eq!(layer_proxy(ApiSet(ApiSet::D3D12 | ApiSet::VULKAN)), Some(install::PROXY_DXGI));
         assert_eq!(layer_proxy(ApiSet(ApiSet::VULKAN)), Some(install::PROXY_VULKAN));
         assert_eq!(layer_proxy(ApiSet(0)), None);
+    }
+
+    #[test]
+    fn layer_choices_skip_the_vulkan_an_unreal_d3d_game_only_names() {
+        let entry = GameEntry { name: "g".into(), root: "g".into(), store: Store::Manual, exe_hint: None, steam_appid: None };
+        let mut g = GameInfo {
+            entry, exe: None, scan: ExeScan::default(), engine: Engine::Unreal { io_store: false },
+            anticheat: Vec::new(), exe_hash: None, install: InstallState::NotInstalled,
+        };
+        g.scan.referenced = ApiSet(ApiSet::D3D11 | ApiSet::D3D12 | ApiSet::VULKAN);
+        assert_eq!(g.layer_proxies(), [install::PROXY_D3D11, install::PROXY_DXGI]);
+        g.engine = Engine::Unknown;
+        assert_eq!(g.layer_proxies(), [install::PROXY_D3D11, install::PROXY_DXGI, install::PROXY_VULKAN]);
     }
 
     fn touch(p: &Path, size: usize) {
