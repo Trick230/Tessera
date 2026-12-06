@@ -7,7 +7,7 @@ namespace tessera {
 struct Config {
     bool process = true;        // P5: EcoQoS off, 1 ms timer resolution
     bool priority = true;       // P5: above-normal priority when the game runs at normal
-    bool present_cpu_sets = false;  // P4: select performance cores for the presenting thread
+    bool present_cpu_sets = true;   // P4: select performance cores for the presenting thread (hybrid CPUs only)
     bool residency = true;      // M2: eviction priority of render targets and buffers
     int fps_limit_mhz = 0;      // P1: frame limiter in millihertz (59.94 fps = 59940), 0 = off
     bool fps_auto = false;      // P1: fps_limit=auto, a VRR cap below the monitor's refresh rate
@@ -23,7 +23,7 @@ struct Config {
     int osd_corner = 0;         // 0 top left, 1 top right, 2 bottom left, 3 bottom right
     bool frame_trace = true;    // D5: per frame start, present, GPU done and refresh rate in the session
     bool limiter_gpu = true;    // P1 mode 1: hold frame starts on GPU completion when the GPU is the limit
-    bool limiter_reflex = false;  // P1: NVIDIA Reflex low latency mode + boost for D3D11/D3D12/Vulkan games without it
+    bool limiter_reflex = true;   // P1: NVIDIA Reflex low latency mode + boost for D3D11/D3D12/Vulkan games without it
     int max_frame_latency = 0;  // P3: DXGI maximum frame latency, 0 = leave the game's
     bool d3d11_call_diagnostics = false;
     int vram_budget_mb = 0;     // M1: highest VRAM budget reported to the game, 0 = the real one
