@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// D6 on-screen display figures other than frame times: GPU busy (the busiest
-// engine of the adapter the game uses, as Task Manager counts it), CPU busy
+// D6 on-screen display figures other than frame times: GPU busy (the graphics
+// engine of the NVIDIA GPU the game uses, from the driver; unknown elsewhere), CPU busy
 // (the whole system) and the game's local video memory use against its
-// budget. Read twice a second on a thread of their own (started by the first
+// budget. Read once a second, one call each, on a thread of their own (started by the first
 // start() call), never on the frame's path.
 #pragma once
 #include <cstdint>

@@ -606,6 +606,57 @@ BOOL CALLBACK start_driver_vsync(PINIT_ONCE, void*, void**) {
 }
 }  // namespace
 
+
+// D6 GPU busy for the on-screen display: the driver's own utilization counter
+// (NvAPI_GPU_GetDynamicPstatesInfoEx, as MSI Afterburner reads it), one call
+// per reading. The GPU is picked once: the one whose adapter LUID matches, or
+// the only one. Called from the statistics thread alone.
+namespace {
+constexpr unsigned kEnumPhysicalGpus = 0xE5AC921F;
+constexpr unsigned kAdapterIdFromGpu = 0x0FF07FDE;
+constexpr unsigned kDynamicPstates = 0x60DED2ED;
+using EnumGpus = NvStatus(__cdecl*)(void* handles[64], uint32_t* count);
+using AdapterId = NvStatus(__cdecl*)(void* gpu, LUID* luid);
+struct PstatesEx {
+    uint32_t version, flags;
+    struct {
+        uint32_t present, percentage;
+    } domain[8];  // 0 is the graphics engine
+};
+static_assert(sizeof(PstatesEx) == 72, "NV_GPU_DYNAMIC_PSTATES_INFO_EX");
+using Pstates = NvStatus(__cdecl*)(void* gpu, PstatesEx*);
+
+Pstates g_pstates = nullptr;
+void* g_busy_gpu = nullptr;
+bool g_busy_tried = false;
+}  // namespace
+
+int nvidia_gpu_busy(const _LUID* luid) {
+    if (!g_busy_tried) {
+        g_busy_tried = true;
+        InitOnceExecuteOnce(&g_own_nvapi_once, load_own_nvapi, nullptr, nullptr);
+        const QueryInterface qi = g_own_qi;
+        const auto enumerate = qi ? reinterpret_cast<EnumGpus>(qi(kEnumPhysicalGpus)) : nullptr;
+        const auto adapter_id = qi ? reinterpret_cast<AdapterId>(qi(kAdapterIdFromGpu)) : nullptr;
+        g_pstates = qi ? reinterpret_cast<Pstates>(qi(kDynamicPstates)) : nullptr;
+        void* gpus[64] = {};
+        uint32_t n = 0;
+        if (enumerate && g_pstates && enumerate(gpus, &n) == 0 && n > 0) {
+            if (n == 1) g_busy_gpu = gpus[0];
+            for (uint32_t i = 0; i < n && i < 64 && luid && adapter_id; ++i) {
+                LUID l = {};
+                if (adapter_id(gpus[i], &l) == 0 && l.LowPart == luid->LowPart && l.HighPart == luid->HighPart)
+                    g_busy_gpu = gpus[i];
+            }
+        }
+        logf("osd: GPU busy %s", g_busy_gpu ? "from NVAPI" : "not shown (no NVIDIA GPU for this adapter)");
+    }
+    if (!g_busy_gpu) return -1;
+    PstatesEx p = {};
+    p.version = nv_version(sizeof p, 1);
+    if (g_pstates(g_busy_gpu, &p) != 0 || !(p.domain[0].present & 1)) return -1;
+    return p.domain[0].percentage > 100 ? 100 : static_cast<int>(p.domain[0].percentage);
+}
 int nvidia_driver_vsync() {
     InitOnceExecuteOnce(&g_driver_vsync_once, start_driver_vsync, nullptr, nullptr);
     return g_driver_vsync.load(std::memory_order_acquire);
