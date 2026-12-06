@@ -77,7 +77,7 @@ BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
         const double v = wcstod(fps, nullptr);
         c.fps_limit_mhz = v >= 20.0 && v <= 1000.0 ? static_cast<int>(v * 1000.0 + 0.5) : 0;  // nonsense: off
     }
-    c.limiter_mode = clamp_int(get(L"limiter_mode", 1), 0, 2);
+    c.limiter_mode = clamp_int(get(L"limiter_mode", 0), 0, 2);
     c.limiter_gpu = get(L"limiter_gpu", 1) != 0;
     c.frame_trace = get(L"frame_trace", 1) != 0;
     c.osd = get(L"osd", 0) != 0;

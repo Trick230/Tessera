@@ -36,7 +36,7 @@ function CheckPacing {
             }
             Check "60 FPS cap with an external cap of $ext" $ok
         }
-        Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_reflex=1" -Encoding ascii
+        Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1`nlimiter_reflex=1" -Encoding ascii
         & "$run\d3d11_smoke.exe" --pacing driver | Write-Host
         Check "cap stays in charge through Reflex and NVAPI cap changes" ($LASTEXITCODE -eq 0)
         # Fractional cap (19.802 ms) and fps_limit=auto (refresh - refresh^2/3600, logged).
@@ -61,7 +61,7 @@ function CheckPacing {
         # (4 ms of work: ~12 ms held there), the cadence stays, and the work reaches
         # its present shortly (the start -> present lead converged).
         $env:TESSERA_DATA_DIR = Join-Path $run "data-game-sleep"
-        Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_game_sleep=1" -Encoding ascii
+        Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1`nlimiter_game_sleep=1" -Encoding ascii
         $out = & "$run\d3d11_smoke.exe" --game-sleep
         $code = $LASTEXITCODE
         $out | Write-Host
@@ -127,11 +127,11 @@ function CheckPacing {
         foreach ($api in "d3d11", "d3d12") {
             $dir = if ($api -eq "d3d11") { $run } else { $proxy }
             $env:TESSERA_DATA_DIR = Join-Path $dir "data-life-$api"
-            Set-Content "$dir\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_gpu=0" -Encoding ascii
+            Set-Content "$dir\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1`nlimiter_gpu=0" -Encoding ascii
             & "$dir\d3d11_smoke.exe" --limiter-lifetime $api | Write-Host
             if ($LASTEXITCODE) { "SKIP $api device lifetime (fails without GPU feedback too)"; continue }
             # The on-screen display's GPU objects must go with the swap chain too.
-            Set-Content "$dir\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_gpu=1`nosd=1" -Encoding ascii
+            Set-Content "$dir\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1`nlimiter_gpu=1`nosd=1" -Encoding ascii
             & "$dir\d3d11_smoke.exe" --limiter-lifetime $api | Write-Host
             $life = $LASTEXITCODE
             $fed = @(Get-ChildItem "$env:TESSERA_DATA_DIR\logs\*.log" | Select-String "limiter GPU feedback: D3D1" -SimpleMatch).Count
