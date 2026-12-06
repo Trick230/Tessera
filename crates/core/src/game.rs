@@ -50,7 +50,8 @@ impl GameInfo {
     }
 
     /// The DLL name the layer is installed under: the installed one, else
-    /// d3d11.dll for D3D11 games, dxgi.dll for D3D12 games without D3D11,
+    /// dxgi.dll for D3D12 games (D3D12 first, as Windows games prefer it),
+    /// d3d11.dll for D3D11-only games,
     /// vulkan-1.dll for Vulkan-only games.
     pub fn layer_proxy(&self) -> Option<&'static str> {
         if let InstallState::Installed { proxy, .. } = &self.install {
@@ -59,13 +60,13 @@ impl GameInfo {
                 return Some(p);
             }
         }
-        layer_proxy(self.scan.all())
+        layer_proxy(self.graphics_apis())
     }
 
-    /// Every proxy the layer can load as for this game, one per API it uses.
+    /// Every proxy the layer can load as for this game, one per API it uses, D3D12 first.
     pub fn layer_proxies(&self) -> Vec<&'static str> {
         let apis = self.graphics_apis();  // what the game draws with, not every API its executable names
-        [(ApiSet::D3D11, install::PROXY_D3D11), (ApiSet::D3D12, install::PROXY_DXGI), (ApiSet::VULKAN, install::PROXY_VULKAN)]
+        [(ApiSet::D3D12, install::PROXY_DXGI), (ApiSet::D3D11, install::PROXY_D3D11), (ApiSet::VULKAN, install::PROXY_VULKAN)]
             .into_iter().filter(|&(api, _)| apis.has(api)).map(|(_, p)| p).collect()
     }
 }
@@ -107,10 +108,10 @@ pub fn analyze(entry: GameEntry) -> GameInfo {
 }
 
 fn layer_proxy(apis: ApiSet) -> Option<&'static str> {
-    if apis.has(ApiSet::D3D11) {
-        Some(install::PROXY_D3D11)
-    } else if apis.has(ApiSet::D3D12) {
+    if apis.has(ApiSet::D3D12) {
         Some(install::PROXY_DXGI)
+    } else if apis.has(ApiSet::D3D11) {
+        Some(install::PROXY_D3D11)
     } else if apis.has(ApiSet::VULKAN) {
         Some(install::PROXY_VULKAN)
     } else {
@@ -196,7 +197,7 @@ mod tests {
 
     #[test]
     fn layer_proxy_follows_the_api() {
-        assert_eq!(layer_proxy(ApiSet(ApiSet::D3D11 | ApiSet::D3D12)), Some(install::PROXY_D3D11));
+        assert_eq!(layer_proxy(ApiSet(ApiSet::D3D11 | ApiSet::D3D12)), Some(install::PROXY_DXGI));
         assert_eq!(layer_proxy(ApiSet(ApiSet::D3D12 | ApiSet::VULKAN)), Some(install::PROXY_DXGI));
         assert_eq!(layer_proxy(ApiSet(ApiSet::VULKAN)), Some(install::PROXY_VULKAN));
         assert_eq!(layer_proxy(ApiSet(0)), None);
@@ -210,9 +211,9 @@ mod tests {
             anticheat: Vec::new(), exe_hash: None, install: InstallState::NotInstalled,
         };
         g.scan.referenced = ApiSet(ApiSet::D3D11 | ApiSet::D3D12 | ApiSet::VULKAN);
-        assert_eq!(g.layer_proxies(), [install::PROXY_D3D11, install::PROXY_DXGI]);
+        assert_eq!(g.layer_proxies(), [install::PROXY_DXGI, install::PROXY_D3D11]);
         g.engine = Engine::Unknown;
-        assert_eq!(g.layer_proxies(), [install::PROXY_D3D11, install::PROXY_DXGI, install::PROXY_VULKAN]);
+        assert_eq!(g.layer_proxies(), [install::PROXY_DXGI, install::PROXY_D3D11, install::PROXY_VULKAN]);
     }
 
     fn touch(p: &Path, size: usize) {
