@@ -187,6 +187,7 @@ fn row(g: &GameInfo, icon: Option<&art::Pixels>) -> GameRow {
         can_install: g.can_install(),
         d3d11,
         shader_apis: ModelRc::new(VecModel::from(shader_apis.into_iter().map(SharedString::from).collect::<Vec<_>>())),
+        layer_api: installed.unwrap_or_default().into(),
         icon: icon.cloned().map(slint::Image::from_rgba8).unwrap_or_default(),
         initial: s(g.entry.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default()),
     }
