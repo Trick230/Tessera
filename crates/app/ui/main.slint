@@ -17,6 +17,8 @@ export struct GameRow {
     can-install: bool,
     d3d11: bool,
     shader-apis: [string],
+    // API of the installed layer (D3D11, D3D12, Vulkan), empty when not installed.
+    layer-api: string,
     // First letter, shown when there is no icon.
     initial: string,
     // Library icon, empty when there is no image.
@@ -1062,7 +1064,7 @@ component Detail inherits Rectangle {
                     }
                     if root.game.installed: Btn {
                         flat: true;
-                        text: "Uninstall";
+                        text: root.game.layer-api != "" ? "Uninstall " + root.game.layer-api + " layer" : "Uninstall";
                         enabled: !root.busy;
                         clicked => { root.uninstall(); }
                     }
