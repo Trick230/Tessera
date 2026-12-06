@@ -616,9 +616,9 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
     const VkResult r = fn(queue, use);
     if (r == kSuccess || r == kSuboptimal) {
         if (id) vc->last_id = id;
-        const bool slept = vk_reflex_frame_start(vc);
+        vk_reflex_frame_start(vc);  // the GPU hold stays: injected Reflex alone did not stop frames queueing
         AcquireSRWLockExclusive(&g_ring_lock);
-        g_start_wait.store(tessera::pace_after_present_any(chain, slept ? nullptr : ring_for(queue)),
+        g_start_wait.store(tessera::pace_after_present_any(chain, ring_for(queue)),
                            std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&g_ring_lock);
         if (traced) tessera::session_frame_start();
