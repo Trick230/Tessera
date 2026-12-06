@@ -797,7 +797,16 @@ fn game_settings(
     (layer_apis, layer_api_index): (Vec<SharedString>, i32),
 ) -> (GameSettings, SettingsLists) {
     let cur = install::settings(dir);
-    let mut fps: Vec<u32> = FPS_CHOICES.to_vec();
+    // Whole divisors of the current refresh rate (every frame shows for the same
+    // number of refreshes), then Auto; the fixed list when the rate is unknown.
+    let mut fps: Vec<u32> = match nvidia_limit::refresh_hz() {
+        Some(hz) => {
+            let mut v: Vec<u32> = nvidia_limit::divisors(hz).into_iter().map(|f| f * 1000).collect();
+            v.reverse();
+            [vec![0], v, vec![install::FPS_AUTO]].concat()
+        }
+        None => FPS_CHOICES.to_vec(),
+    };
     // Caps from 3 GB up to the real budget (or 12 GB when no session measured it).
     let top = if budget_mb > 0 { budget_mb / 1024 } else { 12 };
     let mut vram: Vec<u32> = std::iter::once(0).chain((3..=top.max(3)).map(|g| g * 1024)).collect();

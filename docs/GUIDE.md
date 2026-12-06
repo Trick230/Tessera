@@ -195,6 +195,8 @@ focus, the primary monitor).
 The app's Settings tab sets these keys for an installed game: Limiter mode, Follow the GPU (`limiter_gpu`), Hold
 the game thread (`limiter_game_sleep`), Lock to refresh (`limiter_vblank`, with its lead and tear line), NVIDIA
 Reflex (`limiter_reflex`); most show only while an FPS limit is set. `rtss_osd` has no switch in the app.
+Its FPS limit offers the whole divisors of the current display refresh rate (from 30 fps up; 240 Hz: 30, 40,
+48, 60, 80, 120 and 240) plus Auto; a value set by hand in `tessera.ini` stays listed.
 
 When the limiter is on it is in charge: it never yields to Reflex, NVAPI or Vulkan low-latency modes,
 frame generation (Smooth Motion, XeSS-FG, FidelityFX), RTSS or the NVIDIA limiter.
