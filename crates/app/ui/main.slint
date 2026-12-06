@@ -334,7 +334,7 @@ component Btn inherits Rectangle {
     }
 }
 
-// Switch: a round knob that springs across; the track fills with blue.
+// Switch: a round knob that pops on press; the track fills with blue.
 component Toggle inherits Rectangle {
     in-out property <bool> checked;
     in property <bool> enabled: true;
@@ -347,7 +347,7 @@ component Toggle inherits Rectangle {
         ? (ta.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
         : (ta.has-hover ? Theme.track-hover : Theme.track);
     animate background { duration: 160ms; easing: ease-out; }
-    // The knob springs across and wobbles into place.
+    // The knob squeezes on press and pops back.
     knob := Rectangle {
         property <length> d: 16px;
         width: self.d;
@@ -360,8 +360,8 @@ component Toggle inherits Rectangle {
         drop-shadow-offset-y: 1px;
         drop-shadow-color: #0000004d;
         transform-scale: ta.pressed ? 0.8 : 1;
-        animate x { duration: 420ms; easing: ease-out-elastic; }
-        animate transform-scale { duration: 320ms; easing: cubic-bezier(0.3, 1.9, 0.5, 1); }
+        animate x { duration: 180ms; easing: ease-out; }
+        animate transform-scale { duration: 320ms; easing: ease-out-back; }
     }
     ta := TouchArea {
         enabled: root.enabled;
@@ -404,12 +404,9 @@ component Stepper inherits Rectangle {
     background: Theme.fill;
     border-width: 1px;
     border-color: Theme.stroke;
-    // The new value comes in from the side of the arrow that was pressed:
-    // it jumps out of sight on that side, then springs to the centre.
-    property <int> dir;
+    // The new value pops in: it starts small and springs to full size.
     property <bool> shifting;
     function step(d: int) {
-        root.dir = d;
         root.current-index += d;
         root.shifting = true;
         settle.running = false;
@@ -445,12 +442,13 @@ component Stepper inherits Rectangle {
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 overflow: elide;
+                transform-scale: 1;
                 states [
                     entering when root.shifting : {
-                        x: root.dir * 24px;
+                        transform-scale: 0.6;
                         opacity: 0;
                         out {
-                            animate x { duration: 360ms; easing: cubic-bezier(0.3, 1.9, 0.5, 1); }
+                            animate transform-scale { duration: 320ms; easing: ease-out-back; }
                             animate opacity { duration: 140ms; easing: ease-out; }
                         }
                     }
@@ -753,30 +751,29 @@ component PropRow inherits Rectangle {
     }
 }
 
-// Fades in and rises a few pixels when it appears (a tab opens, a section
+// Fades and pops in when it appears (a tab opens, a section
 // unfolds): `if` creates it fresh, and init starts the motion.
 component Reveal inherits Rectangle {
     in property <length> spacing;
     in property <duration> duration: 220ms;
-    // Cascade: each card pops up a beat after the one above and settles
-    // with a small bounce.
+    // Cascade: each card pops in a beat after the one above: it starts a
+    // little small and springs to full size.
     in property <duration> delay;
-    property <length> shift: 14px;
     min-height: lay.min-height;
     preferred-height: lay.preferred-height;
     min-width: lay.min-width;
     opacity: 0;
+    transform-scale: 0.94;
     animate opacity { duration: root.duration * 0.6; delay: root.delay; easing: ease-out; }
+    animate transform-scale { duration: root.duration * 1.5; delay: root.delay; easing: ease-out-back; }
     init => {
         self.opacity = 1;
-        self.shift = 0px;
+        self.transform-scale = 1;
     }
     lay := VerticalLayout {
-        y: root.shift;
         width: root.width;
         height: root.height;
         spacing: root.spacing;
-        animate y { duration: root.duration * 1.8; delay: root.delay; easing: cubic-bezier(0.3, 1.9, 0.5, 1); }
         @children
     }
 }
@@ -961,7 +958,7 @@ component Detail inherits Rectangle {
     property <bool> show-details;
     changed tab => { root.enter-page(); }
     changed game => { root.enter-page(); }
-    // The page drops out of sight for a moment, then fades and rises in.
+    // The page hides for a moment, then fades and pops in.
     function enter-page() {
         Hint.text = "";
         page.content-y = 0px;
@@ -997,37 +994,13 @@ component Detail inherits Rectangle {
     callback open-folder();
 
     VerticalLayout {
-        // The game: its icon, name, what it runs on, and what can be done.
+        // The game: its name, what it runs on, and what can be done.
         HorizontalLayout {
             padding-left: 24px;
             padding-right: 24px;
             padding-top: 22px;
             padding-bottom: 14px;
             spacing: 16px;
-            VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 56px;
-                    height: 56px;
-                    border-radius: 12px;
-                    clip: true;
-                    background: Theme.fill-hover;
-                    if root.game.icon.width > 0: Image {
-                        source: root.game.icon;
-                        width: parent.width;
-                        height: parent.height;
-                        image-fit: contain;
-                    }
-                    if root.game.icon.width == 0: Text {
-                        text: root.game.initial;
-                        color: Theme.dim;
-                        font-size: 24px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-            }
             VerticalLayout {
                 alignment: center;
                 spacing: 4px;
@@ -1109,7 +1082,7 @@ component Detail inherits Rectangle {
             }
         }
 
-        // Tabs: the active one sits on a pill that springs across.
+        // Tabs: the active one sits on a pill that pops into place.
         Rectangle {
             height: 44px;
             Rectangle {
@@ -1121,7 +1094,18 @@ component Detail inherits Rectangle {
                 height: 32px;
                 border-radius: 16px;
                 background: Theme.fill-hover;
-                animate x, width { duration: 460ms; easing: cubic-bezier(0.3, 1.6, 0.5, 1); }
+                // It jumps to the new tab and pops there.
+                transform-scale: 1;
+                states [
+                    pop when root.entering-page : {
+                        transform-scale: 0.75;
+                        opacity: 0.3;
+                        out {
+                            animate transform-scale { duration: 340ms; easing: ease-out-back; }
+                            animate opacity { duration: 120ms; easing: ease-out; }
+                        }
+                    }
+                ]
             }
             HorizontalLayout {
                 padding-left: 20px;
@@ -1141,17 +1125,23 @@ component Detail inherits Rectangle {
             vertical-stretch: 1;
             content-width: self.visible-width;
             content-height: content.preferred-height;
+            // The page pops in: a touch small, then springs to full size.
+            transform-scale: 1;
+            states [
+                popping when root.entering-page : {
+                    transform-scale: 0.965;
+                    out { animate transform-scale { duration: 380ms; easing: ease-out-back; } }
+                }
+            ]
             content := VerticalLayout {
                 x: 0px;
                 y: 0px;
                 opacity: 1;
-                // The page pops up from just below and settles with a bounce.
+                // The content fades in while the page pops (above).
                 states [
                     entering when root.entering-page : {
-                        y: 18px;
                         opacity: 0;
                         out {
-                            animate y { duration: 480ms; easing: cubic-bezier(0.3, 1.7, 0.5, 1); }
                             animate opacity { duration: 160ms; easing: ease-out; }
                         }
                     }
@@ -1774,7 +1764,7 @@ export component MainWindow inherits Window {
                     vertical-stretch: 1;
                     content-width: self.visible-width;
                     content-height: root.games.length * root.row-h;
-                    // The selection: a pill that springs to the chosen game.
+                    // The selection: a pill that jumps to the chosen game and pops there.
                     if root.selected >= 0: Rectangle {
                         x: 0;
                         y: root.selected * root.row-h;
@@ -1783,8 +1773,29 @@ export component MainWindow inherits Window {
                         border-radius: Theme.r-ctl;
                         background: Theme.selection;
                         opacity: root.show-app-settings ? 0 : 1;
-                        animate y { duration: 420ms; easing: cubic-bezier(0.3, 1.6, 0.5, 1); }
                         animate opacity { duration: Theme.quick; easing: ease-out; }
+                        property <int> at: root.selected;
+                        property <bool> popping;
+                        changed at => {
+                            self.popping = true;
+                            pop-timer.running = false;
+                            pop-timer.running = true;
+                        }
+                        pop-timer := Timer {
+                            interval: 50ms;
+                            running: false;
+                            triggered => {
+                                self.running = false;
+                                parent.popping = false;
+                            }
+                        }
+                        transform-scale: 1;
+                        states [
+                            pop when self.popping : {
+                                transform-scale: 0.88;
+                                out { animate transform-scale { duration: 340ms; easing: ease-out-back; } }
+                            }
+                        ]
                     }
                     for g[i] in root.games: GameItem {
                         x: 0;
@@ -1904,13 +1915,13 @@ export component MainWindow inherits Window {
                 remove-folder(source, index) => { root.remove-folder(source, index); }
             }
 
-            // The message toast: pops up from the bottom edge with a bounce.
+            // The message toast: pops in at the bottom, and shrinks away.
             toast := Rectangle {
                 property <bool> shown: root.status-text != "" && (root.toast-on || root.busy || root.shader-progress-active);
                 width: min(toast-row.preferred-width, parent.width - 48px);
                 height: 40px;
                 x: (parent.width - self.width) / 2;
-                y: parent.height - (self.shown ? self.height + 18px : 0px);
+                y: parent.height - self.height - 18px;
                 opacity: self.shown ? 1 : 0;
                 border-radius: 20px;
                 background: Theme.raised;
@@ -1919,7 +1930,8 @@ export component MainWindow inherits Window {
                 drop-shadow-blur: 18px;
                 drop-shadow-offset-y: 4px;
                 drop-shadow-color: #00000059;
-                animate y { duration: 520ms; easing: cubic-bezier(0.3, 1.6, 0.5, 1); }
+                transform-scale: self.shown ? 1 : 0.7;
+                animate transform-scale { duration: 360ms; easing: ease-out-back; }
                 animate opacity { duration: 200ms; easing: ease-out; }
                 toast-row := HorizontalLayout {
                     padding-left: 16px;
