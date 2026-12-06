@@ -1291,7 +1291,7 @@ component Detail inherits Rectangle {
                     }
                     PropRow {
                         label: "FPS limit";
-                        help: "Even frame pacing on D3D11, D3D12 and Vulkan. Auto stays just below a G-Sync/FreeSync display's refresh rate. Stays in charge with Reflex or frame generation.";
+                        help: "Even frame pacing on D3D11, D3D12 and Vulkan. The limits divide the display's refresh rate, so every frame shows for the same time. Auto stays just below a G-Sync/FreeSync display's refresh rate. Stays in charge with Reflex or frame generation.";
                         fps := Stepper {
                             width: 170px;
                             model: root.settings.fps-options;
