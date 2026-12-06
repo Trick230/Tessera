@@ -156,7 +156,10 @@ fn status_label(s: &InstallState) -> String {
 fn row(g: &GameInfo, icon: Option<&art::Pixels>) -> GameRow {
     let d3d11 = can_prepare(g);
     let mut shader_apis = g.graphics_apis().names();
+    // The header's API stepper also picks the layer: the installed layer's API comes first.
+    let installed = g.install.is_installed().then(|| g.layer_proxy().map(proxy_api_name)).flatten();
     shader_apis.sort_by_key(|api| match *api {
+        api if Some(api) == installed => -1,
         "D3D12" => 0,
         "D3D11" if d3d11 => 1,
         "OpenGL" => 2,
@@ -794,7 +797,6 @@ fn game_settings(
     (budget_mb, suggest_mb): (u32, Option<u32>),
     facts: advanced::Facts,
     d3d11: bool,
-    (layer_apis, layer_api_index): (Vec<SharedString>, i32),
 ) -> (GameSettings, SettingsLists) {
     let cur = install::settings(dir);
     // Whole divisors of the current refresh rate (every frame shows for the same
@@ -853,8 +855,6 @@ fn game_settings(
         }),
         vram_index: idx(&vram, cur.vram_budget_mb),
         vram_hint: hint.into(),
-        layer_apis: ModelRc::new(VecModel::from(layer_apis)),
-        layer_api_index,
         advanced: facts.view(install::advanced_settings(dir)),
     };
     (gs, SettingsLists {
@@ -960,11 +960,8 @@ fn show_requested_view(ui: &MainWindow, st: &mut State) {
     let (settings, lists) = match (view.facts, game.exe_dir()) {
         (Some(facts), Some(dir)) => {
             let ue_exe = game.exe.clone().filter(|_| is_unreal(game) && game.scan.architecture == Some(Architecture::X64));
-            let proxies = game.layer_proxies();
-            let apis = proxies.iter().map(|&p| SharedString::from(proxy_api_name(p))).collect();
-            let index = proxies.iter().position(|&p| Some(p) == game.layer_proxy()).unwrap_or(0) as i32;
             let (settings, lists) =
-                game_settings(dir, ue_exe, view.budget, facts, game.layer_proxy() == Some(install::PROXY_D3D11), (apis, index));
+                game_settings(dir, ue_exe, view.budget, facts, game.layer_proxy() == Some(install::PROXY_D3D11));
             (settings, Some(lists))
         }
         _ => (GameSettings::default(), None),
@@ -1486,18 +1483,19 @@ fn proxy_api_name(proxy: &str) -> &'static str {
 }
 
 /// Reinstalls the layer of the selected game under the proxy of another API.
-fn layer_api_action(ui: &MainWindow, state: &Shared, view_idx: i32, api_idx: i32) {
+fn layer_api_action(ui: &MainWindow, state: &Shared, view_idx: i32, api: &str) {
     let mut st = state.lock().unwrap();
     let Some(&gi) = st.view.get(view_idx as usize) else { return };
     let g = &st.games[gi];
     let Some(dir) = g.exe_dir().map(Path::to_path_buf) else { return };
-    let Some(&proxy) = g.layer_proxies().get(api_idx as usize) else { return };
+    let Some(proxy) = g.layer_proxies().into_iter().find(|&p| proxy_api_name(p) == api) else { return };
     let Some(architecture) = g.scan.architecture else { return };
     if !g.install.is_installed() || g.layer_proxy() == Some(proxy) || !g.can_install() {
         return;
     }
     if g.exe.as_deref().is_some_and(tessera_core::warm::is_running) {
         ui.set_status_text("Close the game first: the layer is installed or removed only while it is not running".into());
+        ui.set_shader_api_index(0); // back to the installed layer's API (listed first)
         request_view(ui, state, &mut st, view_idx, true);
         return;
     }
@@ -1507,6 +1505,7 @@ fn layer_api_action(ui: &MainWindow, state: &Shared, view_idx: i32, api_idx: i32
     };
     st.games[gi].install = install::state(&dir, proxy);
     apply_view(ui, &mut st);
+    ui.set_shader_api_index(0); // the rows list the installed layer's API first
     request_view(ui, state, &mut st, view_idx, true);
     ui.set_status_text(msg.into());
 }
@@ -1525,7 +1524,7 @@ fn update_installed_layers(games: &[GameInfo]) -> usize {
 }
 
 /// Runs install/uninstall on the selected game and refreshes its row.
-fn layer_action(ui: &MainWindow, state: &Shared, view_idx: i32, do_install: bool) {
+fn layer_action(ui: &MainWindow, state: &Shared, view_idx: i32, do_install: bool, api: &str) {
     let mut st = state.lock().unwrap();
     let Some(&gi) = st.view.get(view_idx as usize) else { return };
     let g = &st.games[gi];
@@ -1538,7 +1537,9 @@ fn layer_action(ui: &MainWindow, state: &Shared, view_idx: i32, do_install: bool
         ui.set_status_text("Close the game first: the layer is installed or removed only while it is not running".into());
         return;
     }
-    let proxy = g.layer_proxy().unwrap_or(install::PROXY_D3D11);
+    // The API picked in the header, when the layer can load with it; else the default.
+    let proxy = g.layer_proxies().into_iter().find(|&p| proxy_api_name(p) == api)
+        .or(g.layer_proxy()).unwrap_or(install::PROXY_D3D11);
     let result = if do_install {
         let Some(architecture) = g.scan.architecture else { return };
         install::install(&dir, &payload_path(architecture, proxy), proxy)
@@ -1552,6 +1553,7 @@ fn layer_action(ui: &MainWindow, state: &Shared, view_idx: i32, do_install: bool
     };
     st.games[gi].install = install::state(&dir, proxy);
     apply_view(ui, &mut st);
+    ui.set_shader_api_index(0); // the rows list the installed layer's API first
     request_view(ui, state, &mut st, view_idx, true); // the settings card follows the install state
     ui.set_status_text(msg.into());
 }
@@ -1794,15 +1796,15 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let (w, s) = (ui.as_weak(), state.clone());
-        ui.on_install(move |i| layer_action(&w.unwrap(), &s, i, true));
+        ui.on_install(move |i, api| layer_action(&w.unwrap(), &s, i, true, &api));
     }
     {
         let (w, s) = (ui.as_weak(), state.clone());
-        ui.on_layer_api_changed(move |i, api| layer_api_action(&w.unwrap(), &s, i, api));
+        ui.on_layer_api_changed(move |i, api| layer_api_action(&w.unwrap(), &s, i, &api));
     }
     {
         let (w, s) = (ui.as_weak(), state.clone());
-        ui.on_uninstall(move |i| layer_action(&w.unwrap(), &s, i, false));
+        ui.on_uninstall(move |i| layer_action(&w.unwrap(), &s, i, false, ""));
     }
     {
         let (w, s) = (ui.as_weak(), state.clone());
