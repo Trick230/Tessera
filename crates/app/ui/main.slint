@@ -553,7 +553,7 @@ component GameItem inherits Rectangle {
     callback clicked;
     callback hovered;
     border-radius: Theme.r-ctl;
-    background: root.selected ? Theme.selection : ta.has-hover ? Theme.hover : transparent;
+    background: !root.selected && ta.has-hover ? Theme.hover : transparent;  // the selection is one pill that slides
     animate background { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     HorizontalLayout {
         padding-left: 12px;
@@ -744,8 +744,32 @@ component PropRow inherits Rectangle {
     }
 }
 
-// A titled card of setting rows.
-component Group inherits VerticalLayout {
+// Fades in and rises a few pixels when it appears (a tab opens, a section
+// unfolds): `if` creates it fresh, and init starts the motion.
+component Reveal inherits Rectangle {
+    in property <length> spacing;
+    in property <duration> duration: 280ms;
+    property <length> rise: 10px;
+    min-height: lay.min-height;
+    preferred-height: lay.preferred-height;
+    min-width: lay.min-width;
+    opacity: 0;
+    animate opacity { duration: root.duration; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    init => {
+        self.opacity = 1;
+        self.rise = 0px;
+    }
+    lay := VerticalLayout {
+        y: root.rise;
+        height: root.height;
+        spacing: root.spacing;
+        animate y { duration: root.duration; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+        @children
+    }
+}
+
+// A titled card of setting rows; it fades in when it appears.
+component Group inherits Reveal {
     in property <string> title;
     spacing: 6px;
     Text { text: root.title; color: Theme.faint; font-size: 12px; font-weight: 600; }
@@ -762,7 +786,7 @@ component Group inherits VerticalLayout {
     }
 }
 
-// A section that opens and closes: chevron and title.
+// A section that opens and closes: a chevron that turns, and the title.
 component Disclosure inherits Rectangle {
     in property <string> text;
     in-out property <bool> open;
@@ -770,7 +794,13 @@ component Disclosure inherits Rectangle {
     HorizontalLayout {
         alignment: start;
         spacing: 8px;
-        Icon { text: root.open ? "\u{E70D}" : "\u{E76C}"; font-size: 11px; color: ta.has-hover ? Theme.text : Theme.dim; }
+        Icon {
+            text: "\u{E76C}";
+            font-size: 11px;
+            color: ta.has-hover ? Theme.text : Theme.dim;
+            transform-rotation: root.open ? 90deg : 0deg;
+            animate transform-rotation { duration: 220ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+        }
         Text { text: root.text; color: ta.has-hover ? Theme.text : Theme.dim; font-size: 13px; font-weight: 600; vertical-alignment: center; }
     }
     ta := TouchArea { clicked => { root.open = !root.open; } }
@@ -916,14 +946,18 @@ component Detail inherits Rectangle {
     // Folded sections: advanced settings, session details.
     property <bool> show-advanced;
     property <bool> show-details;
-    changed tab => {
+    changed tab => { root.enter-page(); }
+    changed game => { root.enter-page(); }
+    // The page drops out of sight for a moment, then fades and rises in.
+    function enter-page() {
         Hint.text = "";
         page.content-y = 0px;
         root.entering-page = true;
+        page-motion.running = false;
         page-motion.running = true;
     }
     page-motion := Timer {
-        interval: 16ms;
+        interval: 60ms;
         running: false;
         triggered => {
             self.running = false;
@@ -1081,7 +1115,7 @@ component Detail inherits Rectangle {
                         Text { text: root.session.causes; color: Theme.text; font-size: 13px; wrap: word-wrap; }
                     }
                     Disclosure { text: "Details"; open <=> root.show-details; }
-                    if root.show-details: VerticalLayout {
+                    if root.show-details: Reveal {
                         spacing: 7px;
                         if root.session.trace: Text { text: root.session.trace-summary; color: Theme.dim; font-size: 13px; wrap: word-wrap; }
                         if root.session.advice != "": Text { text: root.session.advice; color: Theme.dim; font-size: 13px; wrap: word-wrap; }
@@ -1702,6 +1736,16 @@ export component MainWindow inherits Window {
                                     vertical-stretch: 1;
                                     content-width: self.visible-width;
                                     content-height: root.games.length * root.row-h;
+                                    // The selection: one pill that slides to the chosen game.
+                                    if root.selected >= 0: Rectangle {
+                                        x: 0;
+                                        y: root.selected * root.row-h;
+                                        width: list.visible-width;
+                                        height: root.row-h - 2px;
+                                        border-radius: Theme.r-ctl;
+                                        background: Theme.selection;
+                                        animate y { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+                                    }
                                     for g[i] in root.games: GameItem {
                                         x: 0;
                                         y: i * root.row-h;
