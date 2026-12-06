@@ -261,12 +261,15 @@ present to present (what a CPU-side graph shows), taken after the limiter's wait
 works on D3D11, D3D12 and Vulkan, on the game's main swap chain only, and with or without an FPS limit.
 
 A row under the graph shows, each with a usage bar:
-- GPU: the busiest engine of the adapter the game renders on, as Task Manager counts it (all processes).
+- GPU: the graphics engine's use on the NVIDIA GPU the game renders on (all processes), from the driver's own
+  counter, as MSI Afterburner reads it. Other GPUs show `-`.
 - CPU: the whole system's CPU use.
 - VRAM: the game's own local video memory use; the bar is that use against the budget Windows gives the game.
 
-These are read twice a second (gdi32's D3DKMT statistics and `GetSystemTimes`) on a thread of the layer's
-own, started when the box first shows, never on the frame's path.
+These are read once a second, one cheap call each (NVAPI, `D3DKMTQueryVideoMemoryInfo` and `GetSystemTimes`), on
+a thread of the layer's own, started when the box first shows, never on the frame's path. Task Manager's way of reading GPU use (the
+running time of every engine, D3DKMT statistics) is not used: in a game capped at 60 FPS its dozens of kernel
+calls per reading delayed the GPU by 15-35 ms about once a second.
 
 - `osd_key` (default `shift+f12`) shows or hides it while the game window has focus: `shift`, `ctrl` and
   `alt` joined with `+` to one key (`f1`-`f24`, `a`-`z`, `0`-`9`, `insert`, `home`, `end`, `pageup`,

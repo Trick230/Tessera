@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// D6 figures: see sysstats.h. gdi32's D3DKMT calls, as Task Manager uses them.
+// D6 figures: see sysstats.h. Each reading is one cheap call: GetSystemTimes,
+// D3DKMTQueryVideoMemoryInfo and the NVIDIA driver's utilization counter.
 #include "sysstats.h"
 
 #include <windows.h>
@@ -9,6 +10,7 @@
 #include <atomic>
 
 #include "log.h"
+#include "nvapi.h"
 
 namespace tessera {
 namespace sysstats {
@@ -16,20 +18,18 @@ namespace {
 using PFN_Enum = NTSTATUS(APIENTRY*)(D3DKMT_ENUMADAPTERS2*);
 using PFN_Close = NTSTATUS(APIENTRY*)(const D3DKMT_CLOSEADAPTER*);
 using PFN_Vram = NTSTATUS(APIENTRY*)(D3DKMT_QUERYVIDEOMEMORYINFO*);
-using PFN_Stats = NTSTATUS(APIENTRY*)(const D3DKMT_QUERYSTATISTICS*);
 
 std::atomic<int> g_gpu{-1}, g_cpu{-1};
 std::atomic<uint32_t> g_vram{0}, g_budget{0};
 INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 
-constexpr int kMaxAdapters = 16, kMaxNodes = 64;
-constexpr DWORD kPeriodMs = 500;
+constexpr int kMaxAdapters = 16;
+constexpr DWORD kPeriodMs = 1000;
 
 struct Kmt {
     PFN_Enum enumerate;
     PFN_Close close;
     PFN_Vram vram;
-    PFN_Stats stats;
 };
 
 void close_adapter(const Kmt& k, D3DKMT_HANDLE h) {
@@ -84,21 +84,14 @@ DWORD WINAPI stats_main(void*) {
         k.enumerate = reinterpret_cast<PFN_Enum>(GetProcAddress(gdi, "D3DKMTEnumAdapters2"));
         k.close = reinterpret_cast<PFN_Close>(GetProcAddress(gdi, "D3DKMTCloseAdapter"));
         k.vram = reinterpret_cast<PFN_Vram>(GetProcAddress(gdi, "D3DKMTQueryVideoMemoryInfo"));
-        k.stats = reinterpret_cast<PFN_Stats>(GetProcAddress(gdi, "D3DKMTQueryStatistics"));
     }
-    const bool kmt = k.enumerate && k.close && k.vram && k.stats;
-    if (!kmt) logf("osd: no D3DKMT statistics; GPU and VRAM figures off");
+    const bool kmt = k.enumerate && k.close && k.vram;
+    if (!kmt) logf("osd: no D3DKMT video memory figures; VRAM off");
     D3DKMT_HANDLE adapter = 0;
     LUID luid = {};
-    LUID nodes_for = {};
-    ULONG nodes = 0;
-    uint64_t run[kMaxNodes] = {};
-    bool have_run = false;
-    LARGE_INTEGER freq, prev_t = {};
-    QueryPerformanceFrequency(&freq);
     uint64_t prev_idle = 0, prev_total = 0;
-    for (unsigned tick = 0;; ++tick) {
-        // CPU: busy share of all cores since the last tick.
+    for (;;) {
+        // CPU: busy share of all cores since the last tick (one call).
         FILETIME idle, kern, user;
         if (GetSystemTimes(&idle, &kern, &user)) {
             const uint64_t i = ft(idle), t = ft(kern) + ft(user);  // kernel time includes idle
@@ -109,50 +102,22 @@ DWORD WINAPI stats_main(void*) {
             prev_idle = i;
             prev_total = t;
         }
-        if (kmt) {
-            if (tick % 10 == 0) pick(k, adapter, luid);  // every 5 s: the game may move
-            if (adapter) {
-                uint64_t budget = 0;
-                const uint64_t u = usage(k, adapter, &budget);
-                g_vram.store(static_cast<uint32_t>(u >> 20), std::memory_order_relaxed);
-                g_budget.store(static_cast<uint32_t>(budget >> 20), std::memory_order_relaxed);
-                if (nodes_for.LowPart != luid.LowPart || nodes_for.HighPart != luid.HighPart) {
-                    D3DKMT_QUERYSTATISTICS q = {};
-                    q.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
-                    q.AdapterLuid = luid;
-                    nodes = k.stats(&q) >= 0 ? q.QueryResult.AdapterInformation.NodeCount : 0;
-                    if (nodes > kMaxNodes) nodes = kMaxNodes;
-                    nodes_for = luid;
-                    have_run = false;
-                }
-                // GPU: the busiest engine's running time (100 ns units) over the wall time.
-                LARGE_INTEGER now;
-                QueryPerformanceCounter(&now);
-                const double wall = have_run ? static_cast<double>(now.QuadPart - prev_t.QuadPart) / freq.QuadPart : 0;
-                double busiest = 0;
-                bool ok = nodes > 0;
-                for (ULONG n = 0; n < nodes; ++n) {
-                    D3DKMT_QUERYSTATISTICS q = {};
-                    q.Type = D3DKMT_QUERYSTATISTICS_NODE;
-                    q.AdapterLuid = luid;
-                    q.QueryNode.NodeId = n;
-                    if (k.stats(&q) < 0) {
-                        ok = false;
-                        break;
-                    }
-                    const uint64_t r = static_cast<uint64_t>(q.QueryResult.NodeInformation.GlobalInformation.RunningTime.QuadPart);
-                    if (have_run && wall > 0 && r >= run[n]) {
-                        const double b = (r - run[n]) * 1e-7 / wall;
-                        busiest = b > busiest ? b : busiest;
-                    }
-                    run[n] = r;
-                }
-                if (ok && have_run && wall > 0)
-                    g_gpu.store(static_cast<int>((busiest > 1.0 ? 1.0 : busiest) * 100 + 0.5), std::memory_order_relaxed);
-                have_run = ok;
-                prev_t = now;
-            }
+        // VRAM: one query on the game's adapter, picked again only while none
+        // is known or the query fails (the game's adapter does not change).
+        uint64_t used = 0, budget = 0;
+        if (kmt && adapter) used = usage(k, adapter, &budget);
+        if (kmt && !used) {
+            pick(k, adapter, luid);
+            if (adapter) used = usage(k, adapter, &budget);
         }
+        g_vram.store(static_cast<uint32_t>(used >> 20), std::memory_order_relaxed);
+        g_budget.store(static_cast<uint32_t>(budget >> 20), std::memory_order_relaxed);
+        // GPU: the driver's own counter (NVIDIA), once the adapter is known.
+        // Per-engine D3DKMTQueryStatistics, as Task Manager reads it, is not
+        // used: dozens of kernel calls per reading delayed the game's GPU work
+        // by 15-35 ms at a 60 FPS cap.
+        if (adapter || !kmt)
+            g_gpu.store(nvidia_gpu_busy(adapter ? &luid : nullptr), std::memory_order_relaxed);
         Sleep(kPeriodMs);
     }
 }

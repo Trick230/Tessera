@@ -3,6 +3,7 @@
 #pragma once
 
 struct IUnknown;
+struct _LUID;
 
 namespace tessera {
 // From DllMain (attach), unless safe mode is on: points the GetProcAddress
@@ -33,4 +34,8 @@ bool reflex_game_owned();
 // flip interval): 1 yes, 0 no (off or the application's), -1 unknown or not read
 // yet (the first call starts the read, on a thread of its own).
 int nvidia_driver_vsync();
+// GPU busy percent (graphics engine) of the NVIDIA GPU behind adapter `luid`, or
+// of the only NVIDIA GPU; -1 without one. One driver call per reading; for the
+// on-screen display's statistics thread alone (not thread-safe).
+int nvidia_gpu_busy(const _LUID* luid);
 }  // namespace tessera
