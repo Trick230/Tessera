@@ -333,32 +333,36 @@ component Btn inherits Rectangle {
     }
 }
 
-// Switch: a square track that turns blue when on, a square white knob
-// that stretches while pressed.
+// Switch: the knob is a small tile (a tessera) that rolls a quarter turn
+// as it slides, landing with a little spring; the track fills with blue.
 component Toggle inherits Rectangle {
     in-out property <bool> checked;
     in property <bool> enabled: true;
     callback toggled;
-    width: 40px;
+    width: 42px;
     height: 22px;
-    border-radius: self.height / 2;
+    border-radius: 7px;
     opacity: root.enabled ? 1 : 0.45;
     background: root.checked
         ? (ta.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
         : (ta.has-hover ? Theme.track-hover : Theme.track);
-    animate background { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    animate background { duration: 200ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     knob := Rectangle {
-        property <length> d: 18px;
-        width: ta.pressed ? 22px : self.d;
+        property <length> d: 16px;
+        width: self.d;
         height: self.d;
-        border-radius: self.height / 2;
+        border-radius: 4.5px;
         y: (root.height - self.height) / 2;
-        x: root.checked ? root.width - self.width - 2px : 2px;
+        x: root.checked ? root.width - self.width - 3px : 3px;
         background: Theme.knob;
         drop-shadow-blur: 2px;
         drop-shadow-offset-y: 1px;
         drop-shadow-color: #0000004d;
-        animate x, width { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+        transform-rotation: root.checked ? 90deg : 0deg;
+        transform-scale: ta.pressed ? 0.85 : 1;
+        animate x { duration: 340ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1); }
+        animate transform-rotation { duration: 340ms; easing: cubic-bezier(0.34, 1.3, 0.64, 1); }
+        animate transform-scale { duration: 120ms; easing: ease-out; }
     }
     ta := TouchArea {
         enabled: root.enabled;
@@ -401,34 +405,63 @@ component Stepper inherits Rectangle {
     background: Theme.fill;
     border-width: 1px;
     border-color: Theme.stroke;
+    // The new value comes in from the side of the arrow that was pressed:
+    // it jumps out of sight on that side, then springs to the centre.
+    property <int> dir;
+    property <bool> shifting;
+    function step(d: int) {
+        root.dir = d;
+        root.current-index += d;
+        root.shifting = true;
+        settle.running = false;
+        settle.running = true;
+        root.selected();
+    }
+    settle := Timer {
+        interval: 40ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.shifting = false;
+        }
+    }
     HorizontalLayout {
         padding: 2px;
         StepArrow {
             glyph: "\u{E76B}";
             enabled: root.enabled && root.current-index > 0;
-            clicked => {
-                root.current-index -= 1;
-                root.selected();
-            }
+            clicked => { root.step(-1); }
         }
-        Text {
-            text: root.model[root.current-index];
-            font-family: Theme.display;
-            font-weight: 600;
-            color: Theme.text;
-            font-size: 14px;
+        Rectangle {
             horizontal-stretch: 1;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            overflow: elide;
+            clip: true;
+            value := Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.model[root.current-index];
+                font-family: Theme.display;
+                font-weight: 600;
+                color: Theme.text;
+                font-size: 14px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+                states [
+                    entering when root.shifting : {
+                        x: root.dir * 22px;
+                        opacity: 0;
+                        out {
+                            animate x { duration: 320ms; easing: cubic-bezier(0.34, 1.4, 0.64, 1); }
+                            animate opacity { duration: 180ms; easing: ease-out; }
+                        }
+                    }
+                ]
+            }
         }
         StepArrow {
             glyph: "\u{E76C}";
             enabled: root.enabled && root.current-index < root.max-index;
-            clicked => {
-                root.current-index += 1;
-                root.selected();
-            }
+            clicked => { root.step(1); }
         }
     }
 }
@@ -748,13 +781,15 @@ component PropRow inherits Rectangle {
 // unfolds): `if` creates it fresh, and init starts the motion.
 component Reveal inherits Rectangle {
     in property <length> spacing;
-    in property <duration> duration: 280ms;
+    in property <duration> duration: 300ms;
+    // Cascade: later cards start a little later, like tiles being laid.
+    in property <duration> delay;
     property <length> rise: 10px;
     min-height: lay.min-height;
     preferred-height: lay.preferred-height;
     min-width: lay.min-width;
     opacity: 0;
-    animate opacity { duration: root.duration; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    animate opacity { duration: root.duration; delay: root.delay; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     init => {
         self.opacity = 1;
         self.rise = 0px;
@@ -763,7 +798,7 @@ component Reveal inherits Rectangle {
         y: root.rise;
         height: root.height;
         spacing: root.spacing;
-        animate y { duration: root.duration; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+        animate y { duration: root.duration + 80ms; delay: root.delay; easing: cubic-bezier(0.34, 1.3, 0.64, 1); }
         @children
     }
 }
@@ -1046,7 +1081,8 @@ component Detail inherits Rectangle {
                         root.tab == 1 ? settings-tab.width : root.tab == 4 ? textures-tab.width : files-tab.width) - 24px;
                     height: 2px;
                     background: Theme.accent;
-                    animate x, width { duration: Theme.quick * 2; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+                    animate x { duration: 380ms; easing: cubic-bezier(0.34, 1.3, 0.64, 1); }
+                    animate width { duration: 260ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
                 }
             }
             Hairline { }
@@ -1218,6 +1254,7 @@ component Detail inherits Rectangle {
                         }
                         Group {
                             title: "On-screen display";
+                            delay: 70ms;
                     OptionSwitch {
                         label: "Show in game";
                         help: "Frame rate, frame time and a frame time graph in a corner of the game. Shift+F12 shows or hides it while playing.";
@@ -1239,6 +1276,7 @@ component Detail inherits Rectangle {
                         }
                         if root.settings.d3d11: Group {
                             title: "Memory";
+                            delay: 140ms;
                     if root.settings.d3d11: PropRow {
                         label: "VRAM cap";
                         help: root.settings.vram-hint;
@@ -1327,6 +1365,7 @@ component Detail inherits Rectangle {
                         }
                         if root.show-advanced: Group {
                             title: "System";
+                            delay: 70ms;
                     PropRow {
                         label: "Process tweaks";
                         help: "High-resolution timer and moderate priority, game process only.";
@@ -1353,6 +1392,7 @@ component Detail inherits Rectangle {
                         }
                         if root.show-advanced && root.settings.d3d11: Group {
                             title: "Resources";
+                            delay: 140ms;
                     if root.settings.d3d11: PropRow {
                         label: "Memory priority";
                         help: root.settings.priority-blocked
@@ -1383,6 +1423,7 @@ component Detail inherits Rectangle {
                         }
                         if root.show-advanced && root.settings.d3d11: Group {
                             title: "Diagnostics";
+                            delay: 210ms;
                     if root.settings.d3d11: OptionSwitch {
                         label: "D3D11 call diagnostics";
                         help: "Records context calls taking at least 1 ms. The session report shows timings and overlap with stutters.";
@@ -1446,6 +1487,7 @@ component Detail inherits Rectangle {
                         }
                         Group {
                             title: "Quality";
+                            delay: 70ms;
                     PropRow {
                         label: "Texture recompression";
                         help: root.settings.advanced.compressor
@@ -1651,6 +1693,7 @@ export component MainWindow inherits Window {
                 width: (root.show-app-settings ? app-settings-tab.width : library-tab.width) - 24px;
                 height: 2px;
                 background: Theme.accent;
+                animate x { duration: 380ms; easing: cubic-bezier(0.34, 1.3, 0.64, 1); }
             }
         }
 
@@ -1744,7 +1787,7 @@ export component MainWindow inherits Window {
                                         height: root.row-h - 2px;
                                         border-radius: Theme.r-ctl;
                                         background: Theme.selection;
-                                        animate y { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+                                        animate y { duration: 360ms; easing: cubic-bezier(0.34, 1.3, 0.64, 1); }
                                     }
                                     for g[i] in root.games: GameItem {
                                         x: 0;
