@@ -295,7 +295,7 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   (P5 already was). The FPS limit lists the whole divisors of the current refresh rate (from 30) plus Auto.
 
 **Frame limiter (P1, all APIs):**
-- Low-latency mode (`limiter_mode=1`, default). Synthetic bench (`--limiter-bench`, noisy load with
+- Default: mode 0 (wait before the present, most even pace; 2026-12-06). Low-latency mode (`limiter_mode=1`). Synthetic bench (`--limiter-bench`, noisy load with
   stutters and a load step, 60 FPS): mean latency 16.5 -> 10.8 ms against waiting before `Present`,
   cadence p99 1.4 ms, no misses, no short frames after stutters; at 120 FPS -2.3 ms. Front-edge mode is
   2.3 ms lower but with 4 ms cadence p99 and ~5% missed intervals.

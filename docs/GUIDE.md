@@ -87,11 +87,13 @@ fixed-refresh display set the refresh rate itself instead. Values below 20 or ab
 The monitor is the one holding the swap chain's window (Vulkan: the game's focused window; until it has the
 focus, the primary monitor).
 
-- `limiter_mode=1` (default) holds the start of each frame for the time its work is predicted not to need
+- `limiter_mode=0` (default, "Before present") waits just before the present: the most even pace, up to one
+  interval of added latency. The frame's commands are flushed before the wait, so the GPU works during it.
+- `limiter_mode=1` ("Low latency") holds the start of each frame for the time its work is predicted not to need
   (p90 of the last 32 frames plus an adaptive margin of at most 1/16 of the interval), then aligns the present to the cadence, so input is
   sampled shortly before the frame is shown. A late frame (stutter) is presented at once and the cadence
   restarts from it, without a burst of short frames.
-- `limiter_gpu=1` (default, mode 1 on D3D11, D3D12 and Vulkan): when the GPU cannot reach the cap, frames
+- `limiter_gpu=1` (on by default; used in mode 1 on D3D11, D3D12 and Vulkan): when the GPU cannot reach the cap, frames
   would otherwise queue in the swap chain and each one waits a full GPU frame there. The layer signals a
   fence of its own on the present queue once per frame and holds the next frame's start until its
   submission is predicted to reach the GPU just as it finishes the frame before (like Reflex, without the
@@ -194,7 +196,6 @@ focus, the primary monitor).
   is the limit or presents are locked to vertical blanks. It uses one OSD slot of RTSS's public shared memory
   (owner "Tessera", freed when the game exits; after a crash the slot keeps its last text until the next
   session reuses it or RTSS restarts).
-- `limiter_mode=0` waits just before the present: steady, up to one interval of added latency.
 - `limiter_mode=2` waits only at the frame start: lowest latency, uneven cadence.
 
 The app's Settings tab sets these keys for an installed game: Limiter mode, Follow the GPU (`limiter_gpu`), Hold
