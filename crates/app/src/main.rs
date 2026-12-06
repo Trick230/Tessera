@@ -157,10 +157,11 @@ fn row(g: &GameInfo, icon: Option<&art::Pixels>) -> GameRow {
     let d3d11 = can_prepare(g);
     let mut shader_apis = g.graphics_apis().names();
     shader_apis.sort_by_key(|api| match *api {
-        "D3D11" if d3d11 => 0,
-        "OpenGL" => 1,
-        "Vulkan" => 2,
-        _ => 3,
+        "D3D12" => 0,
+        "D3D11" if d3d11 => 1,
+        "OpenGL" => 2,
+        "Vulkan" => 3,
+        _ => 4,
     });
     let s = |v: String| SharedString::from(v);
     GameRow {

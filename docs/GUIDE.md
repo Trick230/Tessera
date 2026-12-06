@@ -203,12 +203,14 @@ Which DLL the app installs:
 
 | Game uses | Layer | Covers |
 |---|---|---|
-| Direct3D 11 | `d3d11.dll` (`tessera.dll`) | every module |
-| Direct3D 12 | `dxgi.dll` (`tessera_dxgi.dll`), hooks swap chains from DXGI factories | limiter, process settings, session recording |
+| Direct3D 11 only | `d3d11.dll` (`tessera.dll`) | every module |
+| Direct3D 12 (also when it offers D3D11) | `dxgi.dll` (`tessera_dxgi.dll`), hooks swap chains from DXGI factories | limiter, process settings, session recording |
 | Vulkan only | `vulkan-1.dll` (`tessera_vulkan.dll`), wraps `vkQueuePresentKHR` (export and `vkGet*ProcAddr`) | limiter, process settings, session recording |
 
 On D3D12 and Vulkan the memory, residency, presentation and texture modules stay idle and the app hides
-their options.
+their options. A game that offers both D3D12 and D3D11 gets the D3D12 layer and lists D3D12 first for
+shader preparation; to run it in D3D11 with every module, pick D3D11 under **Layer loads with** in the
+game's Settings tab.
 
 ### Anti-cheat games (NVIDIA driver profile)
 
