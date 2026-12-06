@@ -247,7 +247,7 @@ pub fn run_with_progress(
     if is_running(exe) {
         return Err(other("close the game before warming shaders"));
     }
-    let copy = stage_helper(exe, &base, warm_exe)?;
+    let copy = stage_helper_with(exe, &base, warm_exe, true)?;
     let counts: Vec<_> = todo.iter().map(|b| {
         crate::shaders::stats_at(&with_suffix(b, ".tshd"), &with_suffix(b, ".tshi")).shaders
     }).collect();
@@ -273,12 +273,45 @@ pub fn run_with_progress(
 }
 
 fn stage_helper(exe: &Path, base: &Path, warm_exe: &Path) -> io::Result<PathBuf> {
+    stage_helper_with(exe, base, warm_exe, false)
+}
+
+/// `dxvk`: a D3D11 warm-up of a game that runs on DXVK goes through the game's
+/// own DXVK (copied beside the helper), so it fills the caches the game reads:
+/// DXVK's own and the driver's Vulkan cache. Other runs remove those copies.
+fn stage_helper_with(exe: &Path, base: &Path, warm_exe: &Path, dxvk: bool) -> io::Result<PathBuf> {
     let name = exe.file_name().ok_or_else(|| io::Error::other("invalid game path"))?;
     let dir = crate::paths::data_dir().join("warm").join(base.file_name().unwrap_or_default());
     fs::create_dir_all(&dir)?;
     let copy = dir.join(name);
     fs::copy(warm_exe, &copy)?;
+    let found = if dxvk { exe.parent().map(dxvk_dlls).unwrap_or_default() } else { Vec::new() };
+    for target in ["d3d11.dll", "dxgi.dll"] {
+        match found.iter().find(|(_, t)| *t == target) {
+            Some((src, _)) => { fs::copy(src, dir.join(target))?; }
+            None => match fs::remove_file(dir.join(target)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            },
+        }
+    }
     Ok(copy)
+}
+
+/// DXVK's DLLs in a game folder, with the name each loads under: its d3d11.dll
+/// (or the one our layer chains as d3d11.next.dll) and its dxgi.dll.
+pub fn dxvk_dlls(dir: &Path) -> Vec<(PathBuf, &'static str)> {
+    // Every DXVK DLL reads this environment variable; ours and the system's do not.
+    let is_dxvk = |p: &Path| fs::read(p).is_ok_and(|b| b.windows(14).any(|w| w == b"DXVK_LOG_LEVEL"));
+    let Some(d3d11) = ["d3d11.next.dll", "d3d11.dll"].into_iter().map(|n| dir.join(n)).find(|p| is_dxvk(p)) else {
+        return Vec::new();
+    };
+    let mut out = vec![(d3d11, "d3d11.dll")];
+    let dxgi = dir.join("dxgi.dll");
+    if is_dxvk(&dxgi) {
+        out.push((dxgi, "dxgi.dll"));
+    }
+    out
 }
 
 pub fn d3d12_store_exists(exe: &Path) -> bool {
@@ -450,6 +483,19 @@ fn run_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_dxvk_own_or_chained_under_our_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert!(dxvk_dlls(d).is_empty());
+        fs::write(d.join("d3d11.dll"), b"MZ tessera layer").unwrap();
+        fs::write(d.join("d3d11.next.dll"), b"MZ ... DXVK_LOG_LEVEL ...").unwrap();
+        fs::write(d.join("dxgi.dll"), b"MZ system copy").unwrap();
+        assert_eq!(dxvk_dlls(d), vec![(d.join("d3d11.next.dll"), "d3d11.dll")]);
+        fs::write(d.join("dxgi.dll"), b"MZ DXVK_LOG_LEVEL").unwrap();
+        assert_eq!(dxvk_dlls(d).len(), 2);
+    }
 
     #[test]
     fn clears_only_the_selected_games_shader_files() {

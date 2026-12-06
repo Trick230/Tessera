@@ -378,7 +378,10 @@ These are D3D11 previews, off by default, in the app's Textures tab; P4 (perform
 **Prepare shaders** compiles what the scan found before the first play, per API:
 
 - D3D11: every shader is created and used in a draw or dispatch that draws nothing (`tessera_warm.exe`,
-  copied under the game's executable name because the driver cache is keyed by it).
+  copied under the game's executable name because the driver cache is keyed by it). A game that runs on
+  DXVK (its `d3d11.dll`, or the one the layer chains as `d3d11.next.dll`, plus its `dxgi.dll`) is warmed
+  through that DXVK, copied beside the tool, so DXVK's own cache and the driver's Vulkan cache fill; the
+  tool then waits until DXVK's compiler threads go idle (1 s under 10% of a core, at most 10 minutes).
 - D3D12: vertex, pixel, geometry, hull, domain, mesh, amplification and compute shaders (DXIL and DXBC) are built into pipelines on several threads
   (`--threads N`, default every hardware thread, at below-normal priority; the tool opts out of EcoQoS, which would keep a window-less process on efficiency cores). The root signature is the shader's own,
   else one of the game's (embedded in its shaders or serialized in its files; the runtime rejects one that
