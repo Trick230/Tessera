@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { Palette, ScrollView } from "std-widgets.slint";
-// Chakra Petch (SIL OFL 1.1, see fonts/OFL.txt) is the face of the whole app.
-import "./fonts/ChakraPetch-Regular.ttf";
-import "./fonts/ChakraPetch-Medium.ttf";
-import "./fonts/ChakraPetch-SemiBold.ttf";
-import "./fonts/ChakraPetch-Bold.ttf";
+// JetBrains Mono (SIL OFL 1.1, see fonts/OFL-JetBrainsMono.txt) is the face of the whole app.
+import "./fonts/JetBrainsMono-Regular.ttf";
+import "./fonts/JetBrainsMono-Medium.ttf";
+import "./fonts/JetBrainsMono-Bold.ttf";
 
 export struct GameRow {
     name: string,
@@ -159,49 +158,52 @@ export struct GameSettings {
 export enum AppTheme { System, Light, Dark }
 export enum FolderSource { Game, Library, Legacy }
 
-// Neutral greys; colour is kept for state only (ok, warning, error). The
-// mosaic tones are greys too.
+// Terminal look: near-black panels, one cyan accent (selection, primary
+// actions, the on-screen line), colour otherwise kept for state only (ok,
+// warning, error). Square corners, short linear motion, monospaced text.
 global Theme {
     in property <bool> dark: true;
-    out property <color> bg: dark ? #161616 : #fafafa;
-    out property <color> side: dark ? #1f1f1f : #f0f0f0;
-    out property <color> surface: dark ? #1d1d1d : #ffffff;
-    out property <color> raised: dark ? #222222 : #f4f4f4;
-    out property <color> hover: dark ? #ffffff0a : #00000008;
-    out property <color> press: dark ? #ffffff12 : #00000012;
-    out property <color> selection: dark ? #ffffff17 : #00000017;
-    out property <color> line: dark ? #2a2a2a : #e0e0e0;
-    out property <color> line-strong: dark ? #3a3a3a : #cccccc;
-    out property <color> text: dark ? #ebebeb : #202020;
-    out property <color> dim: dark ? #a0a0a0 : #505050;
-    out property <color> faint: dark ? #808080 : #616161;
-    out property <color> accent: dark ? #e4e4e4 : #303030;
-    out property <color> ink: dark ? #141414 : #ffffff;
-    out property <color> ok: dark ? #8cc88c : #286536;
+    out property <color> bg: dark ? #0e1013 : #f6f7f8;
+    out property <color> side: dark ? #121519 : #eceef0;
+    out property <color> surface: dark ? #14171b : #ffffff;
+    out property <color> raised: dark ? #181c21 : #f1f3f5;
+    out property <color> hover: dark ? #5ccfe60d : #0b7f990a;
+    out property <color> press: dark ? #5ccfe61a : #0b7f9914;
+    out property <color> selection: dark ? #5ccfe61f : #0b7f991a;
+    out property <color> line: dark ? #22272e : #dde1e5;
+    out property <color> line-strong: dark ? #333a43 : #c3c9cf;
+    out property <color> text: dark ? #e6edf3 : #1b1f24;
+    out property <color> dim: dark ? #9aa5b1 : #4d5761;
+    out property <color> faint: dark ? #6b7682 : #66717c;
+    out property <color> accent: dark ? #5ccfe6 : #0b7f99;
+    out property <color> ink: dark ? #0e1013 : #ffffff;
+    out property <color> ok: dark ? #7ee787 : #1f7a33;
     out property <color> warn: dark ? #e3b25a : #805300;
-    out property <color> bad: dark ? #e06c5a : #a43b2c;
-    // Mosaic tones.
-    out property <color> ochre: dark ? #d6d6d6 : #4a4a4a;
-    out property <color> sand: dark ? #9a9a9a : #777777;
-    out property <color> umber: dark ? #5c5c5c : #a4a4a4;
-    out property <color> slate: dark ? #3a3a3a : #c6c6c6;
-    out property <string> display: "Chakra Petch";
-    out property <string> mono: "Consolas";
+    out property <color> bad: dark ? #ff7b72 : #b42d22;
+    // Mosaic tones: the accent fading into the panels.
+    out property <color> ochre: dark ? #3d8fa0 : #4fa9bc;
+    out property <color> sand: dark ? #2b5f6b : #86c6d4;
+    out property <color> umber: dark ? #1e3a42 : #b9dfe7;
+    out property <color> slate: dark ? #1a2328 : #d9eef2;
+    out property <string> display: "JetBrains Mono";
+    out property <string> mono: "JetBrains Mono";
     out property <string> icons: "Segoe Fluent Icons";
     // Windows 11 control fills and stroke.
-    out property <color> fill: dark ? #ffffff0f : #ffffffb3;
-    out property <color> fill-hover: dark ? #ffffff15 : #00000008;
-    out property <color> fill-press: dark ? #ffffff08 : #00000012;
-    out property <color> fill-sunk: dark ? #0000001f : #0000000c;
-    out property <color> stroke: dark ? #ffffff12 : #00000026;
-    out property <color> track: dark ? #ffffff1c : #00000029;
-    out property <color> track-hover: dark ? #ffffff26 : #00000038;
-    // Slightly rounded corners, graphite switches, white knobs.
-    out property <length> r-ctl: 3px;
-    out property <length> r-card: 5px;
-    out property <color> graphite: #8e8e93;
-    out property <color> knob: #f4f4f4;
-    out property <color> ring: dark ? #ffffff38 : #00000065;
+    out property <color> fill: dark ? #ffffff08 : #ffffffb3;
+    out property <color> fill-hover: dark ? #5ccfe614 : #0b7f990f;
+    out property <color> fill-press: dark ? #5ccfe60a : #0b7f991a;
+    out property <color> fill-sunk: dark ? #0a0c0f : #f0f2f4;
+    out property <color> stroke: dark ? #2a3038 : #c9cfd5;
+    out property <color> track: dark ? #ffffff14 : #00000020;
+    out property <color> track-hover: dark ? #ffffff22 : #00000030;
+    // Square corners; the switch is a cyan block when on.
+    out property <length> r-ctl: 0px;
+    out property <length> r-card: 0px;
+    out property <color> graphite: dark ? #6b7682 : #66717c;
+    out property <color> knob: dark ? #e6edf3 : #ffffff;
+    out property <color> ring: dark ? #5ccfe6 : #0b7f99;
+    // Motion: short and linear.
+    out property <duration> quick: 80ms;
 }
 
 // The mark: a 3x3 patch of mosaic tiles. While busy, the tiles breathe in a
@@ -217,17 +219,17 @@ component Mark inherits Rectangle {
         y: Math.floor(i / 3) * (root.tile + root.gap);
         width: root.tile;
         height: root.tile;
-        border-radius: root.tile / 4;
+        border-radius: 0;
         background: c;
         opacity: root.busy ? 0.3 + 0.7 * Math.abs(Math.sin((animation-tick() / 1400ms - (Math.mod(i, 3) + Math.floor(i / 3)) * 0.09) * 180deg)) : 1;
     }
 }
 
-// Small uppercase label above a value or a section.
+// Small label above a value or a section.
 component Caps inherits Text {
-    font-family: Theme.display;
+    font-family: Theme.mono;
     color: Theme.faint;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 500;
     vertical-alignment: center;
 }
@@ -240,8 +242,8 @@ component Icon inherits Text {
     horizontal-alignment: center;
 }
 
-// Windows 11 style button: soft fill, hairline stroke, darker bottom edge,
-// arrow cursor. `icon` is a Segoe Fluent Icons code point.
+// Square button with a hairline stroke; hover tints it and its icon with
+// the accent. `icon` is a Segoe Fluent Icons code point.
 component Btn inherits Rectangle {
     in property <string> text;
     in property <string> icon;
@@ -255,21 +257,14 @@ component Btn inherits Rectangle {
     preferred-width: self.min-width;
     border-radius: Theme.r-ctl;
     border-width: 1px;
-    border-color: root.primary ? Theme.accent.brighter(0.15) : root.flat ? transparent : Theme.stroke;
+    border-color: root.primary ? Theme.accent
+        : ta.has-hover && root.enabled ? Theme.accent.with-alpha(0.55) : root.flat ? transparent : Theme.stroke;
     background: root.primary
-        ? (ta.pressed ? Theme.accent.darker(0.12) : ta.has-hover ? Theme.accent.brighter(0.08) : Theme.accent)
+        ? (ta.pressed ? Theme.accent.darker(0.15) : ta.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
         : (ta.pressed ? Theme.fill-press : ta.has-hover ? Theme.fill-hover : root.flat ? transparent : Theme.fill);
     opacity: root.enabled ? 1 : 0.4;
-    animate background { duration: 90ms; }
-    animate opacity { duration: 160ms; }
-    Rectangle {
-        x: 6px;
-        y: 0;
-        width: parent.width - 12px;
-        height: 1px;
-        background: root.primary ? #ffffff60 : #ffffff10;
-        visible: !ta.pressed && !root.flat;
-    }
+    animate background, border-color { duration: Theme.quick; easing: linear; }
+    animate opacity { duration: Theme.quick; easing: linear; }
     row := HorizontalLayout {
         padding-left: root.flat ? 10px : 12px;
         padding-right: root.flat ? 10px : 12px;
@@ -277,14 +272,14 @@ component Btn inherits Rectangle {
         alignment: center;
         if root.icon != "": Icon {
             text: root.icon;
-            color: root.primary ? Theme.ink : ta.pressed ? Theme.dim : Theme.text;
+            color: root.primary ? Theme.ink : ta.has-hover && root.enabled ? Theme.accent : Theme.dim;
         }
         Text {
-            text: root.text;
+            text: root.text.to-lowercase();
             color: root.primary ? Theme.ink : ta.pressed ? Theme.dim : Theme.text;
-            font-size: 14px;
-            font-family: Theme.display;
-            font-weight: root.primary ? 700 : 600;
+            font-size: 13px;
+            font-family: Theme.mono;
+            font-weight: root.primary ? 700 : 500;
             vertical-alignment: center;
         }
     }
@@ -294,33 +289,29 @@ component Btn inherits Rectangle {
     }
 }
 
-// Switch: a graphite track when on, a squared white knob that
-// stretches while pressed.
+// Switch: a square block that slides right and turns cyan when on.
 component Toggle inherits Rectangle {
     in-out property <bool> checked;
     in property <bool> enabled: true;
     callback toggled;
     width: 44px;
-    height: 24px;
-    border-radius: 6px;
+    height: 22px;
+    border-radius: 0;
+    border-width: 1px;
+    border-color: root.checked ? Theme.accent : ta.has-hover ? Theme.line-strong.brighter(0.3) : Theme.line-strong;
     opacity: root.enabled ? 1 : 0.45;
-    background: root.checked
-        ? (ta.has-hover ? Theme.graphite.brighter(0.1) : Theme.graphite)
-        : (ta.has-hover ? Theme.track-hover : Theme.track);
-    animate background { duration: 100ms; }
+    background: root.checked ? Theme.accent.with-alpha(ta.has-hover ? 0.24 : 0.16) : (ta.has-hover ? Theme.hover : transparent);
+    animate background, border-color { duration: Theme.quick; easing: linear; }
     knob := Rectangle {
-        property <length> d: 20px;
-        width: ta.pressed ? 25px : self.d;
+        property <length> d: 14px;
+        width: ta.pressed ? 18px : self.d;
         height: self.d;
-        border-radius: 4px;
+        border-radius: 0;
         y: (root.height - self.height) / 2;
-        x: root.checked ? root.width - self.width - 2px : 2px;
-        background: Theme.knob;
-        drop-shadow-blur: 3px;
-        drop-shadow-offset-y: 1px;
-        drop-shadow-color: #00000066;
-        animate x { duration: 120ms; easing: ease-out; }
-        animate width { duration: 80ms; }
+        x: root.checked ? root.width - self.width - 4px : 4px;
+        background: root.checked ? Theme.accent : Theme.graphite;
+        animate x, width { duration: Theme.quick; easing: linear; }
+        animate background { duration: Theme.quick; easing: linear; }
     }
     ta := TouchArea {
         enabled: root.enabled;
@@ -336,7 +327,7 @@ component StepArrow inherits Rectangle {
     in property <bool> enabled;
     callback clicked;
     width: 32px;
-    border-radius: 2px;
+    border-radius: 0;
     background: ta.pressed && root.enabled ? Theme.fill-press : ta.has-hover && root.enabled ? Theme.fill-hover : transparent;
     animate background { duration: 90ms; }
     Icon {
@@ -375,10 +366,10 @@ component Stepper inherits Rectangle {
         }
         Text {
             text: root.model[root.current-index];
-            font-family: Theme.display;
-            font-weight: 600;
+            font-family: Theme.mono;
+            font-weight: 500;
             color: Theme.text;
-            font-size: 14px;
+            font-size: 12px;
             horizontal-stretch: 1;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -433,16 +424,18 @@ component SearchField inherits Rectangle {
 component Pill inherits Rectangle {
     in property <string> text;
     in property <color> tint;
-    height: 26px;
-    width: label.preferred-width + 22px;
+    height: 24px;
+    width: label.preferred-width + 16px;
     border-radius: Theme.r-ctl;
-    background: root.tint.with-alpha(0.13);
+    background: root.tint.with-alpha(0.10);
+    border-width: 1px;
+    border-color: root.tint.with-alpha(0.45);
     label := Text {
-        text: root.text;
+        text: "[" + root.text.to-lowercase() + "]";
         color: root.tint;
-        font-family: Theme.display;
-        font-size: 13px;
-        font-weight: 600;
+        font-family: Theme.mono;
+        font-size: 12px;
+        font-weight: 700;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -496,7 +489,7 @@ component Readout inherits VerticalLayout {
     min-width: 130px;
     preferred-width: 130px;
     spacing: 2px;
-    Caps { text: root.label; }
+    Caps { text: "// " + root.label.to-lowercase(); }
     Text {
         text: root.value;
         color: root.flagged ? Theme.warn : Theme.text;
@@ -515,11 +508,12 @@ component GameItem inherits Rectangle {
     callback hovered;
     border-radius: Theme.r-ctl;
     background: root.selected ? Theme.selection : ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: Theme.quick; easing: linear; }
     Rectangle {
         x: 0;
-        width: 3px;
-        height: 20px;
-        border-radius: 1.5px;
+        width: 2px;
+        height: parent.height;
+        border-radius: 0;
         background: Theme.accent;
         visible: root.selected;
     }
@@ -532,7 +526,7 @@ component GameItem inherits Rectangle {
             Rectangle {
                 width: 24px;
                 height: 24px;
-                border-radius: 4px;
+                border-radius: 0;
                 clip: true;
                 background: Theme.fill-hover;
                 if root.game.icon.width > 0: Image {
@@ -553,18 +547,18 @@ component GameItem inherits Rectangle {
         }
         Text {
             text: root.game.name;
-            color: root.selected || ta.has-hover ? Theme.text : Theme.text.darker(0.12);
-            font-size: 14px;
-            font-weight: root.selected ? 600 : 400;
+            color: root.selected ? Theme.text : ta.has-hover ? Theme.text : Theme.dim;
+            font-size: 13px;
+            font-weight: root.selected ? 700 : 400;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
         }
         if root.game.blocked || root.game.installed: Text {
-            text: root.game.blocked ? "Anti-cheat" : "On";
+            text: root.game.blocked ? "[ac]" : "[on]";
             color: root.game.blocked ? Theme.bad : Theme.ok;
-            font-size: 13px;
-            font-weight: 600;
+            font-size: 12px;
+            font-weight: 700;
             vertical-alignment: center;
         }
     }
@@ -574,23 +568,24 @@ component GameItem inherits Rectangle {
     }
 }
 
-// Underlined tab, as in the Windows pivot control.
+// Underlined tab; the active one reads like a code comment ("// session").
 component Tab inherits Rectangle {
     in property <string> text;
     in property <bool> active;
     callback clicked;
-    width: label.preferred-width + 26px;
+    width: label.preferred-width + 22px;
     height: 40px;
     background: ta.pressed ? Theme.fill-hover : ta.has-hover ? Theme.hover : transparent;
-    animate background { duration: 100ms; easing: ease-out; }
+    animate background { duration: Theme.quick; easing: linear; }
     label := Text {
-        text: root.text;
-        color: root.active ? Theme.text : ta.has-hover ? Theme.dim.brighter(0.25) : Theme.dim;
-        font-size: 14px;
-        font-weight: root.active ? 600 : 500;
+        // The "// " is always laid out, so tabs do not move when one turns active.
+        text: "// " + root.text.to-lowercase();
+        color: root.active ? Theme.text : ta.has-hover ? Theme.dim.brighter(0.25) : Theme.faint;
+        font-size: 13px;
+        font-weight: root.active ? 700 : 500;
         horizontal-alignment: center;
         vertical-alignment: center;
-        animate color { duration: 110ms; }
+        animate color { duration: Theme.quick; easing: linear; }
     }
     ta := TouchArea {
         clicked => { root.clicked(); }
@@ -656,7 +651,7 @@ component ShaderLine inherits HorizontalLayout {
     in property <ShaderRow> check;
     property <color> tint: root.check.tone == 1 ? Theme.ok : root.check.tone == 2 ? Theme.warn : root.check.tone == 3 ? Theme.bad : Theme.faint;
     spacing: 14px;
-    Rectangle { width: 3px; border-radius: 1.5px; background: root.tint; }
+    Rectangle { width: 3px; border-radius: 0; background: root.tint; }
     VerticalLayout {
         spacing: 4px;
         HorizontalLayout {
@@ -683,10 +678,13 @@ component PropRow inherits VerticalLayout {
         padding-bottom: 9px;
         spacing: 16px;
         Text { text: root.label; width: 190px; color: Theme.text; font-size: 14px; vertical-alignment: center; }
-        HorizontalLayout {
+        VerticalLayout {
             width: 190px;
-            alignment: start;
-            @children
+            alignment: center;
+            HorizontalLayout {
+                alignment: start;
+                @children
+            }
         }
         Text { text: root.help; color: Theme.faint; font-size: 13px; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
     }
@@ -917,14 +915,14 @@ component Detail inherits Rectangle {
                     files-tab := Tab { text: "Files"; active: root.tab == 2; clicked => { root.tab = 2; } }
                 }
                 Rectangle {
-                    x: 12px + (root.tab == 0 ? session-tab.x : root.tab == 3 ? shaders-tab.x :
+                    x: 11px + (root.tab == 0 ? session-tab.x : root.tab == 3 ? shaders-tab.x :
                         root.tab == 1 ? settings-tab.x : root.tab == 4 ? textures-tab.x : files-tab.x);
                     y: parent.height - self.height;
                     width: (root.tab == 0 ? session-tab.width : root.tab == 3 ? shaders-tab.width :
-                        root.tab == 1 ? settings-tab.width : root.tab == 4 ? textures-tab.width : files-tab.width) - 24px;
+                        root.tab == 1 ? settings-tab.width : root.tab == 4 ? textures-tab.width : files-tab.width) - 22px;
                     height: 2px;
                     background: Theme.accent;
-                    animate x, width { duration: 175ms; easing: ease-out; }
+                    animate x, width { duration: Theme.quick * 2; easing: linear; }
                 }
             }
             Hairline { }
@@ -941,7 +939,7 @@ component Detail inherits Rectangle {
                     entering when root.entering-page : {
                         y: 6px;
                         opacity: 0.78;
-                        out { animate y, opacity { duration: 140ms; easing: ease-out; } }
+                        out { animate y, opacity { duration: 140ms; easing: linear; } }
                     }
                 ]
                 width: page.visible-width;
@@ -975,7 +973,7 @@ component Detail inherits Rectangle {
                         HorizontalLayout {
                             spacing: 18px;
                             alignment: start;
-                            Caps { text: "Frame times"; }
+                            Caps { text: "// frame times"; }
                             LegendItem { text: "On screen"; color: Theme.accent; }
                             LegendItem { text: "CPU (present to present)"; color: Theme.graphite; }
                             LegendItem { text: "Animation error"; color: Theme.warn; }
@@ -990,7 +988,7 @@ component Detail inherits Rectangle {
                     }
                     if root.session.causes != "" || root.session.advice != "": HorizontalLayout {
                         spacing: 12px;
-                        Rectangle { width: 2px; border-radius: 1px; background: Theme.warn; }
+                        Rectangle { width: 2px; border-radius: 0; background: Theme.warn; }
                         VerticalLayout {
                             spacing: 4px;
                             if root.session.causes != "": Text { text: root.session.causes; color: Theme.text; font-size: 14px; wrap: word-wrap; }
@@ -1459,13 +1457,11 @@ export component MainWindow inherits Window {
                 padding-left: 8px;
                 alignment: start;
                 library-tab := Tab {
-                    width: 84px;
                     text: "Library";
                     active: !root.show-app-settings;
                     clicked => { root.show-app-settings = false; }
                 }
                 app-settings-tab := Tab {
-                    width: 84px;
                     text: "Settings";
                     active: root.show-app-settings;
                     clicked => { root.show-app-settings = true; }
@@ -1473,11 +1469,12 @@ export component MainWindow inherits Window {
             }
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
             Rectangle {
-                x: root.show-app-settings ? app-settings-tab.x + 12px : library-tab.x + 12px;
+                x: root.show-app-settings ? app-settings-tab.x + 11px : library-tab.x + 11px;
                 y: parent.height - self.height;
-                width: (root.show-app-settings ? app-settings-tab.width : library-tab.width) - 24px;
+                width: (root.show-app-settings ? app-settings-tab.width : library-tab.width) - 22px;
                 height: 2px;
                 background: Theme.accent;
+                animate x, width { duration: Theme.quick * 2; easing: linear; }
             }
         }
 
