@@ -669,6 +669,16 @@ component LegendItem inherits HorizontalLayout {
     Text { text: root.text; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
 }
 
+// A fact in the game header: a small faint label over its value.
+component Fact inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <color> tint: Theme.text;
+    spacing: 1px;
+    Text { text: root.label; color: Theme.faint; font-size: 11px; font-weight: 500; }
+    Text { text: root.value; color: root.tint; font-size: 13px; font-weight: 600; overflow: elide; }
+}
+
 component InfoRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> value;
@@ -1013,26 +1023,19 @@ component Detail inherits Rectangle {
                     font-weight: 600;
                     overflow: elide;
                 }
+                // What Tessera knows at a glance: small labels over their values.
                 HorizontalLayout {
                     alignment: start;
-                    spacing: 7px;
-                    VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            width: 7px;
-                            height: 7px;
-                            border-radius: 3.5px;
-                            background: root.game.blocked ? Theme.bad : root.game.installed ? Theme.ok : Theme.faint;
-                        }
+                    spacing: 28px;
+                    padding-top: 6px;
+                    Fact {
+                        label: "Layer";
+                        value: root.game.blocked ? "Anti-cheat" : root.game.installed ? "On" : "Off";
+                        tint: root.game.blocked ? Theme.bad : root.game.installed ? Theme.ok : Theme.text;
                     }
-                    Text {
-                        text: (root.game.blocked ? "Anti-cheat" : root.game.installed ? "Layer on" : "Layer off")
-                            + "  ·  " + root.game.api + (root.game.engine != "" ? "  ·  " + root.game.engine : "")
-                            + "  ·  " + root.game.store;
-                        color: Theme.dim;
-                        font-size: 13px;
-                        overflow: elide;
-                    }
+                    Fact { label: "API"; value: root.game.api; }
+                    if root.game.engine != "": Fact { label: "Engine"; value: root.game.engine; }
+                    Fact { label: "Store"; value: root.game.store; }
                 }
             }
             VerticalLayout {
