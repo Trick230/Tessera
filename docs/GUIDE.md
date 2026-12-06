@@ -126,7 +126,8 @@ focus, the primary monitor).
 - `limiter_vblank=1` (on by default, `0` turns it off; D3D11, D3D12 and Vulkan, limiter modes 0 and 1): on a fixed-refresh display with
   V-Sync and the cap within 0.5% of the refresh rate or of a whole fraction of it (`fps_limit=59.94` on a
   59.94 Hz display, 60 also locks; 60 on 240 Hz, every fourth blank), presents are locked to the display's
-  vertical blanks, read from the scan line (D3DKMT). The interval becomes that whole number of refresh periods
+  vertical blanks, read from the scan line (D3DKMT) by a thread of the layer's own every 100 ms and carried
+  forward by whole refresh periods: the call can block for tens of milliseconds, so the present never makes it. The interval becomes that whole number of refresh periods
   and each present lands a lead before a blank (`limiter_vblank_lead_us`, default
   2000, then adapted: +0.5 ms after a missed blank, -0.1 ms per 120 clean frames, 0.5 ms to 3/4 of a refresh),
   so a frame neither waits most of a refresh in the queue nor misses its blank. A GPU tail after the present
