@@ -198,7 +198,13 @@ FARPROC WINAPI hk_get_proc_address(HMODULE m, LPCSTR name) {
         return p;
     }
     QueryInterface expected = nullptr;
-    g_qi.compare_exchange_strong(expected, reinterpret_cast<QueryInterface>(p));
+    if (g_qi.compare_exchange_strong(expected, reinterpret_cast<QueryInterface>(p))) {
+        // Keep NVAPI loaded for the process's life: the game may free it after a
+        // query, and our wrapper and Reflex injection call through this pointer.
+        HMODULE pinned = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(p), &pinned);
+    }
     // A second nvapi64.dll (unlikely) would not match what we chain to.
     if (g_qi.load(std::memory_order_relaxed) != reinterpret_cast<QueryInterface>(p)) return p;
     return reinterpret_cast<FARPROC>(&hk_query_interface);
