@@ -127,7 +127,8 @@ focus, the primary monitor).
   V-Sync and the cap within 0.5% of the refresh rate or of a whole fraction of it (`fps_limit=59.94` on a
   59.94 Hz display, 60 also locks; 60 on 240 Hz, every fourth blank), presents are locked to the display's
   vertical blanks, read from the scan line (D3DKMT) by a thread of the layer's own every 100 ms and carried
-  forward by whole refresh periods: the call can block for tens of milliseconds, so the present never makes it. The interval becomes that whole number of refresh periods
+  forward by whole refresh periods: the call can block for tens of milliseconds, so the present never makes it
+  (nor the display mode and configuration reads, done on the same thread). The interval becomes that whole number of refresh periods
   and each present lands a lead before a blank (`limiter_vblank_lead_us`, default
   2000, then adapted: +0.5 ms after a missed blank, -0.1 ms per 120 clean frames, 0.5 ms to 3/4 of a refresh),
   so a frame neither waits most of a refresh in the queue nor misses its blank. A GPU tail after the present

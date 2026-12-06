@@ -401,8 +401,16 @@ void display_update(HWND hwnd, bool full) {
     g_display_busy.store(false, std::memory_order_release);
 }
 
-// Called for every present; looks the display up only for the paced chain
-// (or before any), every kDisplayCheck presents.
+// Display look-ups asked by the present, done by the display thread (see
+// sampler_main): EnumDisplaySettingsW, QueryDisplayConfig and the D3DKMT calls
+// can block, so the present only leaves its window and a request.
+std::atomic<HWND> g_req_hwnd{nullptr};
+std::atomic<int> g_req{0};  // 0 none, 1 look up, 2 also re-read the display mode
+INIT_ONCE g_display_thread_once = INIT_ONCE_STATIC_INIT;
+BOOL CALLBACK start_display_thread(PINIT_ONCE, void*, void**);
+
+// Called for every present; asks for a display look-up only for the paced
+// chain (or before any), every kDisplayCheck presents.
 void track_display(const void* chain, HWND hwnd_or_null, IDXGISwapChain* sc) {
     if (!config().fps_auto && !config().limiter_vblank && !config().frame_trace) return;
     const void* p = limiter::primary();
@@ -413,7 +421,12 @@ void track_display(const void* chain, HWND hwnd_or_null, IDXGISwapChain* sc) {
     HWND hwnd = hwnd_or_null;
     DXGI_SWAP_CHAIN_DESC d;
     if (!hwnd && sc && SUCCEEDED(sc->GetDesc(&d))) hwnd = d.OutputWindow;
-    display_update(hwnd, n % (5 * kDisplayCheck) == 0);
+    InitOnceExecuteOnce(&g_display_thread_once, start_display_thread, nullptr, nullptr);
+    g_req_hwnd.store(hwnd, std::memory_order_relaxed);
+    const int want = n % (5 * kDisplayCheck) == 0 ? 2 : 1;
+    int cur = g_req.load(std::memory_order_relaxed);
+    while (cur < want && !g_req.compare_exchange_weak(cur, want, std::memory_order_release)) {
+    }
 }
 
 // limiter::VblankClock over the scan line: the start of the last vertical
@@ -433,7 +446,6 @@ constexpr DWORD kScanEveryMs = 100;
 std::atomic<uint32_t> g_vbs_seq{0};
 std::atomic<int64_t> g_vbs_blank{0}, g_vbs_period{0};
 std::atomic<int> g_vbs_at{-1};
-INIT_ONCE g_sampler_once = INIT_ONCE_STATIC_INIT;
 
 // One read of slot `at`'s scan line; false when it is unusable or the call
 // took over 0.3 ms (the instant it describes is not known well enough).
@@ -462,8 +474,12 @@ bool scan_once(int at, int64_t* vblank, int64_t* period) {
     return true;
 }
 
+// The display thread: the look-ups the present asked for, then a scan line
+// sample, every 100 ms.
 DWORD WINAPI sampler_main(void*) {
     for (;;) {
+        if (const int req = g_req.exchange(0, std::memory_order_acquire))
+            display_update(g_req_hwnd.load(std::memory_order_relaxed), req == 2);
         const int at = g_display_at.load(std::memory_order_acquire);
         int64_t vb = 0, per = 0;
         if (scan_once(at, &vb, &per)) {
@@ -477,7 +493,7 @@ DWORD WINAPI sampler_main(void*) {
     }
 }
 
-BOOL CALLBACK start_sampler(PINIT_ONCE, void*, void**) {
+BOOL CALLBACK start_display_thread(PINIT_ONCE, void*, void**) {
     if (HANDLE t = CreateThread(nullptr, 64 * 1024, sampler_main, nullptr, 0, nullptr)) CloseHandle(t);
     return TRUE;
 }
@@ -485,7 +501,7 @@ BOOL CALLBACK start_sampler(PINIT_ONCE, void*, void**) {
 bool vb_sample(void*, int64_t* vblank, int64_t* period) {
     const int at = g_display_at.load(std::memory_order_acquire);
     if (at < 0 || !g_kmt_scan.load(std::memory_order_relaxed)) return false;
-    InitOnceExecuteOnce(&g_sampler_once, start_sampler, nullptr, nullptr);
+    InitOnceExecuteOnce(&g_display_thread_once, start_display_thread, nullptr, nullptr);
     int64_t vb, per;
     int from;
     uint32_t s1, s2;
