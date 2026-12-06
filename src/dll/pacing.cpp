@@ -417,22 +417,37 @@ void track_display(const void* chain, HWND hwnd_or_null, IDXGISwapChain* sc) {
 }
 
 // limiter::VblankClock over the scan line: the start of the last vertical
-// blank is now minus the lines scanned since, at total lines per refresh.
+// blank is the sample's time minus the lines scanned since, at total lines
+// per refresh. D3DKMTGetScanLine can block for tens of milliseconds (10-38 ms
+// about once a second in a D3D11 game on an RTX 4060), so it is never called
+// on the game's threads: a thread of the layer's own samples it every 100 ms
+// and publishes the last blank, and the present extrapolates it by whole
+// refresh periods (exact, from the display configuration).
 const int64_t g_qpc_freq = [] {
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     return f.QuadPart;
 }();
-bool vb_sample(void*, int64_t* vblank, int64_t* period) {
-    const int at = g_display_at.load(std::memory_order_acquire);
+constexpr DWORD kScanEveryMs = 100;
+// Seqlock: odd while the sampler writes.
+std::atomic<uint32_t> g_vbs_seq{0};
+std::atomic<int64_t> g_vbs_blank{0}, g_vbs_period{0};
+std::atomic<int> g_vbs_at{-1};
+INIT_ONCE g_sampler_once = INIT_ONCE_STATIC_INIT;
+
+// One read of slot `at`'s scan line; false when it is unusable or the call
+// took over 0.3 ms (the instant it describes is not known well enough).
+bool scan_once(int at, int64_t* vblank, int64_t* period) {
     const PFN_KmtScanLine scan = g_kmt_scan.load(std::memory_order_acquire);
     if (at < 0 || !scan) return false;
     const DisplayInfo d = g_display[at];
     if (!d.adapter || d.refresh_mhz <= 0 || d.active_lines <= 0 || d.total_lines <= d.active_lines) return false;
     KmtGetScanLine s{d.adapter, d.source, 0, 0};
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
     if (scan(&s) != 0) return false;
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
+    QueryPerformanceCounter(&t1);
+    if ((t1.QuadPart - t0.QuadPart) * 10000 > g_qpc_freq * 3) return false;
     const int64_t per = g_qpc_freq * 1000 / d.refresh_mhz;
     int64_t lines;  // since the blank started (the line after the last active one)
     if (s.in_vblank) {
@@ -442,7 +457,52 @@ bool vb_sample(void*, int64_t* vblank, int64_t* period) {
         if (s.scan_line >= static_cast<UINT>(d.active_lines)) return false;
         lines = s.scan_line + (d.total_lines - d.active_lines);
     }
-    *vblank = now.QuadPart - lines * per / d.total_lines;
+    *vblank = (t0.QuadPart + t1.QuadPart) / 2 - lines * per / d.total_lines;
+    *period = per;
+    return true;
+}
+
+DWORD WINAPI sampler_main(void*) {
+    for (;;) {
+        const int at = g_display_at.load(std::memory_order_acquire);
+        int64_t vb = 0, per = 0;
+        if (scan_once(at, &vb, &per)) {
+            g_vbs_seq.fetch_add(1, std::memory_order_acq_rel);
+            g_vbs_blank.store(vb, std::memory_order_relaxed);
+            g_vbs_period.store(per, std::memory_order_relaxed);
+            g_vbs_at.store(at, std::memory_order_relaxed);
+            g_vbs_seq.fetch_add(1, std::memory_order_release);
+        }
+        Sleep(kScanEveryMs);
+    }
+}
+
+BOOL CALLBACK start_sampler(PINIT_ONCE, void*, void**) {
+    if (HANDLE t = CreateThread(nullptr, 64 * 1024, sampler_main, nullptr, 0, nullptr)) CloseHandle(t);
+    return TRUE;
+}
+
+bool vb_sample(void*, int64_t* vblank, int64_t* period) {
+    const int at = g_display_at.load(std::memory_order_acquire);
+    if (at < 0 || !g_kmt_scan.load(std::memory_order_relaxed)) return false;
+    InitOnceExecuteOnce(&g_sampler_once, start_sampler, nullptr, nullptr);
+    int64_t vb, per;
+    int from;
+    uint32_t s1, s2;
+    do {
+        s1 = g_vbs_seq.load(std::memory_order_acquire);
+        vb = g_vbs_blank.load(std::memory_order_relaxed);
+        per = g_vbs_period.load(std::memory_order_relaxed);
+        from = g_vbs_at.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        s2 = g_vbs_seq.load(std::memory_order_relaxed);
+    } while ((s1 & 1) || s1 != s2);
+    if (from != at || per <= 0) return false;  // none yet, or of another display
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (now.QuadPart - vb > 2 * g_qpc_freq) return false;  // the sampler stopped (or is stuck in the call)
+    if (now.QuadPart > vb) vb += (now.QuadPart - vb) / per * per;  // the last blank at or before now
+    *vblank = vb;
     *period = per;
     return true;
 }
