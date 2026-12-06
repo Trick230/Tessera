@@ -1510,13 +1510,6 @@ component Detail inherits Rectangle {
                         changed(value) => { root.advanced-changed("mip_residency", value ? 1 : 0); }
                     }
                     OptionSwitch {
-                        label: "Mip prediction";
-                        help: "Learns which textures are used together. Helps prefetch and restores likely mips when residency is on.";
-                        checked: root.settings.advanced.mip-prediction;
-                        enabled: !root.busy;
-                        changed(value) => { root.advanced-changed("mip_prediction", value ? 1 : 0); }
-                    }
-                    OptionSwitch {
                         label: "Split mip uploads";
                         help: "Reuses spare tiles and spreads larger uploads over several frames. Needs mip residency.";
                         checked: root.settings.advanced.mip-streaming;
@@ -1529,20 +1522,6 @@ component Detail inherits Rectangle {
                         checked: root.settings.advanced.texture-dedup;
                         enabled: !root.busy;
                         changed(value) => { root.advanced-changed("texture_dedup", value ? 1 : 0); }
-                    }
-                    PropRow {
-                        label: "File prefetch";
-                        help: root.settings.advanced.trace
-                            ? "A trace is ready. Prefetch warms previously read file ranges at low priority."
-                            : "Select Learn, play once, then refresh to make Prefetch available.";
-                        Stepper {
-                            width: 170px;
-                            model: ["Off", "Learn", "Prefetch"];
-                            enabled: !root.busy;
-                            max-index: root.settings.advanced.trace ? 2 : 1;
-                            current-index: root.settings.advanced.stream-io;
-                            selected => { root.advanced-changed("stream_io", self.current-index); }
-                        }
                     }
                         }
                         Group {
@@ -1863,7 +1842,8 @@ export component MainWindow inherits Window {
                     settings: root.settings;
                     driver-limit: root.driver-limit;
                     busy: root.busy;
-                    accepts-recording: root.shader-api == "D3D12" || root.shader-api == "Vulkan";
+                    // D3D12 recording helps only from a second session: kept out of the app (tool only).
+                    accepts-recording: root.shader-api == "Vulkan";
                     recording-api: root.shader-api;
                     shaders: root.shader-api == "D3D12" ? root.shader-states.d3d12
                         : root.shader-api == "Vulkan" ? root.shader-states.vulkan
