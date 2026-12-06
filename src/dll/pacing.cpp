@@ -607,12 +607,13 @@ static bool reflex_frame_start(IDXGISwapChain* sc) {
 }
 
 uint32_t pace_after_present(IDXGISwapChain* sc) {
-    // The driver's sleep comes first; it also keeps a GPU-bound game from
-    // queueing frames, so the limiter's own GPU hold is left out then.
-    const bool reflex = reflex_frame_start(sc);
+    // The driver's sleep comes first. The limiter's own GPU hold stays on with
+    // it: in a GPU-bound bench injected Reflex alone left ~1 s of frames queued
+    // (the hold: ~27 ms), and with Reflex working the hold finds nothing to wait for.
+    reflex_frame_start(sc);
     const int rate = cap_mhz();
     if (rate <= 0) return 0;
-    ChainFence* f = gpu_feedback() && !reflex ? chain_fence(sc) : nullptr;
+    ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
     return limiter::after_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr);
 }
 
