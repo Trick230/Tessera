@@ -20,6 +20,8 @@ export struct GameRow {
     // API of the installed layer (D3D11, D3D12, Vulkan), empty when not installed.
     layer-api: string,
     layer-api-index: int,
+    // Per entry of shader-apis: the layer can load with that API.
+    layer-ok: [bool],
     // First letter, shown when there is no icon.
     initial: string,
     // Library icon, empty when there is no image.
@@ -996,6 +998,9 @@ component Detail inherits Rectangle {
     // Header actions: the API to prepare shaders for, install, prepare, uninstall.
     in property <[string]> shader-apis;
     in-out property <int> shader-api-index;
+    property <string> sel-api: root.shader-api-index < root.shader-apis.length ? root.shader-apis[root.shader-api-index] : "";
+    // The layer can load with the API picked in the stepper.
+    property <bool> sel-layer-ok: root.shader-api-index < root.game.layer-ok.length && root.game.layer-ok[root.shader-api-index];
     in property <string> warm-label;
     in property <bool> can-warm;
     callback install();
@@ -1048,12 +1053,10 @@ component Detail inherits Rectangle {
                         model: root.shader-apis;
                         current-index <=> root.shader-api-index;
                         enabled: !root.busy;
-                        // One choice: the API shown here is the one the layer loads with.
-                        selected => { root.layer-api-changed(root.shader-apis[self.current-index]); }
                     }
                     if root.game.can-install && !root.game.installed && !root.game.blocked: Btn {
                         primary: true;
-                        text: "Install layer";
+                        text: root.sel-layer-ok ? "Install " + root.sel-api + " layer" : "Install layer";
                         enabled: !root.busy;
                         clicked => { root.install(); }
                     }
@@ -1062,6 +1065,13 @@ component Detail inherits Rectangle {
                         text: root.warm-label;
                         enabled: !root.busy;
                         clicked => { root.warm(); }
+                    }
+                    // The stepper only picks; moving the layer to another API is its own button.
+                    if root.game.installed && root.sel-layer-ok && root.sel-api != root.game.layer-api: Btn {
+                        flat: true;
+                        text: "Use " + root.sel-api + " layer";
+                        enabled: !root.busy;
+                        clicked => { root.layer-api-changed(root.sel-api); }
                     }
                     if root.game.installed: Btn {
                         flat: true;
