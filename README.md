@@ -39,7 +39,7 @@ Stutters come from shaders compiled the first time something appears, data loade
 | Unreal texture streaming profile | 47.8 / 51.5 → 59.8 FPS at a 60 cap; off by default |
 | Render target reuse | Hitches over 50 ms: 8.0 → 1.5 per minute at 4K; off by default |
 | Texture memory saving (tiled textures, deduplication, recompression) | Tested synthetically; needs a game and GPU that qualify |
-| File prefetch and texture prediction | Prefetch works in game; stutter reduction not yet shown |
+| File prefetch and texture prediction | Prefetch works in game; stutter reduction not yet shown; not in the app (needs an earlier session) |
 | Direct3D 12 optimization layer | Not started (recording tools exist) |
 
 Game numbers: Final Fantasy VII Remake on an RTX 4060 (Direct3D 11), from Tessera's session recordings with the feature off and on; limiter cadence from PresentMon (frames whose animation error exceeds 2 ms). Findings and what is left: [`docs/PLAN.md`](docs/PLAN.md).

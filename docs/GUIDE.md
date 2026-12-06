@@ -423,9 +423,8 @@ recording is exact; **Play and verify cache** (Vulkan) counts how many of the ga
 instancing and stream output) and ray tracing pipelines (`CreateStateObject`, `AddToStateObject`), for
 devices created through `D3D12CreateDevice` or an Agility SDK factory from `D3D12GetInterface`.
 
-In the app: **Shaders > Record pipelines** launches the game with the recorder temporarily placed next to
-the executable; **Import pipeline recording** merges captures; **Prepare shaders** replays them offline to
-warm the driver cache. By hand: copy the DLL next to the game as `d3d12.dll`, set `TESSERA_D3D12_CAPTURE`
+Not in the app: a recording helps only from the second session, and the app keeps to what works on the
+first play. By hand: copy the DLL next to the game as `d3d12.dll`, set `TESSERA_D3D12_CAPTURE`
 to a new file, play, then run `--prepare-d3d12-capture`. Legacy graphics stream-output declarations are not
 captured. This is a recording tool, not the D3D12 optimization layer (phase 6).
 
