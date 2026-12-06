@@ -1403,7 +1403,7 @@ component Detail inherits Rectangle {
                     }
                     OptionSwitch {
                         label: "NVIDIA Reflex";
-                        help: "NVIDIA GPUs, games without Reflex: turns on the driver's low latency mode. Works with or without an FPS limit. Not measured yet.";
+                        help: "NVIDIA GPUs, games without Reflex: turns on the driver's low latency mode. With the FPS limit on it adds nothing: in FF7R the typical latency was the same and the slow frames were later.";
                         checked: root.settings.advanced.limiter-reflex;
                         enabled: !root.busy;
                         changed(value) => { root.advanced-changed("limiter_reflex", value ? 1 : 0); }

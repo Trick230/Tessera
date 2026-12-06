@@ -276,7 +276,7 @@ impl Default for AdvancedSettings {
             limiter_vblank_lead_us: VBLANK_LEAD_US[0],
             limiter_tearline_us: 0,
             limiter_game_sleep: false,
-            limiter_reflex: true,
+            limiter_reflex: false,
             osd: false,
             osd_corner: 0,
             d3d11_call_diagnostics: false,
