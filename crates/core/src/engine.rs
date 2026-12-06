@@ -15,8 +15,8 @@ pub enum Engine {
 impl Engine {
     pub fn label(self) -> &'static str {
         match self {
-            Engine::Unreal { io_store: true } => "Unreal (IoStore)",
-            Engine::Unreal { io_store: false } => "Unreal",
+            // The pak layout (IoStore or not) is a detail for the shader tools, not the label.
+            Engine::Unreal { .. } => "Unreal",
             Engine::Unity => "Unity",
             Engine::ReEngine => "RE Engine",
             Engine::Godot => "Godot",

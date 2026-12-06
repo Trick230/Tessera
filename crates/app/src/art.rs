@@ -61,7 +61,13 @@ pub fn icon(game: &GameInfo) -> Option<Pixels> {
         .or_else(|| art_paths(game, &["icon", "game-icon", "app-icon"]).find_map(|path| load_file(&path)))
         .or_else(|| executables().find_map(|exe| {
             let ico = tessera_core::pe::executable_icon(exe)?;
-            decode(Cursor::new(ico), Some(ImageFormat::Ico))
+            // The ICO decoder refuses PNG images that are not RGBA (Fortnite's
+            // icon is one): read an embedded PNG directly.
+            const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+            match ico.get(22..) {
+                Some(png) if png.starts_with(&PNG) => decode(Cursor::new(png), Some(ImageFormat::Png)),
+                _ => decode(Cursor::new(ico), Some(ImageFormat::Ico)),
+            }
         }))?;
 
     Some(pixels(image, 64, 64))
