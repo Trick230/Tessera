@@ -650,14 +650,48 @@ struct Builder {
 
     // A vertex shader of the same kind whose outputs link to `inputs[i]`
     // (`vertex`: the candidates); -2: a generated DXBC one; -1: none.
+    // One bit per (name, index, register, type) of a signature element: a
+    // vertex shader can feed a pixel shader only if its bits cover the inputs' bits.
+    static uint64_t element_bit(const SigElem& e) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (const char c : e.name) h = (h ^ static_cast<uint8_t>(tolower(static_cast<unsigned char>(c)))) * 0x100000001b3ull;
+        for (const uint32_t x : {e.index, e.reg, e.type}) h = (h ^ x) * 0x100000001b3ull;
+        return 1ull << (h % 64);
+    }
+
+    // The vertex shaders of a list with distinct outputs, in list order (the
+    // first of each), with their element bits: the pairing search walks these
+    // (Fortnite: 9.5 s -> 0.5 s for 41k vertex and 97k pixel shaders).
+    struct VsGroup {
+        uint32_t shader;
+        uint64_t bits;
+    };
+    std::unordered_map<const std::vector<uint32_t>*, std::vector<VsGroup>> vs_groups;
+
+    const std::vector<VsGroup>& groups_of(const std::vector<uint32_t>& vertex) {
+        auto [it, fresh] = vs_groups.try_emplace(&vertex);
+        if (!fresh) return it->second;
+        std::unordered_set<std::string> seen;
+        for (const uint32_t v : vertex) {
+            if (!seen.insert(std::string(dxil(v) ? "L" : "B") + input_key(outputs[v])).second) continue;
+            uint64_t bits = 0;
+            for (const SigElem& e : outputs[v]) bits |= element_bit(e);
+            it->second.push_back({v, bits});
+        }
+        return it->second;
+    }
+
     int32_t partner(uint32_t i, const std::vector<uint32_t>& vertex,
                     std::unordered_map<std::string, int32_t>& memo) {
         const std::string key = std::string(dxil(i) ? "L" : "B") + input_key(inputs[i]);
         if (auto it = memo.find(key); it != memo.end()) return it->second;
+        uint64_t need = 0;
+        for (const SigElem& e : inputs[i])
+            if (!system_generated(e.sv) && (e.mask & 0xF)) need |= element_bit(e);
         int32_t found = -1;
-        for (uint32_t v : vertex)
-            if (dxil(v) == dxil(i) && Warm::links(outputs[v], inputs[i])) {
-                found = static_cast<int32_t>(v);
+        for (const VsGroup& g : groups_of(vertex))
+            if ((g.bits & need) == need && dxil(g.shader) == dxil(i) && Warm::links(outputs[g.shader], inputs[i])) {
+                found = static_cast<int32_t>(g.shader);
                 break;
             }
         if (found < 0 && !dxil(i) && feeder(inputs[i])) found = -2;
@@ -795,6 +829,7 @@ struct Builder {
                 jobs.push_back({Job::skip, v});  // libraries
             }
         }
+        vs_groups.clear();  // keyed by this function's lists
         return jobs;
     }
 
