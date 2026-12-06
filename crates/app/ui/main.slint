@@ -306,12 +306,12 @@ component Btn inherits Rectangle {
     opacity: root.enabled ? 1 : 0.4;
     animate background, border-color { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     animate opacity { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
-    // A short punch on press, like a controller button.
-    transform-scale: ta.pressed && root.enabled ? 0.95 : 1;
-    animate transform-scale { duration: 80ms; easing: ease-out; }
+    // Squashes on press and springs back with a wobble.
+    transform-scale: ta.pressed && root.enabled ? 0.92 : 1;
+    animate transform-scale { duration: 340ms; easing: cubic-bezier(0.3, 1.9, 0.5, 1); }
     row := HorizontalLayout {
-        padding-left: root.flat ? 10px : 14px;
-        padding-right: root.flat ? 10px : 14px;
+        padding-left: root.text == "" ? 9px : root.flat ? 10px : 14px;
+        padding-right: root.text == "" ? 9px : root.flat ? 10px : 14px;
         spacing: 7px;
         alignment: center;
         if root.icon != "": Icon {
@@ -319,7 +319,7 @@ component Btn inherits Rectangle {
             font-size: 14px;
             color: root.primary ? Theme.ink : Theme.dim;
         }
-        Text {
+        if root.text != "": Text {
             text: root.text;
             color: root.primary ? Theme.ink : ta.pressed ? Theme.dim : Theme.text;
             font-size: 13px;
@@ -334,8 +334,7 @@ component Btn inherits Rectangle {
     }
 }
 
-// Switch: the knob is a small tile (a tessera) that rolls a quarter turn
-// as it slides, landing with a little spring; the track fills with blue.
+// Switch: a round knob that springs across; the track fills with blue.
 component Toggle inherits Rectangle {
     in-out property <bool> checked;
     in property <bool> enabled: true;
@@ -347,16 +346,13 @@ component Toggle inherits Rectangle {
     background: root.checked
         ? (ta.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
         : (ta.has-hover ? Theme.track-hover : Theme.track);
-    // On: the track lights up with a soft glow, like a powered-up HUD element.
-    drop-shadow-blur: root.checked ? 10px : 0px;
-    drop-shadow-color: root.checked ? Theme.accent.with-alpha(0.55) : transparent;
-    animate background, drop-shadow-color { duration: 160ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
-    animate drop-shadow-blur { duration: 160ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+    animate background { duration: 160ms; easing: ease-out; }
+    // The knob springs across and wobbles into place.
     knob := Rectangle {
         property <length> d: 16px;
         width: self.d;
         height: self.d;
-        border-radius: 4px;
+        border-radius: self.d / 2;
         y: (root.height - self.height) / 2;
         x: root.checked ? root.width - self.width - 3px : 3px;
         background: Theme.knob;
@@ -364,8 +360,8 @@ component Toggle inherits Rectangle {
         drop-shadow-offset-y: 1px;
         drop-shadow-color: #0000004d;
         transform-scale: ta.pressed ? 0.8 : 1;
-        animate x { duration: 150ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
-        animate transform-scale { duration: 90ms; easing: ease-out; }
+        animate x { duration: 420ms; easing: ease-out-elastic; }
+        animate transform-scale { duration: 320ms; easing: cubic-bezier(0.3, 1.9, 0.5, 1); }
     }
     ta := TouchArea {
         enabled: root.enabled;
@@ -407,16 +403,9 @@ component Stepper inherits Rectangle {
     border-radius: Theme.r-ctl;
     background: Theme.fill;
     border-width: 1px;
-    // The frame flashes the accent on each change, then fades back.
     border-color: Theme.stroke;
-    states [
-        flash when root.shifting : {
-            border-color: Theme.accent;
-            out { animate border-color { duration: 380ms; easing: ease-out; } }
-        }
-    ]
     // The new value comes in from the side of the arrow that was pressed:
-    // it jumps out of sight on that side, then snaps to the centre.
+    // it jumps out of sight on that side, then springs to the centre.
     property <int> dir;
     property <bool> shifting;
     function step(d: int) {
@@ -458,11 +447,11 @@ component Stepper inherits Rectangle {
                 overflow: elide;
                 states [
                     entering when root.shifting : {
-                        x: root.dir * 30px;
+                        x: root.dir * 24px;
                         opacity: 0;
                         out {
-                            animate x { duration: 180ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
-                            animate opacity { duration: 110ms; easing: ease-out; }
+                            animate x { duration: 360ms; easing: cubic-bezier(0.3, 1.9, 0.5, 1); }
+                            animate opacity { duration: 140ms; easing: ease-out; }
                         }
                     }
                 ]
@@ -511,24 +500,6 @@ component SearchField inherits Rectangle {
     }
 }
 
-component Pill inherits Rectangle {
-    in property <string> text;
-    in property <color> tint;
-    height: 26px;
-    width: label.preferred-width + 22px;
-    border-radius: Theme.r-ctl;
-    background: root.tint.with-alpha(0.13);
-    label := Text {
-        text: root.text;
-        color: root.tint;
-        font-family: Theme.display;
-        font-size: 13px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
-
 // Message with a thin coloured edge: warnings, safe mode, driver advice.
 component Banner inherits Rectangle {
     in property <string> text;
@@ -557,14 +528,6 @@ component Banner inherits Rectangle {
 component Hairline inherits Rectangle {
     height: 1px;
     background: Theme.line;
-}
-
-// Vertical divider between toolbar groups.
-component ToolSep inherits VerticalLayout {
-    alignment: center;
-    padding-left: 6px;
-    padding-right: 6px;
-    Rectangle { width: 1px; height: 22px; background: Theme.line-strong; }
 }
 
 // One figure of the session readout: label, value, a short line under it.
@@ -636,13 +599,12 @@ component GameItem inherits Rectangle {
             overflow: elide;
             horizontal-stretch: 1;
         }
-        if root.game.blocked || root.game.installed: Text {
-            text: root.game.blocked ? "Anti-cheat" : "On";
-            color: root.game.blocked ? Theme.bad : Theme.ok;
-            font-size: 13px;
-            font-weight: 600;
-            vertical-alignment: center;
+        // Layer on: a small green dot. Anti-cheat: a faint shield.
+        if root.game.installed && !root.game.blocked: VerticalLayout {
+            alignment: center;
+            Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Theme.ok; }
         }
+        if root.game.blocked: Icon { text: "\u{E83D}"; font-size: 12px; color: Theme.faint; }
     }
     ta := TouchArea {
         changed has-hover => { if self.has-hover { root.hovered(); } }
@@ -650,15 +612,13 @@ component GameItem inherits Rectangle {
     }
 }
 
-// Underlined tab, as in the Windows pivot control.
+// A tab label; the active one sits on a pill that springs between tabs.
 component Tab inherits Rectangle {
     in property <string> text;
     in property <bool> active;
     callback clicked;
-    width: label.preferred-width + 26px;
-    height: 40px;
-    background: ta.pressed ? Theme.fill-hover : ta.has-hover ? Theme.hover : transparent;
-    animate background { duration: Theme.quick; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    width: label.preferred-width + 28px;
+    height: 32px;
     label := Text {
         text: root.text;
         color: root.active ? Theme.text : ta.has-hover ? Theme.dim.brighter(0.25) : Theme.dim;
@@ -727,27 +687,32 @@ component InfoRow inherits HorizontalLayout {
     }
 }
 
-// A shader check: state bar, name, verdict, then what it means.
-component ShaderLine inherits HorizontalLayout {
+// A shader check: a state dot, name and verdict, then what it means.
+component ShaderLine inherits VerticalLayout {
     in property <ShaderRow> check;
     property <color> tint: root.check.tone == 1 ? Theme.ok : root.check.tone == 2 ? Theme.warn : root.check.tone == 3 ? Theme.bad : Theme.faint;
-    spacing: 14px;
-    Rectangle { width: 3px; border-radius: 1.5px; background: root.tint; }
-    VerticalLayout {
-        spacing: 4px;
-        HorizontalLayout {
-            spacing: 16px;
-            Text { text: root.check.label; width: 120px; color: Theme.faint; font-size: 13px; vertical-alignment: center; }
-            Text {
-                text: root.check.value;
-                color: root.check.tone == 0 ? Theme.text : root.tint;
-                font-size: 17px;
-                font-weight: 600;
-                horizontal-stretch: 1;
-            }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 12px;
+        VerticalLayout {
+            padding-top: 6px;
+            alignment: start;
+            Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: root.tint; }
         }
-        Text { text: root.check.detail; color: Theme.dim; font-size: 13px; wrap: word-wrap; }
+        VerticalLayout {
+            spacing: 3px;
+            HorizontalLayout {
+                spacing: 16px;
+                Text { text: root.check.label; color: Theme.text; font-size: 14px; horizontal-stretch: 1; }
+                Text { text: root.check.value; color: Theme.dim; font-size: 14px; font-weight: 600; horizontal-alignment: right; }
+            }
+            Text { text: root.check.detail; color: Theme.faint; font-size: 13px; wrap: word-wrap; }
+        }
     }
+    Hairline { }
 }
 
 // Help for the hovered setting, shown in one place under the page.
@@ -793,10 +758,10 @@ component PropRow inherits Rectangle {
 component Reveal inherits Rectangle {
     in property <length> spacing;
     in property <duration> duration: 220ms;
-    // Cascade: each card snaps in from the left a beat after the one above,
-    // like menu entries in a game.
+    // Cascade: each card pops up a beat after the one above and settles
+    // with a small bounce.
     in property <duration> delay;
-    property <length> shift: -24px;
+    property <length> shift: 14px;
     min-height: lay.min-height;
     preferred-height: lay.preferred-height;
     min-width: lay.min-width;
@@ -807,11 +772,11 @@ component Reveal inherits Rectangle {
         self.shift = 0px;
     }
     lay := VerticalLayout {
-        x: root.shift;
+        y: root.shift;
         width: root.width;
         height: root.height;
         spacing: root.spacing;
-        animate x { duration: root.duration; delay: root.delay; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+        animate y { duration: root.duration * 1.8; delay: root.delay; easing: cubic-bezier(0.3, 1.9, 0.5, 1); }
         @children
     }
 }
@@ -847,7 +812,7 @@ component Disclosure inherits Rectangle {
             font-size: 11px;
             color: ta.has-hover ? Theme.text : Theme.dim;
             transform-rotation: root.open ? 90deg : 0deg;
-            animate transform-rotation { duration: 220ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+            animate transform-rotation { duration: 380ms; easing: cubic-bezier(0.3, 1.9, 0.5, 1); }
         }
         Text { text: root.text; color: ta.has-hover ? Theme.text : Theme.dim; font-size: 13px; font-weight: 600; vertical-alignment: center; }
     }
@@ -1021,40 +986,111 @@ component Detail inherits Rectangle {
     callback layer-api-changed(int);
     callback prepare-quality();
     callback driver-limit-changed(int);
+    // Header actions: the API to prepare shaders for, install, prepare, uninstall.
+    in property <[string]> shader-apis;
+    in-out property <int> shader-api-index;
+    in property <string> warm-label;
+    in property <bool> can-warm;
+    callback install();
+    callback uninstall();
+    callback warm();
+    callback open-folder();
 
     VerticalLayout {
-        // The game and what Tessera knows about it at a glance.
-        VerticalLayout {
-            padding-left: 20px;
-            padding-right: 20px;
-            padding-top: 14px;
-            spacing: 4px;
-            HorizontalLayout {
-                spacing: 12px;
+        // The game: its icon, name, what it runs on, and what can be done.
+        HorizontalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-top: 22px;
+            padding-bottom: 14px;
+            spacing: 16px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 56px;
+                    height: 56px;
+                    border-radius: 12px;
+                    clip: true;
+                    background: Theme.fill-hover;
+                    if root.game.icon.width > 0: Image {
+                        source: root.game.icon;
+                        width: parent.width;
+                        height: parent.height;
+                        image-fit: contain;
+                    }
+                    if root.game.icon.width == 0: Text {
+                        text: root.game.initial;
+                        color: Theme.dim;
+                        font-size: 24px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 4px;
+                horizontal-stretch: 1;
                 Text {
                     text: root.game.name;
                     color: Theme.text;
                     font-family: Theme.heading;
                     font-size: 24px;
-                    letter-spacing: 0px;
-                    font-weight: 700;
+                    font-weight: 600;
                     overflow: elide;
-                    vertical-alignment: center;
                 }
-                VerticalLayout {
-                    alignment: center;
-                    if root.game.installed: Pill { text: "Layer on"; tint: Theme.ok; }
-                    if root.game.blocked: Pill { text: "Anti-cheat: " + root.game.anticheat; tint: Theme.bad; }
-                    if !root.game.installed && !root.game.blocked: Pill { text: "Not installed"; tint: Theme.dim; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 7px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 3.5px;
+                            background: root.game.blocked ? Theme.bad : root.game.installed ? Theme.ok : Theme.faint;
+                        }
+                    }
+                    Text {
+                        text: (root.game.blocked ? "Anti-cheat" : root.game.installed ? "Layer on" : "Layer off")
+                            + "  ·  " + root.game.api + (root.game.engine != "" ? "  ·  " + root.game.engine : "")
+                            + "  ·  " + root.game.store;
+                        color: Theme.dim;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
                 }
-                Rectangle { horizontal-stretch: 1; }
             }
-            HorizontalLayout {
-                alignment: start;
-                spacing: 18px;
-                Text { text: root.game.api; color: Theme.dim; font-size: 13px; }
-                if root.game.engine != "": Text { text: root.game.engine; color: Theme.dim; font-size: 13px; }
-                Text { text: root.game.store; color: Theme.dim; font-size: 13px; }
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 8px;
+                    if root.shader-apis.length > 1: Stepper {
+                        width: 132px;
+                        model: root.shader-apis;
+                        current-index <=> root.shader-api-index;
+                        enabled: !root.busy;
+                    }
+                    if root.game.can-install && !root.game.installed && !root.game.blocked: Btn {
+                        primary: true;
+                        text: "Install layer";
+                        enabled: !root.busy;
+                        clicked => { root.install(); }
+                    }
+                    if root.can-warm: Btn {
+                        primary: root.game.installed || root.game.blocked || !root.game.can-install;
+                        text: root.warm-label;
+                        enabled: !root.busy;
+                        clicked => { root.warm(); }
+                    }
+                    if root.game.installed: Btn {
+                        flat: true;
+                        text: "Uninstall";
+                        enabled: !root.busy;
+                        clicked => { root.uninstall(); }
+                    }
+                }
             }
         }
 
@@ -1073,35 +1109,32 @@ component Detail inherits Rectangle {
             }
         }
 
-        // Tabs.
-        VerticalLayout {
-            padding-top: 8px;
+        // Tabs: the active one sits on a pill that springs across.
+        Rectangle {
+            height: 44px;
             Rectangle {
-                height: 40px;
-                HorizontalLayout {
-                    padding-left: 8px;
-                    alignment: start;
-                    session-tab := Tab { text: "Session"; active: root.tab == 0; clicked => { root.tab = 0; } }
-                    shaders-tab := Tab { text: "Shaders"; active: root.tab == 3; clicked => { root.tab = 3; } }
-                    settings-tab := Tab { text: "Settings"; active: root.tab == 1; clicked => { root.tab = 1; } }
-                    textures-tab := Tab { text: "Textures"; active: root.tab == 4; clicked => { root.tab = 4; } }
-                    files-tab := Tab { text: "Files"; active: root.tab == 2; clicked => { root.tab = 2; } }
-                }
-                Rectangle {
-                    x: 12px + (root.tab == 0 ? session-tab.x : root.tab == 3 ? shaders-tab.x :
-                        root.tab == 1 ? settings-tab.x : root.tab == 4 ? textures-tab.x : files-tab.x);
-                    y: parent.height - self.height;
-                    width: (root.tab == 0 ? session-tab.width : root.tab == 3 ? shaders-tab.width :
-                        root.tab == 1 ? settings-tab.width : root.tab == 4 ? textures-tab.width : files-tab.width) - 24px;
-                    height: 2px;
-                    background: Theme.accent;
-                    drop-shadow-blur: 8px;
-                    drop-shadow-color: Theme.accent.with-alpha(0.8);
-                    animate x { duration: 200ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
-                    animate width { duration: 200ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
-                }
+                x: (root.tab == 0 ? session-tab.x : root.tab == 3 ? shaders-tab.x :
+                    root.tab == 1 ? settings-tab.x : root.tab == 4 ? textures-tab.x : files-tab.x);
+                y: (parent.height - self.height) / 2;
+                width: root.tab == 0 ? session-tab.width : root.tab == 3 ? shaders-tab.width :
+                    root.tab == 1 ? settings-tab.width : root.tab == 4 ? textures-tab.width : files-tab.width;
+                height: 32px;
+                border-radius: 16px;
+                background: Theme.fill-hover;
+                animate x, width { duration: 460ms; easing: cubic-bezier(0.3, 1.6, 0.5, 1); }
             }
-            Hairline { }
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                alignment: start;
+                spacing: 2px;
+                session-tab := Tab { text: "Session"; active: root.tab == 0; clicked => { root.tab = 0; } }
+                shaders-tab := Tab { text: "Shaders"; active: root.tab == 3; clicked => { root.tab = 3; } }
+                settings-tab := Tab { text: "Settings"; active: root.tab == 1; clicked => { root.tab = 1; } }
+                textures-tab := Tab { text: "Textures"; active: root.tab == 4; clicked => { root.tab = 4; } }
+                files-tab := Tab { text: "Files"; active: root.tab == 2; clicked => { root.tab = 2; } }
+            }
         }
 
         page := Scroller {
@@ -1112,19 +1145,19 @@ component Detail inherits Rectangle {
                 x: 0px;
                 y: 0px;
                 opacity: 1;
-                // The page snaps in from the right, like a game menu screen.
+                // The page pops up from just below and settles with a bounce.
                 states [
                     entering when root.entering-page : {
-                        x: 36px;
+                        y: 18px;
                         opacity: 0;
                         out {
-                            animate x { duration: 220ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
-                            animate opacity { duration: 140ms; easing: ease-out; }
+                            animate y { duration: 480ms; easing: cubic-bezier(0.3, 1.7, 0.5, 1); }
+                            animate opacity { duration: 160ms; easing: ease-out; }
                         }
                     }
                 ]
                 width: page.visible-width;
-                padding: 20px;
+                padding: 24px;
                 padding-top: 16px;
                 spacing: 16px;
                 alignment: start;
@@ -1231,7 +1264,18 @@ component Detail inherits Rectangle {
                             clicked => { root.pipeline-session(true); }
                         }
                     }
-                    for r in root.shaders.rows: ShaderLine { check: r; }
+                    if root.shaders.rows.length > 0: Reveal {
+                        Rectangle {
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            border-radius: Theme.r-card;
+                            clip: true;
+                            VerticalLayout {
+                                for r in root.shaders.rows: ShaderLine { check: r; }
+                            }
+                        }
+                    }
                 }
 
                 // Settings written to tessera.ini; the layer reads them at start.
@@ -1581,6 +1625,11 @@ component Detail inherits Rectangle {
                 // Files and identity.
                 if root.tab == 2: VerticalLayout {
                     spacing: 7px;
+                    HorizontalLayout {
+                        alignment: start;
+                        padding-bottom: 8px;
+                        Btn { icon: "\u{E838}"; text: "Open folder"; clicked => { root.open-folder(); } }
+                    }
                     InfoRow { label: "Layer"; value: root.game.status; }
                     InfoRow { label: "Store"; value: root.game.store; }
                     if root.game.engine != "": InfoRow { label: "Engine"; value: root.game.engine; }
@@ -1646,7 +1695,6 @@ export component MainWindow inherits Window {
     }
     init => { root.apply-theme(); }
     changed dark-theme => { root.apply-theme(); }
-    // Key art of the selected game.
     // S7: driver shader cache advice, empty when all is well.
     in property <string> driver-notice;
     callback refresh();
@@ -1687,225 +1735,158 @@ export component MainWindow inherits Window {
         if root.shader-api-index >= root.shader-api-count { root.shader-api-index = 0; }
     }
 
-    VerticalLayout {
+    // Messages pop up at the bottom for a few seconds, and stay while busy.
+    property <bool> toast-on;
+    changed status-text => {
+        root.toast-on = true;
+        toast-timer.running = false;
+        toast-timer.running = true;
+    }
+    toast-timer := Timer {
+        interval: 4s;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.toast-on = false;
+        }
+    }
+
+    HorizontalLayout {
+        // Sidebar: search, the games, the app's settings at the bottom.
         Rectangle {
-            height: 40px;
+            width: 280px;
             background: Theme.side;
-            HorizontalLayout {
-                padding-left: 8px;
-                alignment: start;
-                library-tab := Tab {
-                    width: 84px;
-                    text: "Library";
-                    active: !root.show-app-settings;
-                    clicked => { root.show-app-settings = false; }
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    SearchField { horizontal-stretch: 1; edited(t) => { root.filter-changed(t); } }
+                    Btn {
+                        flat: true;
+                        icon: "\u{E72C}";
+                        height: 34px;
+                        enabled: !root.busy;
+                        clicked => { root.refresh(); }
+                    }
                 }
-                app-settings-tab := Tab {
-                    width: 84px;
-                    text: "Settings";
-                    active: root.show-app-settings;
-                    clicked => { root.show-app-settings = true; }
+                list := Scroller {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    content-height: root.games.length * root.row-h;
+                    // The selection: a pill that springs to the chosen game.
+                    if root.selected >= 0: Rectangle {
+                        x: 0;
+                        y: root.selected * root.row-h;
+                        width: list.visible-width;
+                        height: root.row-h - 2px;
+                        border-radius: Theme.r-ctl;
+                        background: Theme.selection;
+                        opacity: root.show-app-settings ? 0 : 1;
+                        animate y { duration: 420ms; easing: cubic-bezier(0.3, 1.6, 0.5, 1); }
+                        animate opacity { duration: Theme.quick; easing: ease-out; }
+                    }
+                    for g[i] in root.games: GameItem {
+                        x: 0;
+                        y: i * root.row-h;
+                        width: list.visible-width;
+                        height: root.row-h - 2px;
+                        game: g;
+                        selected: i == root.selected && !root.show-app-settings;
+                        clicked => {
+                            root.show-app-settings = false;
+                            root.select(i);
+                        }
+                        hovered => { root.hover-game(i); }
+                    }
+                }
+                settings-row := Rectangle {
+                    height: root.row-h - 2px;
+                    border-radius: Theme.r-ctl;
+                    background: root.show-app-settings ? Theme.selection : settings-ta.has-hover ? Theme.hover : transparent;
+                    animate background { duration: Theme.quick; easing: ease-out; }
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        spacing: 10px;
+                        Icon {
+                            width: 24px;
+                            text: "\u{E713}";
+                            font-size: 15px;
+                            color: root.show-app-settings ? Theme.text : Theme.dim;
+                            transform-rotation: root.show-app-settings ? 90deg : 0deg;
+                            animate transform-rotation { duration: 520ms; easing: cubic-bezier(0.3, 1.6, 0.5, 1); }
+                        }
+                        Text {
+                            text: "Settings";
+                            color: root.show-app-settings ? Theme.text : Theme.dim;
+                            font-size: 14px;
+                            font-weight: root.show-app-settings ? 600 : 400;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    settings-ta := TouchArea { clicked => { root.show-app-settings = true; } }
                 }
             }
-            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
-            Rectangle {
-                x: root.show-app-settings ? app-settings-tab.x + 12px : library-tab.x + 12px;
-                y: parent.height - self.height;
-                width: (root.show-app-settings ? app-settings-tab.width : library-tab.width) - 24px;
-                height: 2px;
-                background: Theme.accent;
-                drop-shadow-blur: 8px;
-                drop-shadow-color: Theme.accent.with-alpha(0.8);
-                animate x { duration: 200ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
-            }
+            Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
         }
 
         Rectangle {
-            vertical-stretch: 1;
-            Rectangle {
+            horizontal-stretch: 1;
+            VerticalLayout {
                 visible: !root.show-app-settings;
-                width: parent.width;
-                height: parent.height;
-                VerticalLayout {
-                    // Commands for the library and the selected game.
-                    Rectangle {
-                        height: 42px;
-                        background: Theme.surface;
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            padding-top: 4px;
-                            padding-bottom: 4px;
-                            spacing: 2px;
-                            alignment: start;
-                            Btn { flat: true; icon: "\u{E72C}"; text: "Refresh"; enabled: !root.busy; clicked => { root.refresh(); } }
-                            ToolSep { }
-                            if !root.has-sel || !root.cur.installed: Btn {
-                                flat: !(root.has-sel && root.cur.can-install);
-                                primary: root.has-sel && root.cur.can-install;
-                                icon: "\u{E896}";
-                                text: "Install layer";
-                                enabled: root.has-sel && root.cur.can-install && !root.cur.blocked && !root.busy;
-                                clicked => { root.install(root.selected); }
-                            }
-                            if root.has-sel && root.cur.installed: Btn {
-                                flat: true;
-                                icon: "\u{E74D}";
-                                text: "Uninstall";
-                                enabled: !root.busy;
-                                clicked => { root.uninstall(root.selected); }
-                            }
-                            if root.has-sel && root.shader-api-count > 1: Stepper {
-                                width: 144px;
-                                model: root.cur.shader-apis;
-                                current-index <=> root.shader-api-index;
-                                enabled: !root.busy;
-                            }
-                            Btn {
-                                width: 224px;
-                                flat: true;
-                                icon: "\u{E945}";
-                                text: root.prepare-shaders ? "Prepare " + root.shader-api + " shaders"
-                                    : root.scan-shaders ? "Scan " + root.shader-api + " shaders"
-                                    : root.shader-api == "" ? "Prepare shaders" : root.shader-api + " warm-up unavailable";
-                                enabled: root.has-sel && (root.prepare-shaders || root.scan-shaders) && !root.busy;
-                                clicked => { root.warm-shaders(root.selected, root.shader-api); }
-                            }
-                            ToolSep { }
-                            Btn {
-                                flat: true;
-                                icon: "\u{E838}";
-                                text: "Open folder";
-                                enabled: root.has-sel;
-                                clicked => { root.open-folder(root.selected); }
-                            }
-                        }
-                        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
-                    }
-
-                    if root.driver-notice != "": VerticalLayout {
-                        padding: 8px;
-                        Banner { text: root.driver-notice; }
-                    }
-
+                if root.driver-notice != "": VerticalLayout {
+                    padding: 12px;
+                    padding-bottom: 0px;
+                    Banner { text: root.driver-notice; }
+                }
+                if root.has-sel: Detail {
+                    vertical-stretch: 1;
+                    game: root.cur;
+                    session: root.session;
+                    settings: root.settings;
+                    driver-limit: root.driver-limit;
+                    busy: root.busy;
+                    accepts-recording: root.shader-api == "D3D12" || root.shader-api == "Vulkan";
+                    recording-api: root.shader-api;
+                    shaders: root.shader-api == "D3D12" ? root.shader-states.d3d12
+                        : root.shader-api == "Vulkan" ? root.shader-states.vulkan
+                        : root.shader-api == "OpenGL" ? root.shader-states.opengl
+                        : root.shader-states.d3d11;
+                    shader-apis: root.cur.shader-apis;
+                    shader-api-index <=> root.shader-api-index;
+                    can-warm: root.prepare-shaders || root.scan-shaders;
+                    warm-label: root.prepare-shaders ? "Prepare " + root.shader-api + " shaders"
+                        : "Scan " + root.shader-api + " shaders";
+                    tab <=> root.tab;
+                    install => { root.install(root.selected); }
+                    uninstall => { root.uninstall(root.selected); }
+                    warm => { root.warm-shaders(root.selected, root.shader-api); }
+                    open-folder => { root.open-folder(root.selected); }
+                    reset-safe-mode => { root.reset-safe-mode(root.selected); }
+                    clear-shaders => { root.clear-shaders(root.selected); }
+                    import-recording => { root.import-recording(root.selected, root.shader-api); }
+                    pipeline-session(verify) => { root.pipeline-session(root.selected, root.shader-api, verify); }
+                    settings-changed(p, r, fl, rc, u, f, v) => { root.settings-changed(root.selected, p, r, fl, rc, u, f, v); }
+                    advanced-changed(key, value) => { root.advanced-changed(root.selected, key, value); }
+                    layer-api-changed(index) => { root.layer-api-changed(root.selected, index); }
+                    prepare-quality => { root.prepare-quality(root.selected); }
+                    driver-limit-changed(index) => { root.driver-limit-changed(root.selected, index); }
+                }
+                if !root.has-sel: VerticalLayout {
+                    vertical-stretch: 1;
+                    alignment: center;
+                    spacing: 16px;
                     HorizontalLayout {
-                        vertical-stretch: 1;
-                        // Game list.
-                        Rectangle {
-                            width: 300px;
-                            background: Theme.side;
-                            VerticalLayout {
-                                padding: 8px;
-                                spacing: 8px;
-                                SearchField { edited(t) => { root.filter-changed(t); } }
-                                list := Scroller {
-                                    vertical-stretch: 1;
-                                    content-width: self.visible-width;
-                                    content-height: root.games.length * root.row-h;
-                                    // The selection: a cursor that snaps to the chosen game, with a
-                                    // glowing edge and a light sweep across it, as in a game menu.
-                                    if root.selected >= 0: Rectangle {
-                                        property <int> at: root.selected;
-                                        property <bool> sweeping;
-                                        changed at => {
-                                            self.sweeping = true;
-                                            sweep.running = false;
-                                            sweep.running = true;
-                                        }
-                                        x: 0;
-                                        y: root.selected * root.row-h;
-                                        width: list.visible-width;
-                                        height: root.row-h - 2px;
-                                        border-radius: Theme.r-ctl;
-                                        background: Theme.selection;
-                                        clip: true;
-                                        animate y { duration: 160ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
-                                        sweep := Timer {
-                                            interval: 40ms;
-                                            running: false;
-                                            triggered => {
-                                                self.running = false;
-                                                parent.sweeping = false;
-                                            }
-                                        }
-                                        Rectangle {
-                                            width: 90px;
-                                            x: parent.width + 10px;
-                                            background: @linear-gradient(90deg, #ffffff00 0%, #ffffff1f 50%, #ffffff00 100%);
-                                            states [
-                                                start when parent.sweeping : {
-                                                    x: -100px;
-                                                    out { animate x { duration: 520ms; easing: cubic-bezier(0.4, 0, 0.2, 1); } }
-                                                }
-                                            ]
-                                        }
-                                        Rectangle {
-                                            x: 0;
-                                            width: 3px;
-                                            y: 7px;
-                                            height: parent.height - 14px;
-                                            border-radius: 1.5px;
-                                            background: Theme.accent;
-                                            drop-shadow-blur: 8px;
-                                            drop-shadow-color: Theme.accent;
-                                        }
-                                    }
-                                    for g[i] in root.games: GameItem {
-                                        x: 0;
-                                        y: i * root.row-h;
-                                        width: list.visible-width;
-                                        height: root.row-h - 2px;
-                                        game: g;
-                                        selected: i == root.selected;
-                                        clicked => { root.select(i); }
-                                        hovered => { root.hover-game(i); }
-                                    }
-                                }
-                            }
-                            Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
-                        }
-
-                        if root.has-sel: Detail {
-                            horizontal-stretch: 1;
-                            game: root.cur;
-                            session: root.session;
-                            settings: root.settings;
-                            driver-limit: root.driver-limit;
-                            busy: root.busy;
-                            accepts-recording: root.shader-api == "D3D12" || root.shader-api == "Vulkan";
-                            recording-api: root.shader-api;
-                            shaders: root.shader-api == "D3D12" ? root.shader-states.d3d12
-                                : root.shader-api == "Vulkan" ? root.shader-states.vulkan
-                                : root.shader-api == "OpenGL" ? root.shader-states.opengl
-                                : root.shader-states.d3d11;
-                            tab <=> root.tab;
-                            reset-safe-mode => { root.reset-safe-mode(root.selected); }
-                            clear-shaders => { root.clear-shaders(root.selected); }
-                            import-recording => { root.import-recording(root.selected, root.shader-api); }
-                            pipeline-session(verify) => { root.pipeline-session(root.selected, root.shader-api, verify); }
-                            settings-changed(p, r, fl, rc, u, f, v) => { root.settings-changed(root.selected, p, r, fl, rc, u, f, v); }
-                            advanced-changed(key, value) => { root.advanced-changed(root.selected, key, value); }
-                            layer-api-changed(index) => { root.layer-api-changed(root.selected, index); }
-                            prepare-quality => { root.prepare-quality(root.selected); }
-                            driver-limit-changed(index) => { root.driver-limit-changed(root.selected, index); }
-                        }
-                        if !root.has-sel: VerticalLayout {
-                            horizontal-stretch: 1;
-                            alignment: center;
-                            spacing: 16px;
-                            HorizontalLayout {
-                                alignment: center;
-                                Mark { tile: 12px; busy: root.busy; }
-                            }
-                            Text {
-                                text: root.busy ? "Looking for games…" : "Select a game from the list.";
-                                color: Theme.dim;
-                                font-size: 15px;
-                                horizontal-alignment: center;
-                            }
-                        }
+                        alignment: center;
+                        Mark { tile: 12px; busy: root.busy; }
                     }
-
+                    Text {
+                        text: root.busy ? "Looking for games…" : "Select a game from the list.";
+                        color: Theme.dim;
+                        font-size: 15px;
+                        horizontal-alignment: center;
+                    }
                 }
             }
             if root.show-app-settings: AppSettings {
@@ -1922,41 +1903,51 @@ export component MainWindow inherits Window {
                 add-folder(library) => { root.add-folder(library); }
                 remove-folder(source, index) => { root.remove-folder(source, index); }
             }
-        }
 
-        // Status bar.
-        Rectangle {
-            height: 30px;
-            background: Theme.side;
-            Rectangle { y: 0; height: 1px; background: Theme.line; }
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 8px;
-                if root.busy: VerticalLayout {
-                    alignment: center;
-                    Mark { tile: 3px; gap: 1.5px; busy: true; }
-                }
-                Text {
-                    text: root.status-text;
-                    color: Theme.dim;
-                    font-size: 13px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    horizontal-stretch: 1;
-                }
-                if root.shader-progress-active: HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-                    VerticalLayout {
-                        width: 156px;
+            // The message toast: pops up from the bottom edge with a bounce.
+            toast := Rectangle {
+                property <bool> shown: root.status-text != "" && (root.toast-on || root.busy || root.shader-progress-active);
+                width: min(toast-row.preferred-width, parent.width - 48px);
+                height: 40px;
+                x: (parent.width - self.width) / 2;
+                y: parent.height - (self.shown ? self.height + 18px : 0px);
+                opacity: self.shown ? 1 : 0;
+                border-radius: 20px;
+                background: Theme.raised;
+                border-width: 1px;
+                border-color: Theme.stroke;
+                drop-shadow-blur: 18px;
+                drop-shadow-offset-y: 4px;
+                drop-shadow-color: #00000059;
+                animate y { duration: 520ms; easing: cubic-bezier(0.3, 1.6, 0.5, 1); }
+                animate opacity { duration: 200ms; easing: ease-out; }
+                toast-row := HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 18px;
+                    spacing: 10px;
+                    if root.busy: VerticalLayout {
+                        alignment: center;
+                        Mark { tile: 3px; gap: 1.5px; busy: true; }
+                    }
+                    Text {
+                        text: root.status-text;
+                        color: Theme.text;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    if root.shader-progress-active: VerticalLayout {
+                        width: 120px;
                         alignment: center;
                         Rectangle {
                             background: Theme.track;
+                            border-radius: 2px;
                             clip: true;
                             height: 4px;
                             Rectangle {
                                 height: parent.height;
+                                border-radius: 2px;
                                 width: root.shader-progress < 0 ? parent.width / 3 : parent.width * root.shader-progress;
                                 x: root.shader-progress < 0
                                     ? (parent.width + self.width) * Math.mod(animation-tick() / 1100ms, 1) - self.width : 0px;
@@ -1964,14 +1955,11 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    Text {
-                        width: 88px;
-                        text: root.shader-progress >= 0 ? root.shader-progress-label : "";
+                    if root.shader-progress-active && root.shader-progress >= 0: Text {
+                        text: root.shader-progress-label;
                         color: Theme.dim;
                         font-size: 13px;
-                        horizontal-alignment: right;
                         vertical-alignment: center;
-                        overflow: elide;
                     }
                 }
             }
