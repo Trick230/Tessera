@@ -59,7 +59,7 @@ have a switch in the app. Everything below is **off by default**.
 | `mip_residency=1` | Tiled mip residency. Needs tiled resources tier 2. |
 | `rt_recycle=1` | Keeps released large render targets and hands them back on an identical create. |
 | `flip_model=1` | Flip presentation for blit-model swap chains in borderless windows. |
-| `present_cpu_sets=1` | Puts the presenting thread on performance cores (hybrid CPUs). |
+| `present_cpu_sets=0` | On by default: puts the presenting thread on performance cores (hybrid CPUs only; does nothing elsewhere). `0` turns it off. |
 | `texture_dedup=1` | Shares byte-identical immutable textures on the same device. The game gets the same object for each copy, so a game that stores its own data on a texture object (private data) or expects distinct pointers can misbehave. |
 | `stream_io=1` / `2` | Learn file reads / replay them as low-priority prefetch on the next launch. `stream_root` overrides the asset folder. |
 | `mip_prediction=1` | Learns which textures are bound together; with `stream_io`, prefetches matching file ranges. |
@@ -99,7 +99,7 @@ focus, the primary monitor).
   for 600 frames after repeated 100 ms fence timeouts (loading screens). On D3D11 the frame's commands are
   also flushed before the present waits for its target, so the GPU works during that wait. The fence is
   freed with its swap chain. Needs D3D11.4 (Windows 10 1703) for D3D11; `limiter_gpu=0` turns it off.
-- `limiter_reflex=1` (off by default; D3D11, D3D12 and Vulkan on NVIDIA, any limiter mode, also without `fps_limit`):
+- `limiter_reflex=1` (on by default, `0` turns it off; D3D11, D3D12 and Vulkan on NVIDIA, any limiter mode, also without `fps_limit`):
   for a game that does not use NVIDIA Reflex, the layer turns on the driver's Reflex low latency mode and boost
   (`NvAPI_D3D_SetSleepMode` on the game's device, through the game's NVAPI or the driver's `nvapi64.dll` from
   System32) and calls `NvAPI_D3D_Sleep` at each frame start, right after the present and before the limiter's
@@ -292,9 +292,9 @@ does the same on Vulkan, with the layer copied next to it as `vulkan-1.dll`.
 
 ## Streaming and texture previews
 
-These are D3D11 previews, off by default, in the app's Textures tab (performance cores in Settings).
+These are D3D11 previews, off by default, in the app's Textures tab; P4 (performance cores, in Settings) is on by default.
 
-- **P4** `present_cpu_sets=1` selects performance cores for the presenting thread on a hybrid CPU, unless
+- **P4** `present_cpu_sets=1` (default) selects performance cores for the presenting thread on a hybrid CPU, unless
   the game already set CPU sets.
 - **M8** `texture_dedup=1` verifies every pixel or compressed block (row padding excluded) before sharing.
   It covers single-slice BC and 8-bit RGBA/BGRA textures up to 2 MiB. The session counts eligible textures,
