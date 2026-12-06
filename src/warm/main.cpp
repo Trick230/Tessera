@@ -53,6 +53,32 @@
 #include "tessera/shader_store_format.h"
 
 namespace {
+// A D3D11 that is not the system one (DXVK, beside this exe when the game uses
+// it) compiles on worker threads of its own and keeps going after the last
+// create. Leaving then drops half-built pipelines, so wait while the process
+// still burns CPU: done after 1 s under 10% of a core, at most 10 minutes.
+void wait_for_background_compiles() {
+    wchar_t path[MAX_PATH], sys[MAX_PATH];
+    const HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll");
+    const UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+    if (!d3d11 || !n || n >= MAX_PATH || !GetModuleFileNameW(d3d11, path, MAX_PATH)) return;
+    if (_wcsnicmp(path, sys, n) == 0 && path[n] == L'\\') return;
+    const auto cpu = [] {
+        FILETIME created, exited, kernel, user;
+        GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+        const auto u64 = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+        return u64(kernel) + u64(user);  // 100 ns units
+    };
+    const ULONGLONG start = GetTickCount64();
+    uint64_t last = cpu();
+    for (int quiet = 0; quiet < 5 && GetTickCount64() - start < 600000;) {
+        Sleep(200);
+        const uint64_t now = cpu();
+        quiet = now - last < 200000 ? quiet + 1 : 0;  // under 20 ms of CPU in 200 ms
+        last = now;
+    }
+}
+
 struct Shader {
     uint64_t hash;
     uint16_t stage, flags;
@@ -1010,6 +1036,7 @@ int run(Device& w, const std::wstring& base, const std::vector<Shader>& shaders,
         ++*(result[0] == 'f' ? &now_failed : result[0] == 's' ? &now_skipped : &now_ok);
     }
     w.finish();
+    wait_for_background_compiles();
     if (progress) report_progress();
     fclose(log.f);
     printf("stored %zu, compiled now %u, failed now %u, skipped now %u, total ok %u failed %u, %llu ms\n",
