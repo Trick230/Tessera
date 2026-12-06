@@ -237,7 +237,7 @@ garbage collection, game logic spikes, DRM, the CPU side of traversal.
 Test games: a VRAM-heavy D3D11 game (phases 0–5) — FF7 Remake forced to D3D11 with `-dx11` so far;
 FF7 Remake (D3D12) in phase 6.
 
-### Status (2026-12-04)
+### Status (2026-12-06)
 
 Phases 0-5 were built side by side in D3D11 (the author asked to start the optimizations before the
 phase 0 gate was formally closed), with pipeline recording for D3D12 and Vulkan added after. Everything
@@ -272,7 +272,7 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   D3D12 verified on WARP in the smoke test; whether inferred state hits the driver cache needs a game test.
 - Phase 3 (off by default): M3/M4/M5/M10 mip residency (tiled tier 2 only), M11 working-set meter (on),
   C3, deferred contexts, device replacement takeover, opt-in feature level 11_1 (`d3d11_prefer_11_1`).
-- Phase 4 (off by default): P4, M8 immutable dedup, I1-I3 file-range learning and prefetch with material
+- Phase 4 (off by default, except P4 since 2026-12-06): P4, M8 immutable dedup, I1-I3 file-range learning and prefetch with material
   association, M7 co-occurrence prediction, I4-I5 split uploads throttled by a GPU fence.
 - Phase 5 (off by default): M6 DXBC mip feedback (offline instrumentation, one sampled draw per 60
   frames); M9 BC7/BC6H recompression checked with FLIP (`tessera_texcomp.exe`, DirectXTex DirectCompute
@@ -280,6 +280,19 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   shaders are built by `tessera_hlsl_header` (output byte-identical to fxc 10.0.26100).
 - Extra: R1 render target reuse, U1 Unreal cvars (+ test variants), SLOW_CREATE records,
   `tools/global_test.ps1` A/B harness.
+- D3D12 pregame warm-up speed (2026-12-05): shader pairing at startup 12.5 -> 2.5 s; the warm-up process
+  opts out of EcoQoS (a window-less process is otherwise kept on the E-cores of a hybrid CPU) and uses every
+  thread at below-normal priority: 78-108 -> 155-183 pipelines/s (i7-13700F, RTX 4060).
+- Anti-cheat games (2026-12-05/06): never the layer; the app finds Epic games and reads the API from the
+  game's own log when the executable is encrypted. Unreal IoStore table version 10, and Oodle borrowed from
+  another installed game: a large Epic Unreal game scans 349,244 shaders without its AES key. On NVIDIA the
+  Settings tab writes a driver-profile limiter (Max Frame Rate at a divisor of the refresh, V-Sync on, low
+  latency on; restored on Off) with the game closed.
+- App (2026-12-06): one window with the game list, a header (state, API, engine, store, actions) and
+  Session / Shaders / Settings / Textures / Files tabs; messages as a toast; short scale "pop" motion.
+  A game offering D3D12 and D3D11 gets the D3D12 layer (`dxgi.dll`) and D3D12 first for shader preparation;
+  installed layers keep their DLL. Defaults on: P4 (hybrid CPUs only), `limiter_vblank`, `limiter_reflex`
+  (P5 already was). The FPS limit lists the whole divisors of the current refresh rate (from 30) plus Auto.
 
 **Frame limiter (P1, all APIs):**
 - Low-latency mode (`limiter_mode=1`, default). Synthetic bench (`--limiter-bench`, noisy load with
@@ -292,8 +305,18 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   Same bench numbers on all three APIs (mean ~10.9 ms, p99 16.4 ms, 0 misses). Proxy exports checked
   against Windows builds 20348 and 26100 (none missing; the Vulkan list equals the Khronos loader's
   `vulkan-1.def`); exports a build lacks fail with an error code (x86 too, where the stack size is known).
-- Also (all off by default, simulated): GPU-completion hold when GPU-bound, fractional and automatic
-  VRR caps, TPAUSE/MWAITX spin, vblank lock on fixed-refresh displays, RTSS OSD numbers, and the game
+- Measured in FF7R (D3D11, 60 FPS at 240 Hz, PresentMon, frames with animation error over 2 ms): old
+  limiter 25%, the game's own cap 30%, RTSS 3.6%, Tessera locked to the blanks (tear line -2 ms) 2.1%, with
+  present-to-display p50/p99 1.92/2.89 ms (RTSS 2.17/5.19). Frame start to screen: mode 0 18.5/18.6 ms,
+  mode 1 16.8/21.3 ms with 4.4% off cadence, so mode 0 suits GPU-heavy games. Mode 0 flushes before it
+  waits; the vblank lock works at whole fractions of the refresh and in borderless windows (no frame
+  statistics: fractions only), scan line sync retries 10 s after frames were late, and the driver's forced
+  V-Sync is read from its profile (NVIDIA DRS). The on-screen line matches PresentMon's GPU end within 0.1 ms.
+- Defaults (2026-12-06): `limiter_gpu` (GPU-completion hold), `limiter_vblank` and `limiter_reflex` on. The
+  hold stays on while injected Reflex sleeps: in the GPU-bound bench Reflex alone left about a second of
+  frames queued, with the hold 27 ms. NVAPI is pinned once the game resolves it (a game freeing it left
+  Reflex calling an unloaded module: access violation in the smoke test).
+- Also (off by default, simulated): fractional and automatic VRR caps, TPAUSE/MWAITX spin, RTSS OSD numbers, and the game
   thread's frame start held through its latency SDK (`limiter_game_sleep`: Reflex on D3D11/D3D12/Vulkan,
   Anti-Lag 2, XeLL; without a sleep call, their simulation-start markers; without either, FSR 3.1 frame generation's prepare dispatch) with frame generation pairing: each
   game frame's target follows the group its presents actually land in (generator on its own present thread,
@@ -301,7 +324,7 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   each group at once, 3x at 180: 30.5 -> 33.3 ms, missed intervals 8.7 -> 6.2%). Scan line sync on fixed-refresh displays without
   V-Sync (`limiter_vblank` with tearing presents; simulator: tear in the picture 96% -> 4.5% at 60 Hz, 1.9% at 144 Hz,
   same latency) and injected NVIDIA Reflex low latency mode + boost for games without it (`limiter_reflex`,
-  unmeasured). Vulkan gets both (2026-12-03, untested on a GPU): the vblank lock through present wait and
+  unmeasured in games). Vulkan gets both (2026-12-03, untested on a GPU): the vblank lock through present wait and
   Reflex through `VK_NV_low_latency2`, both added at device creation.
 - Compared by reading Special K, LatencyFleX, DXVK, gamescope, MangoHud and the AMD Anti-Lag 2 SDK
   (RTSS, NVIDIA, AMD and Intel limiters by their documentation). Tessera's edge today: p90 work
@@ -352,12 +375,13 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
    Unreal `.upipelinecache` (S2) and Unity variant collections. Still unbuilt without a recording: OpenGL
    (GLSL) and D3D9 warm-up, Vulkan ray tracing. A Godot game with baked shaders and one with an encrypted
    pack.
-1. Limiter: measure on real games (PresentMon head-to-head against RTSS, the NVIDIA limiter, Steam and
-   Special K; `limiter_game_sleep` with Reflex, Anti-Lag 2, XeLL, their markers and with frame generation) before any
-   default changes; the FSR 3.1 frame generation hold (at its prepare dispatch, before the frame's command
-   list is submitted, possibly on a render thread) is unmeasured. Also unmeasured on hardware: scan line sync
-   (where the tear lands: `limiter_tearline_us`) and `limiter_reflex` (RTX 4060) against RTSS's S-Sync and
-   Reflex limiter. D5's on-screen line against PresentMon's display times (one elevated minute).
+1. Limiter: check the new defaults in FF7R (`limiter_reflex` and `limiter_vblank` on, mode 0 after the
+   flush change), then on more games and against the NVIDIA limiter, Steam and Special K;
+   `limiter_game_sleep` with Reflex, Anti-Lag 2, XeLL, their markers and with frame generation; the FSR 3.1
+   frame generation hold is unmeasured. Unmeasured too: the vblank lock on a VRR display with a divisor cap,
+   P4 on a hybrid CPU, the NVIDIA driver-profile limiter for anti-cheat games (and whether it should use the
+   global or the game profile, and the right adapter on hybrid-GPU laptops). The app reads the refresh rate
+   as a whole number (59.94 Hz -> 59), so fractional displays get no exact divisor yet.
 2. U1 A/B in FF7R: base `ue_streaming` vs `ue_drs_off` vs `ue_rt_grow` (2 rounds), then `ue_pool_vram`,
    `ue_shaders_on_load`, `ue_load_limits`. Then decide whether `ue_streaming` and R1 become defaults for
    Unreal games (both measured as gains).
@@ -367,8 +391,8 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
    compilation stutters (frame times, not only cache hits).
 5. Phases 3-5 need an eligible game: tier 2, `IMMUTABLE` textures, real memory pressure (or
    `d3d11_prefer_11_1` in FF7R). Find why active route shaders get no mip sample before adding opcodes.
-6. Phase 4: A/B on a route with reproducible traversal stutter; check prefetch arrives before demand. P4
-   needs a hybrid CPU. Dedup for `DEFAULT` textures would need independent identities (copy-on-write).
+6. Phase 4: A/B on a route with reproducible traversal stutter; check prefetch arrives before demand.
+   Dedup for `DEFAULT` textures would need independent identities (copy-on-write).
 7. Phase 6, native D3D12 layer: proxy and installer with correct device/queue/Present/Agility handling;
    PSO and root signature capture and replay; then residency, C8 back-off, DXIL feedback and prediction.
 8. Smaller open items: a game test of the dxgi/vulkan proxies on each API; ARM64 hosts and moving a build
