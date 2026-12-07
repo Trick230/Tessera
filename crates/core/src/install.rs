@@ -273,6 +273,9 @@ pub struct AdvancedSettings {
     pub osd_corner: u32,
     pub d3d11_call_diagnostics: bool,
     pub present_cpu_sets: bool,
+    /// P7 virtual frame clock and P8 core partition (off by default).
+    pub console_clock: bool,
+    pub core_partition: bool,
     pub mip_residency: bool,
     pub mip_prediction: bool,
     pub mip_streaming: bool,
@@ -297,6 +300,8 @@ impl Default for AdvancedSettings {
             osd_corner: 0,
             d3d11_call_diagnostics: false,
             present_cpu_sets: true,
+            console_clock: false,
+            core_partition: false,
             mip_residency: false,
             mip_prediction: false,
             mip_streaming: false,
@@ -335,6 +340,8 @@ pub fn advanced_settings(dir: &Path) -> AdvancedSettings {
             "osd_corner" => out.osd_corner = value.min(3),
             "d3d11_call_diagnostics" => out.d3d11_call_diagnostics = value != 0,
             "present_cpu_sets" => out.present_cpu_sets = value != 0,
+            "console_clock" => out.console_clock = value != 0,
+            "core_partition" => out.core_partition = value != 0,
             "mip_residency" => out.mip_residency = value != 0,
             "mip_prediction" => out.mip_prediction = value != 0,
             "mip_streaming" => out.mip_streaming = value != 0,
@@ -378,7 +385,7 @@ pub fn save_advanced_setting(dir: &Path, key: &str, value: u32, stream_levels: O
         "limiter_gpu" | "limiter_vblank" | "limiter_game_sleep" | "limiter_reflex" | "osd" => 1,
         "osd_corner" => 3,
         "stream_io" | "texture_quality" => 2,
-        "present_cpu_sets" | "mip_residency" | "mip_prediction" | "mip_streaming" |
+        "present_cpu_sets" | "console_clock" | "core_partition" | "mip_residency" | "mip_prediction" | "mip_streaming" |
         "texture_dedup" | "mip_feedback" | "d3d11_call_diagnostics" => 1,
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown setting")),
     };

@@ -72,6 +72,8 @@ impl Facts {
             osd_corner: current.osd_corner as i32,
             d3d11_call_diagnostics: current.d3d11_call_diagnostics,
             present_cpu_sets: current.present_cpu_sets,
+            console_clock: current.console_clock,
+            core_partition: current.core_partition,
             hybrid: self.hybrid,
             mip_residency: current.mip_residency,
             mip_prediction: current.mip_prediction,
