@@ -90,6 +90,10 @@ focus, the primary monitor).
 
 - `limiter_mode=0` (default, "Before present") waits just before the present: the most even pace, up to one
   interval of added latency. The frame's commands are flushed before the wait, so the GPU works during it.
+  It trades latency for cadence, as a console does: with `limiter_vblank` locked to 2-4 refreshes a frame
+  (D3D11/D3D12, presents shown at a blank), each frame is presented with that sync interval from the start, so
+  the display's queue absorbs a GPU finishing early or late, and one frame may wait in the V-Sync queue before
+  a drain repeats a frame (see `limiter_vblank`).
 - `limiter_mode=1` ("Low latency") holds the start of each frame for the time its work is predicted not to need
   (p90 of the last 32 frames plus an adaptive margin of at most 1/16 of the interval), then aligns the present to the cadence, so input is
   sampled shortly before the frame is shown. A late frame (stutter) is presented at once and the cadence
@@ -138,9 +142,14 @@ focus, the primary monitor).
   and each present lands a lead before a blank (`limiter_vblank_lead_us`, default
   2000, then adapted: +0.5 ms after a missed blank, -0.1 ms per 120 clean frames, 0.5 ms to 3/4 of a refresh),
   so a frame neither waits most of a refresh in the queue nor misses its blank. A GPU tail after the present
-  longer than the widest lead (three drains there in a row) ends the lock until the timing restarts. A missed blank leaves the
+  longer than the widest lead (three drains there in a row) ends the lock until the timing restarts; in D3D11/D3D12
+  at 2-4 refreshes a frame the layer instead presents with that sync interval (dropping ALLOW_TEARING and
+  RESTART), so each frame holds its refreshes and the queue absorbs the tail, at about a frame of latency
+  (`limiter: presenting with sync interval N`; mode 1 tries without it again after 60 s, mode 0 holds from the
+  start with the widest lead). Skate 3 recomp at 80 FPS on 240 Hz: frames off the 12.5 ms cadence 47% -> 2.2%,
+  frames with an animation error over 2 ms 49% -> 10%, latency p50 18.7 -> 26.4 ms. A missed blank leaves the
   V-Sync queue a refresh behind for good; seen through the swap chain's frame statistics, the next present
-  waits one more refresh so the queue drains. Without frame statistics (blit model windowed, borderless flip windows) a missed blank cannot be seen: a cap at the refresh rate does not lock, a whole fraction of it locks with the lead fixed (a miss costs that one frame only). Vulkan has no frame statistics: the
+  waits one more refresh so the queue drains (mode 1 at any frame waiting; mode 0 lets one wait). Without frame statistics (blit model windowed, borderless flip windows) a missed blank cannot be seen: a cap at the refresh rate does not lock, a whole fraction of it locks with the lead fixed (a miss costs that one frame only). Vulkan has no frame statistics: the
   layer adds `VK_KHR_present_id` + `VK_KHR_present_wait` at device creation (Vulkan 1.1 instance, device that
   offers both, game not turning them off), numbers the paced chain's presents (only reads the game's ids when
   the game enables `VK_KHR_present_id` itself) and counts the ones not yet on
