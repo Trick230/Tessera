@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Driver probe (--first-use): where does the GPU pay for a texture created
+// with initial data? Textures are created on a worker thread (as an engine's
+// streaming does), then used by draws on the immediate context; GPU time per
+// frame from timestamp queries. A first-use frame far above the frames after it
+// means the driver uploads at first use, not at creation. Variants:
+//   at-use     all textures first used in one frame
+//   pretouch   each texture touched earlier (a 1x1 copy out of its smallest
+//              mip, a few per frame), then the same use frame
+//   immediate  created on the immediate context's thread instead of a worker
+// Run it without the layer (the probe measures the driver).
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <windows.h>
+#include <wrl/client.h>
+
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+constexpr int kSize = 2048;
+constexpr int kMips = 12;  // 2048 .. 1
+
+struct Probe {
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11Texture2D> rt;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11SamplerState> sampler;
+    ComPtr<ID3D11Texture2D> scratch;  // 1x1 copy target for touches
+    ComPtr<ID3D11Query> disjoint, t0, t1;
+};
+
+const char kSrc[] =
+    "Texture2D t : register(t0); SamplerState s : register(s0);\n"
+    "float4 vs(uint id : SV_VertexID) : SV_Position {\n"
+    "  float2 p = float2((id << 1) & 2, id & 2); return float4(p * float2(2, -2) + float2(-1, 1), 0, 1); }\n"
+    // Mip 0 sampled across the small target: every texel row of the top mip is read.
+    "float4 ps(float4 pos : SV_Position) : SV_Target { return t.SampleLevel(s, pos.xy / 64.0, 0); }\n";
+
+bool setup(Probe& p) {
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+                                 &p.dev, nullptr, &p.ctx)))
+        return false;
+    ComPtr<ID3DBlob> vb, pb;
+    if (FAILED(D3DCompile(kSrc, sizeof kSrc - 1, "first_use", nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vb, nullptr)) ||
+        FAILED(D3DCompile(kSrc, sizeof kSrc - 1, "first_use", nullptr, nullptr, "ps", "ps_5_0", 0, 0, &pb, nullptr)) ||
+        FAILED(p.dev->CreateVertexShader(vb->GetBufferPointer(), vb->GetBufferSize(), nullptr, &p.vs)) ||
+        FAILED(p.dev->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, &p.ps)))
+        return false;
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = d.Height = 64;
+    d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(p.dev->CreateTexture2D(&d, nullptr, &p.rt)) ||
+        FAILED(p.dev->CreateRenderTargetView(p.rt.Get(), nullptr, &p.rtv)))
+        return false;
+    d.Width = d.Height = 4;  // BC blocks: 4x4 minimum
+    d.Format = DXGI_FORMAT_BC7_UNORM;
+    d.BindFlags = 0;
+    if (FAILED(p.dev->CreateTexture2D(&d, nullptr, &p.scratch))) return false;
+    D3D11_SAMPLER_DESC s = {};
+    s.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    s.AddressU = s.AddressV = s.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    s.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(p.dev->CreateSamplerState(&s, &p.sampler))) return false;
+    D3D11_QUERY_DESC q = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+    if (FAILED(p.dev->CreateQuery(&q, &p.disjoint))) return false;
+    q.Query = D3D11_QUERY_TIMESTAMP;
+    return SUCCEEDED(p.dev->CreateQuery(&q, &p.t0)) && SUCCEEDED(p.dev->CreateQuery(&q, &p.t1));
+}
+
+struct Batch {
+    std::vector<ComPtr<ID3D11Texture2D>> tex;
+    std::vector<ComPtr<ID3D11ShaderResourceView>> srv;
+};
+
+// BC7 2048^2 with a full mip chain and initial data (~5.6 MB each).
+bool create(ID3D11Device* dev, int count, Batch& b) {
+    static std::vector<unsigned char> data;
+    const size_t top = static_cast<size_t>(kSize / 4) * (kSize / 4) * 16;
+    if (data.size() < top) {
+        data.resize(top);
+        for (size_t i = 0; i < top; ++i) data[i] = static_cast<unsigned char>(i * 2654435761u >> 13);
+    }
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = d.Height = kSize;
+    d.MipLevels = kMips;
+    d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_BC7_UNORM;
+    d.SampleDesc.Count = 1;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init[kMips];
+    for (int m = 0; m < kMips; ++m) {
+        const int w = (kSize >> m) < 4 ? 4 : kSize >> m;
+        init[m] = {data.data(), static_cast<UINT>(w / 4 * 16), 0};
+    }
+    for (int i = 0; i < count; ++i) {
+        ComPtr<ID3D11Texture2D> t;
+        ComPtr<ID3D11ShaderResourceView> v;
+        if (FAILED(dev->CreateTexture2D(&d, init, &t)) || FAILED(dev->CreateShaderResourceView(t.Get(), nullptr, &v)))
+            return false;
+        b.tex.push_back(t);
+        b.srv.push_back(v);
+    }
+    return true;
+}
+
+struct WorkerArgs {
+    ID3D11Device* dev;
+    int count;
+    Batch* batch;
+    bool ok;
+};
+DWORD WINAPI worker_main(void* p) {
+    auto* a = static_cast<WorkerArgs*>(p);
+    a->ok = create(a->dev, a->count, *a->batch);
+    return 0;
+}
+
+// One "frame": draws sampling `use` (all of them), touches `touch`; GPU ms.
+double frame(Probe& p, const Batch& b, int use_from, int use_to, int touch_from, int touch_to) {
+    p.ctx->Begin(p.disjoint.Get());
+    p.ctx->End(p.t0.Get());
+    for (int i = touch_from; i < touch_to; ++i) {
+        // 4x4 block of the smallest mip (one BC7 block) into the scratch texture.
+        D3D11_BOX box = {0, 0, 0, 4, 4, 1};
+        p.ctx->CopySubresourceRegion(p.scratch.Get(), 0, 0, 0, 0, b.tex[i].Get(), kMips - 1, &box);
+    }
+    if (use_to > use_from) {
+        const float clear[4] = {};
+        p.ctx->ClearRenderTargetView(p.rtv.Get(), clear);
+        p.ctx->OMSetRenderTargets(1, p.rtv.GetAddressOf(), nullptr);
+        D3D11_VIEWPORT vp = {0, 0, 64, 64, 0, 1};
+        p.ctx->RSSetViewports(1, &vp);
+        p.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        p.ctx->VSSetShader(p.vs.Get(), nullptr, 0);
+        p.ctx->PSSetShader(p.ps.Get(), nullptr, 0);
+        p.ctx->PSSetSamplers(0, 1, p.sampler.GetAddressOf());
+        for (int i = use_from; i < use_to; ++i) {
+            p.ctx->PSSetShaderResources(0, 1, b.srv[i].GetAddressOf());
+            p.ctx->Draw(3, 0);
+        }
+    }
+    p.ctx->End(p.t1.Get());
+    p.ctx->End(p.disjoint.Get());
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj = {};
+    UINT64 a = 0, c = 0;
+    while (p.ctx->GetData(p.disjoint.Get(), &dj, sizeof dj, 0) != S_OK) Sleep(0);
+    while (p.ctx->GetData(p.t0.Get(), &a, sizeof a, 0) != S_OK) Sleep(0);
+    while (p.ctx->GetData(p.t1.Get(), &c, sizeof c, 0) != S_OK) Sleep(0);
+    return dj.Disjoint || !dj.Frequency ? -1.0 : static_cast<double>(c - a) * 1000.0 / static_cast<double>(dj.Frequency);
+}
+
+double now_ms() {
+    LARGE_INTEGER f, t;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return static_cast<double>(t.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart);
+}
+}  // namespace
+
+int first_use_probe(const wchar_t* variant, int count) {
+    Probe p;
+    if (!setup(p)) {
+        std::puts("FAIL first-use: device or shaders");
+        return 1;
+    }
+    Batch b;
+    const bool immediate = wcscmp(variant, L"immediate") == 0;
+    const bool pretouch = wcscmp(variant, L"pretouch") == 0;
+    const double c0 = now_ms();
+    if (immediate) {
+        if (!create(p.dev.Get(), count, b)) return std::puts("FAIL first-use: create"), 1;
+    } else {
+        WorkerArgs a = {p.dev.Get(), count, &b, false};
+        const HANDLE th = CreateThread(nullptr, 0, worker_main, &a, 0, nullptr);
+        if (!th) return 1;
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+        if (!a.ok) return std::puts("FAIL first-use: create"), 1;
+    }
+    const double created = now_ms() - c0;
+    Sleep(200);  // let driver threads settle
+    std::printf("first-use %ls: %d textures (%.0f MB), created in %.1f ms\n", variant, count,
+                count * 5.59, created);
+    // An idle frame as the baseline.
+    std::printf("  idle frame            gpu %7.2f ms\n", frame(p, b, 0, 0, 0, 0));
+    if (pretouch) {
+        constexpr int kPerFrame = 4;
+        for (int i = 0; i < count; i += kPerFrame) {
+            const double t = now_ms();
+            const double g = frame(p, b, 0, 0, i, i + kPerFrame < count ? i + kPerFrame : count);
+            std::printf("  touch %2d..%2d          gpu %7.2f ms  cpu %6.2f ms\n", i, i + kPerFrame - 1, g, now_ms() - t);
+        }
+    }
+    for (int f = 0; f < 4; ++f) {
+        const double t = now_ms();
+        const double g = frame(p, b, 0, count, 0, 0);
+        std::printf("  use all, frame %d      gpu %7.2f ms  cpu %6.2f ms\n", f + 1, g, now_ms() - t);
+    }
+    return 0;
+}
