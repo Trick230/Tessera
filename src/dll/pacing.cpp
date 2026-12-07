@@ -630,7 +630,12 @@ uint32_t pace_snap_any(const void* chain, const VkPacing* vk) {
     const int64_t interval = g_qpc_freq * 1000 / rate;  // rate in mHz
     const int64_t n = std::max<int64_t>(1, (interval + per / 2) / per);
     const bool tearing = vk && vk->tearing && g_window_covers.load(std::memory_order_relaxed);
-    const int64_t off = (tearing ? config().limiter_tearline_us : -config().limiter_vblank_lead_us) * g_qpc_freq / 1000000;
+    // A V-Sync present shows at the first blank after the GPU finished the
+    // frame: the widest lead (3/4 of a refresh, as the limiter's) leaves the GPU
+    // the most time; a frame it misses shows a refresh late and the next one
+    // early (4 + 2 refreshes instead of 3 + 3).
+    const int64_t off = tearing ? config().limiter_tearline_us * g_qpc_freq / 1000000
+                                : -std::max<int64_t>(config().limiter_vblank_lead_us * g_qpc_freq / 1000000, per * 3 / 4);
     // The first grid point at or after now.
     int64_t t = vt + off;
     t += ((now - t) / per) * per;
