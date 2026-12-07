@@ -28,6 +28,7 @@
 #include "stream_io.h"
 #include "texture_quality.h"
 #include "workset.h"
+#include "host.h"
 
 namespace tessera {
 namespace {
@@ -63,6 +64,27 @@ wchar_t g_exe_path[MAX_PATH];
 const wchar_t* g_exe_name = L"unknown.exe";
 wchar_t g_dir[MAX_PATH];
 wchar_t g_safe_path[MAX_PATH];
+
+// Host and satellite (host.h).
+const HostApi* g_host = nullptr;          // satellite: the host's API
+std::atomic<bool> g_handed_off{false};  // host: the satellite paces
+
+// The Tessera layer DXVK sits behind: d3d11.dll, else dxgi.dll (export lookup only).
+using PFN_TesseraHost = const HostApi*(*)();
+PFN_TesseraHost host_entry() {
+    for (const wchar_t* name : {L"d3d11.dll", L"dxgi.dll"}) {
+        const HMODULE m = GetModuleHandleW(name);
+        if (!m) continue;
+        if (const auto fn = reinterpret_cast<PFN_TesseraHost>(GetProcAddress(m, "TesseraHost"))) return fn;
+    }
+    return nullptr;
+}
+
+[[maybe_unused]] const HostApi* find_host() {
+    const PFN_TesseraHost fn = host_entry();
+    const HostApi* h = fn ? fn() : nullptr;
+    return h && h->size == sizeof(HostApi) && h->version == kHostApiVersion ? h : nullptr;
+}
 
 void make_dir(const wchar_t* fmt, const wchar_t* a = L"") {
     wchar_t p[MAX_PATH];
@@ -244,6 +266,22 @@ BOOL CALLBACK init_once(PINIT_ONCE, void*, void**) {
     QueryPerformanceFrequency(&g_freq);
     GetModuleFileNameW(nullptr, g_exe_path, MAX_PATH);
     if (const wchar_t* s = wcsrchr(g_exe_path, L'\\')) g_exe_name = s + 1;
+#ifdef TESSERA_PROXY_VULKAN
+    // Satellite: the host owns the log, safe mode, process tweaks, streaming
+    // and the session file; we only read the ini and send records over.
+    // A host whose session is off (safe mode, setup failure) or of another
+    // build: stay off too, never a second session on the same counter and log.
+    if (host_entry()) {
+        const HostApi* h = find_host();
+        if (!h) return TRUE;
+        g_host = h;
+        log_sink(h->log);
+        config_load();
+        logf("vulkan: satellite of the Tessera layer in this process");
+        g_enabled = true;
+        return TRUE;
+    }
+#endif
     if (!resolve_data_dir()) return TRUE;
 
     wchar_t p[MAX_PATH];
@@ -314,6 +352,12 @@ bool session_safe_mode() {
     return read_counter(path) >= kSafeModeCrashes;
 }
 
+bool session_handed_off() { return g_handed_off.load(std::memory_order_relaxed); }
+
+bool session_take_frames() { return !g_host || g_host->hand_off(); }
+
+bool session_host_loaded() { return host_entry() != nullptr; }
+
 bool session_data_path(const wchar_t* sub, const wchar_t* ext, wchar_t* out) {
     if (!g_started) return false;
     make_dir(L"%s\\%s", sub);
@@ -327,6 +371,10 @@ bool session_init() {
 }
 
 void session_push(TesseraRecord& r) {
+    if (g_host) {
+        g_host->push(&r);
+        return;
+    }
     const uint64_t i = g_head.fetch_add(1, std::memory_order_relaxed);
     Slot& s = g_ring[i & (kRing - 1)];
     // Claim the slot from its previous lap; if another producer still owns
@@ -345,8 +393,15 @@ uint64_t session_frame(uint32_t wait_us, uint32_t start_wait_us, uint32_t frame_
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     const int64_t prev = g_last_present.exchange(now.QuadPart, std::memory_order_relaxed);
+    if (g_handed_off.load(std::memory_order_relaxed)) {  // host: the satellite records the frames
+        workset_frame();
+        residency_frame();
+        return 0;
+    }
     const int64_t start = traced ? g_frame_start.exchange(0, std::memory_order_relaxed) : 0;
-    const uint64_t index = traced ? g_frame_index.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+    // Satellite: the host's sequence, so frames it recorded before the hand-off keep their indices.
+    const uint64_t index =
+        !traced ? 0 : g_host ? g_host->frame_index() : g_frame_index.fetch_add(1, std::memory_order_relaxed) + 1;
     TesseraRecord r = {};
     r.qpc = static_cast<uint64_t>(now.QuadPart);
     r.kind = TESSERA_REC_FRAME;
@@ -523,3 +578,36 @@ void session_shutdown() {
     write_counter(0);
 }
 }  // namespace tessera
+
+#ifndef TESSERA_PROXY_VULKAN
+namespace {
+void host_push(TesseraRecord* r) { tessera::session_push(*r); }
+// Only under DXVK: a Vulkan present elsewhere (an overlay, a second renderer)
+// must not take the limiter from the game's D3D11 swap chain.
+bool host_hand_off() {
+    static std::atomic<int> answer{0};  // 0 not asked, 1 agreed, 2 refused
+    int a = answer.load(std::memory_order_acquire);
+    if (!a) {
+        int expected = 0;
+        a = tessera::next_is_dxvk() ? 1 : 2;
+        if (answer.compare_exchange_strong(expected, a, std::memory_order_acq_rel)) {
+            if (a == 1) {
+                tessera::g_handed_off.store(true, std::memory_order_relaxed);
+                tessera::logf("vulkan layer paces the frames at DXVK's present: D3D11 limiter, OSD and frame records "
+                              "off%s", tessera::config().console_clock ? "; console clock (P7) idle" : "");
+            } else {
+                tessera::logf("vulkan layer in this process, but the next layer is not DXVK: the D3D11 limiter stays");
+            }
+        } else {
+            a = expected;
+        }
+    }
+    return a == 1;
+}
+uint64_t host_frame_index() { return tessera::g_frame_index.fetch_add(1, std::memory_order_relaxed) + 1; }
+const tessera::HostApi g_host_api = {sizeof(tessera::HostApi), tessera::kHostApiVersion, host_push, tessera::log_raw,
+                                     host_hand_off, host_frame_index};
+}  // namespace
+
+extern "C" const tessera::HostApi* TesseraHost() { return tessera::session_init() ? &g_host_api : nullptr; }
+#endif

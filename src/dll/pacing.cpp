@@ -18,6 +18,7 @@
 #include "nvapi.h"
 #include "osd.h"
 #include "session.h"
+#include "host.h"
 
 namespace tessera {
 namespace {
@@ -553,14 +554,14 @@ std::atomic<uint64_t> g_marker_ms{0};       // ... of the last marker standing i
 }  // namespace
 
 void pace_game_frame_start() {
-    if (!config().limiter_game_sleep) return;
+    if (!config().limiter_game_sleep || session_handed_off()) return;  // host.h: the satellite paces
     g_frame_start_ms.store(GetTickCount64(), std::memory_order_relaxed);
     const int rate = cap_mhz();
     if (rate > 0) limiter::game_frame_start(rate, config().limiter_mode);
 }
 
 void pace_marker_frame_start() {
-    if (!config().limiter_game_sleep) return;
+    if (!config().limiter_game_sleep || session_handed_off()) return;  // host.h: the satellite paces
     const uint64_t now = GetTickCount64();
     if (now - g_frame_start_ms.load(std::memory_order_relaxed) < 1000) return;
     g_marker_ms.store(now, std::memory_order_relaxed);
@@ -569,7 +570,7 @@ void pace_marker_frame_start() {
 }
 
 void pace_fg_prepare() {
-    if (!config().limiter_game_sleep) return;
+    if (!config().limiter_game_sleep || session_handed_off()) return;  // host.h: the satellite paces
     const uint64_t now = GetTickCount64();
     if (now - g_frame_start_ms.load(std::memory_order_relaxed) < 1000 ||
         now - g_marker_ms.load(std::memory_order_relaxed) < 1000)
