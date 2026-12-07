@@ -70,7 +70,7 @@ have a switch in the app. Everything below is **off by default**, except the two
 | `texture_quality=1` / `2` | Capture candidates for recompression / apply FLIP-approved replacements. |
 | `d3d11_prefer_11_1=1` | Requests D3D11 feature level 11_1 (some GPUs only report tiled tier 2 there), with the game's own request as fallback. |
 | `d3d11_call_diagnostics=1` | Records game calls to `Map`, `GetData`, `Flush[1]` and `UpdateSubresource[1]` taking at least 1 ms. |
-| `ue_streaming=1` | Unreal texture streaming profile: pool from the VRAM budget, 3 textures per frame. Set by the app when it installs the layer in a 64-bit Unreal game. |
+| `ue_streaming=1` | Unreal texture streaming profile: pool from the VRAM budget, at most 3 textures moved from CPU to GPU memory per frame (`r.Streaming.AmortizeCPUToGPUCopy=1` with `MaxNumTexturesToStreamPerFrame=3`; the cap alone is ignored by the engine). Set by the app when it installs the layer in a 64-bit Unreal game. |
 | `ue_drs_off`, `ue_rt_grow`, `ue_pool_vram`, `ue_shaders_on_load`, `ue_load_limits` | Unreal test variants under measurement. |
 
 Always on unless set to 0: `process` (timer resolution, EcoQoS off) and `workset` (working-set meter).

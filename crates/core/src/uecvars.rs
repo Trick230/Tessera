@@ -401,7 +401,9 @@ pub fn find_cvars(exe: &Path, names: &[&str]) -> std::io::Result<ScanResult> {
 /// with the size unknown, the pool is left to the game. `vram_mb`: the DXGI
 /// budget the game had, or the card's size.
 pub fn streaming_profile(vram_mb: u32) -> Vec<(&'static str, f64)> {
-    let mut v = vec![("r.Streaming.MaxNumTexturesToStreamPerFrame", 3.0)];
+    // The per-frame cap applies only with AmortizeCPUToGPUCopy on (UE4: "if set and
+    // MaxNumTexturesToStreamPerFrame > 0"); alone it is ignored.
+    let mut v = vec![("r.Streaming.AmortizeCPUToGPUCopy", 1.0), ("r.Streaming.MaxNumTexturesToStreamPerFrame", 3.0)];
     if vram_mb >= 6144 {
         v.push(("r.Streaming.PoolSize", if vram_mb >= 9216 { 5700.0 } else { 2850.0 }));
     }
@@ -634,8 +636,9 @@ mod tests {
         );
         assert_eq!(skipped, ["r.D (NoName)"]);
         assert!(ini_lines(id, &wanted[3..], &slots[3..]).0.is_empty());
-        assert_eq!(streaming_profile(8192).len(), 2);
-        assert_eq!(streaming_profile(0).len(), 1);
+        assert_eq!(streaming_profile(8192).len(), 3);
+        assert_eq!(streaming_profile(0)[0], ("r.Streaming.AmortizeCPUToGPUCopy", 1.0));
+        assert_eq!(streaming_profile(0).len(), 2);
     }
 
     /// Real executable, when installed (TESSERA_UE_EXE=<path>).
@@ -645,6 +648,7 @@ mod tests {
         let names = [
             "r.Streaming.PoolSize",
             "r.Streaming.MaxNumTexturesToStreamPerFrame",
+            "r.Streaming.AmortizeCPUToGPUCopy",
             "r.Streaming.Boost",
             "s.AsyncLoadingTimeLimit",
             "s.LevelStreamingActorsUpdateTimeLimit",
