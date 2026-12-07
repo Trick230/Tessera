@@ -51,13 +51,14 @@ the prebuilt Skia library it uses does.
 ## Per-game settings
 
 The app writes `tessera.ini` next to the game executable when it installs the layer, and most options
-have a switch in the app. Everything below is **off by default**.
+have a switch in the app. Everything below is **off by default**, except the two the app sets for Unreal games
+(`rt_recycle`, `ue_streaming`).
 
 | Key | What it does |
 |---|---|
 | `residency=1` | M2 residency priorities. Never enable on NVIDIA driver 621.14 (hangs or crashes the GPU). |
 | `mip_residency=1` | Tiled mip residency. Needs tiled resources tier 2. |
-| `rt_recycle=1` | Keeps released large render targets and hands them back on an identical create. |
+| `rt_recycle=1` | Keeps released large render targets and hands them back on an identical create. Set by the app when it installs the layer in an Unreal game. |
 | `flip_model=1` | Flip presentation for blit-model swap chains in borderless windows. |
 | `present_cpu_sets=0` | On by default: puts the presenting thread on performance cores (hybrid CPUs only; does nothing elsewhere). `0` turns it off. |
 | `texture_dedup=1` | Shares byte-identical immutable textures on the same device. The game gets the same object for each copy, so a game that stores its own data on a texture object (private data) or expects distinct pointers can misbehave. |
@@ -68,7 +69,7 @@ have a switch in the app. Everything below is **off by default**.
 | `texture_quality=1` / `2` | Capture candidates for recompression / apply FLIP-approved replacements. |
 | `d3d11_prefer_11_1=1` | Requests D3D11 feature level 11_1 (some GPUs only report tiled tier 2 there), with the game's own request as fallback. |
 | `d3d11_call_diagnostics=1` | Records game calls to `Map`, `GetData`, `Flush[1]` and `UpdateSubresource[1]` taking at least 1 ms. |
-| `ue_streaming=1` | Unreal texture streaming profile: pool from the VRAM budget, 3 textures per frame. |
+| `ue_streaming=1` | Unreal texture streaming profile: pool from the VRAM budget, 3 textures per frame. Set by the app when it installs the layer in a 64-bit Unreal game. |
 | `ue_drs_off`, `ue_rt_grow`, `ue_pool_vram`, `ue_shaders_on_load`, `ue_load_limits` | Unreal test variants under measurement. |
 
 Always on unless set to 0: `process` (timer resolution, EcoQoS off) and `workset` (working-set meter).
