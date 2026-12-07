@@ -118,6 +118,7 @@ struct Stats {
     int vblank_refreshes;  // refreshes per locked frame (0 not locked)
     bool vblank_hold;      // ... and the GPU tail needs each frame held that many blanks (sync interval)
     VblankWhy vblank_why;
+    uint32_t tear_deferred;  // late tearing presents moved to the next tear line, so far
 };
 Stats stats();
 

@@ -168,8 +168,10 @@ focus, the primary monitor).
   before it, near the bottom of the picture), so the tear sits in the blank or at an edge instead of wandering
   over the picture, with no V-Sync queue. In mode 1 with `limiter_gpu` the layer waits for the GPU to finish
   the frame before that point (a flip happens only once the frame is done) and counts the GPU time in the
-  frame's work, so the start hold leaves room for it. A frame not done by then is presented at once (one tear
-  in the picture). Frames that do not fit a refresh (over a quarter of 32 late) stop it for 10 s, then it is tried again (a
+  frame's work, so the start hold leaves room for it. A late frame, as a console's flip threshold: while the scan is
+  in the blank, the top ~15% or the bottom 5% of the picture it is presented at once (the tear at an edge); mid-picture it waits
+  for the next tear point, at most a refresh (logged as `late tears deferred` every 10 s; FF7R, 60 FPS at 240 Hz: frames off
+  the cadence 1.2% -> 0.4%, same latency). Frames that do not fit a refresh (over a quarter of 32 late) stop it for 10 s, then it is tried again (a
   load that passes does not end it for the session; a late frame only tears or waits a refresh). After a stutter the next targets go back to the refresh grid, so a few frames can be shorter than
   the interval (simulator, 60 Hz: 78 in 40 s, all after stutters). Simulator, 60 Hz, 1080p signal timing: frames with the tear in the picture 96% -> 4.5% at the
   same latency (11.9 ms) and 0.08% missed intervals; 144 Hz: 95% -> 1.9%. Where the tear lands depends on

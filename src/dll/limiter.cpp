@@ -169,6 +169,7 @@ std::atomic<int> g_vblank_lead{0};  // microseconds, the starting lead
 std::atomic<int> g_tearline{0};     // microseconds after the blank's start (scan line sync)
 bool g_vb_tear = false;             // the last target was for a tearing present
 int g_tear_n = 0, g_tear_late = 0;  // locked tearing presents in the window, and those late
+uint32_t g_tear_deferred = 0;        // late tearing presents moved to the next tear line (mid-picture)
 bool g_tear_off = false;            // frames do not fit a refresh: no scan line sync
 int64_t g_tear_off_at = 0;          // when it stopped: tried again after kTearRetry
 VblankWhy g_vb_why = VblankWhy::kUnknown;  // why the last target was or was not locked
@@ -630,7 +631,28 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
             // On the grid (early or within the spin overshoot): keep it, so
             // the cadence does not drift. Late: restart from this present,
             // never squeezing the next interval to catch up.
-            const bool on_grid = g_target && release - g_target <= us_to_qpc(200);
+            bool on_grid = g_target && release - g_target <= us_to_qpc(200);
+            // A late tearing present tears where the scan is now. As a
+            // console's flip threshold: near the top of the picture (the
+            // blank and the first ~10% of lines) or the last 5% it goes at
+            // once, the tear hidden at an edge; mid-picture it waits for the
+            // next tear line (at most a refresh later, no visible tear).
+            if (tear && g_vb_locked && g_target && !on_grid) {
+                int64_t vt = 0, per = 0;
+                if (vb->sample(vb->self, &vt, &per) && per > 0) {
+                    int64_t phase = (release - vt) % per;
+                    if (phase < 0) phase += per;
+                    if (phase > per * 15 / 100 && phase < per * 95 / 100) {
+                        const int64_t tl = std::clamp<int64_t>(us_to_qpc(g_tearline.load(std::memory_order_relaxed)),
+                                                               -per / 2, per / 2);
+                        int64_t at = vt + tl;
+                        while (at <= release) at += per;
+                        wait_until(at);
+                        release = qpc();
+                        ++g_tear_deferred;
+                    }
+                }
+            }
             // Scan line sync needs each frame done (CPU, then GPU) within a
             // refresh: over a quarter of 32 locked frames late, and it stops
             // until the timing restarts (each late one tears in the picture).
@@ -744,6 +766,7 @@ Stats stats() {
     s.gpu_bound = g_gpu_bound;
     s.vblank_locked = g_vb_locked;
     s.vblank_why = g_vb_why;
+    s.tear_deferred = g_tear_deferred;
     s.tearline = g_vb_locked && g_vb_tear;
     s.vblank_refreshes = g_vb_locked && g_vb_per > 0 ? static_cast<int>((g_vb_step + g_vb_per / 2) / g_vb_per) : 0;
     // Only while the display's statistics are read (direct flip, full screen):
