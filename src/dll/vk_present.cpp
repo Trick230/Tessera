@@ -1255,7 +1255,7 @@ static uint64_t vk_osd_draw(VkHandle queue, const VkPresentInfoKHR* info) {
     tessera::overlay::Box b;
     const tessera::overlay::PixelKind kind = c ? vk_kind(c->format) : tessera::overlay::kNone;
     // The frame is counted even when the box cannot be drawn (it keeps the graph).
-    const bool fits = c && tessera::overlay::frame(static_cast<int>(c->width), static_cast<int>(c->height), b);
+    const bool fits = c && tessera::overlay::frame(static_cast<int>(c->width), static_cast<int>(c->height), "Vulkan", b);
     static bool logged = false;
     if (fits && !c->made && !c->bad && family != UINT32_MAX) {
         c->bad = kind == tessera::overlay::kNone || !osd_make(*c, family);
