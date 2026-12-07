@@ -589,7 +589,7 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags
         const bool gpu = pacing_trace_gpu(self, index);
         if (osd) overlay::present_mark(index, fflags, gpu);  // after the limiter, as the frame leaves
     } else if (frame) {
-        pace_before_present(self, sync, flags);  // the game thread, ahead of the display by the layer's margin
+        pace_before_present(self, sync, flags);  // no wait: the grid for the console clock (P7)
         session_frame(0, 0, 0, false);         // per-frame memory ticks and the game thread's cadence
     }
     const HRESULT hr = orig<F>(g_present, self)(self, sync, flags);
@@ -641,7 +641,7 @@ HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* self, UINT sync, UINT fla
         const bool gpu = pacing_trace_gpu(self, index);
         if (osd) overlay::present_mark(index, fflags, gpu);  // after the limiter, as the frame leaves
     } else if (frame) {
-        pace_before_present(self, sync, flags);  // the game thread, ahead of the display by the layer's margin
+        pace_before_present(self, sync, flags);  // no wait: the grid for the console clock (P7)
         session_frame(0, 0, 0, false);         // per-frame memory ticks and the game thread's cadence
     }
     const HRESULT hr = orig<F>(g_present1, self)(self, sync, flags, params);
