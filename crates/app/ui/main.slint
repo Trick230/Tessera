@@ -108,6 +108,8 @@ export struct AdvancedOptions {
     osd-corner: int,
     d3d11-call-diagnostics: bool,
     present-cpu-sets: bool,
+    console-clock: bool,
+    core-partition: bool,
     hybrid: bool,
     mip-residency: bool,
     mip-prediction: bool,
@@ -1380,6 +1382,13 @@ component Detail inherits Rectangle {
                         enabled: !root.busy;
                         changed(value) => { root.advanced-changed("limiter_game_sleep", value ? 1 : 0); }
                     }
+                    if root.settings.fps-index > 0 && root.settings.advanced.limiter-mode != 2: OptionSwitch {
+                        label: "Console clock";
+                        help: "Experimental. The game's clock advances exactly one frame per frame, set to when the frame reaches the screen, as on a console with a locked frame rate. Smoother motion when frame starts vary.";
+                        checked: root.settings.advanced.console-clock;
+                        enabled: !root.busy;
+                        changed(value) => { root.advanced-changed("console_clock", value ? 1 : 0); }
+                    }
                     if root.settings.fps-index > 0 && root.settings.advanced.limiter-mode != 2 && root.settings.advanced.limiter-vblank: PropRow {
                         label: "Lead before refresh";
                         help: "With V-Sync: how early a frame is shown before the refresh. Adjusts itself while playing.";
@@ -1442,7 +1451,14 @@ component Detail inherits Rectangle {
                             toggled => { root.settings-changed(root.settings.process, root.settings.residency, flip.checked, root.settings.rt-recycle, root.settings.ue-streaming, fps.current-index, root.settings.vram-index); }
                         }
                     }
-                    if root.settings.advanced.hybrid: OptionSwitch {
+                    OptionSwitch {
+                        label: "Dedicated cores";
+                        help: "Experimental. The thread that presents and the game's busiest threads each get a performance core of their own, as on a console. Helps when the CPU is busy; replaces Performance cores.";
+                        checked: root.settings.advanced.core-partition;
+                        enabled: !root.busy;
+                        changed(value) => { root.advanced-changed("core_partition", value ? 1 : 0); }
+                    }
+                    if root.settings.advanced.hybrid && !root.settings.advanced.core-partition: OptionSwitch {
                         label: "Performance cores";
                         help: "Uses the CPU's performance cores for the thread that presents frames.";
                         checked: root.settings.advanced.present-cpu-sets;
