@@ -544,7 +544,7 @@ static void overlay_display_stats(IDXGISwapChain* sc) {
     if (FAILED(sc->GetLastPresentCount(&count))) return;
     // Composed (windowed) chains refuse: the estimate stays (~2-4 us a frame either way).
     if (FAILED(sc->GetFrameStatistics(&st))) st = {};
-    overlay::display_stats(count, st.PresentCount, st.SyncQPCTime.QuadPart, st.SyncRefreshCount);
+    overlay::display_stats(count, st.PresentCount, st.SyncQPCTime.QuadPart, st.SyncRefreshCount, limiter::stats().tearline);
 }
 
 // D5: the present's V-Sync for the session's frame record.

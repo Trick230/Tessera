@@ -550,7 +550,7 @@ void present_mark(uint64_t index, uint32_t flags, bool gpu) {
     }
 }
 
-void display_stats(uint32_t count, uint32_t shown_count, int64_t shown_qpc, uint32_t shown_refresh) {
+void display_stats(uint32_t count, uint32_t shown_count, int64_t shown_qpc, uint32_t shown_refresh, bool tear) {
     if (!g_freq || !count) return;
     g_counted[count % kCounted] = {count, g_mark_qpc};
     if (!shown_count || shown_qpc <= 0 || shown_count == g_s_count) return;
@@ -570,7 +570,9 @@ void display_stats(uint32_t count, uint32_t shown_count, int64_t shown_qpc, uint
             const Counted& a = g_counted[c % kCounted];
             const Counted& b = g_counted[(c - 1) % kCounted];
             const bool both = a.count == c && b.count == c - 1 && a.present > b.present;
-            g_ring[g_at] = to_us(each);
+            // Scan line sync puts the flip at the start of a blank: the statistics
+            // round it to either refresh (a refresh up, then down, in the graph).
+            g_ring[g_at] = tear && both ? to_us(a.present - b.present) : to_us(each);
             g_cring[g_at] = both ? to_us(a.present - b.present) : g_ring[g_at];
             g_at = (g_at + 1) % kRing;
             if (g_count < kRing) ++g_count;
