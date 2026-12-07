@@ -22,13 +22,15 @@ struct Rect {
     int x, y, w, h;  // inside the box
 };
 
+// `api`: the chain's graphics API ("D3D11", "D3D12", "Vulkan"), a string
+// literal, shown as the first row's label.
 // Once per present of the main chain, before drawing: polls the toggle
 // key and takes in the frame times present_mark() saw. True when the box is
 // to be drawn this frame on a `width` x `height` back buffer (`box` filled;
 // it fits inside). The picture is redone at most 60 times a second (the
 // graph scrolls; text and scale twice a second); in between the last one is
 // copied again.
-bool frame(int width, int height, Box& box);
+bool frame(int width, int height, const char* api, Box& box);
 
 // Right before the real present, after the limiter's wait: the frame's
 // present time. `index`: the session's frame index (0 untraced); `flags`:
@@ -58,7 +60,7 @@ constexpr int kMaxRects = 48;
 int rects(Rect* out);
 
 // Largest box in bytes at 8 bytes a pixel (scale 2.5).
-constexpr size_t kMaxBytes = 692 * 260 * 8;
+constexpr size_t kMaxBytes = 692 * 320 * 8;
 }  // namespace overlay
 
 // DXGI (D3D11 and D3D12 swap chains): draws the box into the back buffer
