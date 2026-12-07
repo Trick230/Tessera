@@ -508,6 +508,82 @@ int vk_pending(void* self, const void*) {
     return 3;
 }
 
+
+// Under DXVK (the snap, pacing.h): when each present of the paced chain
+// reached the screen, from present wait, on a thread of its own (the wait
+// blocks; never on DXVK's). It tells the snap of a frame shown late and gives
+// the OSD the display's own times. A V-Sync (FIFO) chain with present ids only.
+struct ShowItem {
+    VkSwapchainKHR sc;
+    uint64_t id;
+    uint32_t count;   // our running present count of the chain
+    int64_t expect;   // the blank it was due on
+};
+constexpr uint32_t kShow = 16;
+ShowItem g_show[kShow];
+std::atomic<uint32_t> g_show_put{0};
+HANDLE g_show_sem = nullptr;
+INIT_ONCE g_show_once = INIT_ONCE_STATIC_INIT;
+uint32_t g_show_count = 0;                 // present thread (g_ring_lock)
+std::atomic<uint32_t> g_shown_count{0};    // the last present seen on screen
+std::atomic<int64_t> g_shown_qpc{0};       // when
+std::atomic<uint32_t> g_shown_refresh{0};  // on which refresh
+
+DWORD WINAPI show_main(void*) {
+    uint32_t get = 0;
+    for (;;) {
+        WaitForSingleObject(g_show_sem, INFINITE);
+        const uint32_t put = g_show_put.load(std::memory_order_acquire);
+        if (put - get > kShow) get = put - kShow;  // fell behind: the newest only
+        for (; get != put; ++get) {
+            const ShowItem it = g_show[get % kShow];
+            // The chain cannot be destroyed while it is waited on (the destroy
+            // takes the lock exclusively); a wait is bounded to 50 ms.
+            AcquireSRWLockShared(&g_vk_lock);
+            const VkChain* c = vk_chain(it.sc);
+            const VkResult r = c && c->dev && c->dev->wait_present
+                                   ? c->dev->wait_present(c->dev->device, it.sc, it.id, 50000000ull)
+                                   : kTimeout;
+            ReleaseSRWLockShared(&g_vk_lock);
+            if (r != kSuccess) continue;
+            LARGE_INTEGER q;
+            QueryPerformanceCounter(&q);
+            const uint32_t refresh = tessera::pace_snap_shown(q.QuadPart, it.expect);
+            g_shown_qpc.store(q.QuadPart, std::memory_order_relaxed);
+            g_shown_refresh.store(refresh, std::memory_order_relaxed);
+            g_shown_count.store(it.count, std::memory_order_release);
+        }
+    }
+}
+
+BOOL CALLBACK show_start(PINIT_ONCE, void*, void**) {
+    g_show_sem = CreateSemaphoreW(nullptr, 0, 0x7fffffff, nullptr);
+    if (!g_show_sem) return TRUE;
+    if (HANDLE t = CreateThread(nullptr, 64 * 1024, show_main, nullptr, 0, nullptr)) {
+        CloseHandle(t);
+    } else {
+        CloseHandle(g_show_sem);
+        g_show_sem = nullptr;
+    }
+    return TRUE;
+}
+
+// After a successful present of the paced chain (g_ring_lock held): queue it
+// for the waiter and give the OSD what reached the screen so far.
+void show_after_present(VkSwapchainKHR sc, uint64_t id, bool osd) {
+    InitOnceExecuteOnce(&g_show_once, show_start, nullptr, nullptr);
+    if (!g_show_sem) return;
+    const uint32_t count = ++g_show_count;
+    const uint32_t put = g_show_put.load(std::memory_order_relaxed);
+    g_show[put % kShow] = {sc, id, count, tessera::pace_snap_expected()};
+    g_show_put.store(put + 1, std::memory_order_release);
+    ReleaseSemaphore(g_show_sem, 1, nullptr);
+    if (osd) {
+        const uint32_t shown = g_shown_count.load(std::memory_order_acquire);
+        tessera::overlay::display_stats(count, shown, g_shown_qpc.load(std::memory_order_relaxed),
+                                        g_shown_refresh.load(std::memory_order_relaxed), false);
+    }
+}
 // limiter_reflex at the frame start: one chain sleeps at a time, the paced
 // one, or another once it has not presented for a second. True when it slept.
 bool vk_reflex_frame_start(VkChain* c) {
@@ -596,7 +672,8 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
     const uint64_t osd_sem = osd ? vk_osd_draw(queue, info) : 0;
     AcquireSRWLockExclusive(&g_ring_lock);
     // Under DXVK the D3D11 layer paces the game thread; here only the snap to the display.
-    const uint32_t waited = tessera::session_has_host()
+    const bool snap = tessera::session_has_host();
+    const uint32_t waited = snap
                                 ? tessera::pace_snap_any(chain, vc ? &vp : nullptr)
                                 : tessera::pace_before_present_any(chain, ring_for(queue), vc ? &vp : nullptr);
     ReleaseSRWLockExclusive(&g_ring_lock);
@@ -635,6 +712,8 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
         if (id) vc->last_id = id;
         vk_reflex_frame_start(vc);  // the GPU hold stays: injected Reflex alone did not stop frames queueing
         AcquireSRWLockExclusive(&g_ring_lock);
+        // The snap's V-Sync chain: when this present reaches the screen.
+        if (snap && id && vp.pending && tessera::pacing_main_chain(chain)) show_after_present(sc0, id, osd);
         g_start_wait.store(tessera::pace_after_present_any(chain, ring_for(queue)),
                            std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&g_ring_lock);

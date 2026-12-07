@@ -46,6 +46,12 @@ uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu 
 // only (at most a refresh, or what keeps n refreshes per frame); the D3D11
 // layer paces the game thread. Returns the wait in microseconds.
 uint32_t pace_snap_any(const void* chain, const VkPacing* vk);
+// After pace_snap_any (its thread): the blank the frame it released is due on.
+int64_t pace_snap_expected();
+// The shown-time waiter: a frame due on `expected` reached the screen at
+// `shown` (present wait). Returns the refresh it showed on (a running count).
+// One a refresh or more late holds the next frame a refresh.
+uint32_t pace_snap_shown(int64_t shown, int64_t expected);
 // P1 (limiter_game_sleep): the game's own frame start on its game thread
 // (Reflex, Anti-Lag 2, XeLL, VK_NV_low_latency2): holds it for the limiter
 // (limiter::game_frame_start).
