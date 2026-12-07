@@ -89,9 +89,11 @@ fn clear_shader_files(data: &Path, key: &str) -> io::Result<usize> {
         with_suffix(&base, ".scan.tshi"),
         with_suffix(&base, ".scan.tshd"),
         with_suffix(&base, ".scan.twarm"),
+        with_suffix(&base, ".scan.dxvk.twarm"),
         with_suffix(&base, ".tshi"),
         with_suffix(&base, ".tshd"),
         with_suffix(&base, ".twarm"),
+        with_suffix(&base, ".dxvk.twarm"),
         data.join("feedback").join(format!("{key}.tmip")),
     ].into_iter().chain(scoped) {
         match fs::remove_file(&path) {
@@ -248,6 +250,8 @@ pub fn run_with_progress(
         return Err(other("close the game before warming shaders"));
     }
     let copy = stage_helper_with(exe, &base, warm_exe, true)?;
+    // The helper keeps a separate log when it warms through DXVK.
+    let log = if exe.parent().is_some_and(|d| !dxvk_dlls(d).is_empty()) { ".dxvk.twarm" } else { ".twarm" };
     let counts: Vec<_> = todo.iter().map(|b| {
         crate::shaders::stats_at(&with_suffix(b, ".tshd"), &with_suffix(b, ".tshi")).shaders
     }).collect();
@@ -257,7 +261,7 @@ pub fn run_with_progress(
     for (b, count) in todo.iter().zip(counts) {
         let peer = bases(exe).into_iter().find(|other| other != b);
         let latest = std::cell::Cell::new(completed);
-        lines.push(run_one(&copy, b, peer.as_deref(), false, on_stall, &|processed| {
+        lines.push(run_one(&copy, b, peer.as_deref(), false, log, on_stall, &|processed| {
             let done = completed + processed.min(count);
             if done >= latest.get() && total != 0 {
                 latest.set(done);
@@ -371,7 +375,7 @@ pub fn run_d3d12(
         return Ok(WarmStats::default());
     }
     let copy = stage_helper(exe, &base, warm_exe)?;
-    run_one(&copy, &base, None, true, on_stall, &|done| on_progress(done.min(total), total))?;
+    run_one(&copy, &base, None, true, ".twarm", on_stall, &|done| on_progress(done.min(total), total))?;
     let mut outcomes = HashMap::new();
     let log = fs::read_to_string(with_suffix(&base, ".twarm"))?;
     settle(&log, &mut outcomes);
@@ -458,14 +462,15 @@ fn wait_reporting(
 }
 
 fn run_one(
-    copy: &Path, base: &Path, peer: Option<&Path>, d3d12: bool, on_stall: &dyn Fn(u64), on_progress: &dyn Fn(u64),
+    copy: &Path, base: &Path, peer: Option<&Path>, d3d12: bool, log: &str, on_stall: &dyn Fn(u64),
+    on_progress: &dyn Fn(u64),
 ) -> io::Result<String> {
     for attempt in 0..=MAX_RELAUNCHES {
         let mut cmd = Command::new(copy);
         cmd.arg(base).arg(peer.unwrap_or_else(|| Path::new("")));
         cmd.arg(if attempt == 0 { "--retry-failed" } else { "" }).arg("--progress");
         if d3d12 { cmd.arg("--d3d12"); }
-        let out = wait_reporting(cmd, &with_suffix(base, ".twarm"), STALL_S, on_stall, on_progress)?;
+        let out = wait_reporting(cmd, &with_suffix(base, log), STALL_S, on_stall, on_progress)?;
         match out.status.code() {
             Some(0) => return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()),
             Some(1) => {

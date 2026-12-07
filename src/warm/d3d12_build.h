@@ -1119,7 +1119,7 @@ int build_d3d12(WarmD3d12& w, const std::wstring& base, const std::vector<Shader
     if (read_file(base + L".rs.tshd", &rs_store) && read_file(base + L".rs.tshi", &rs_index))
         serialized = load_store(rs_store, rs_index);
     Log log;
-    if (!open_log(base + log_extension, nullptr, w.driver(), " d3d12", retry, {}, &log)) {
+    if (!open_log(base + log_extension, nullptr, log_extension, w.driver(), " d3d12", retry, {}, &log)) {
         fprintf(stderr, "cannot write the warm-up log\n");
         return 1;
     }
