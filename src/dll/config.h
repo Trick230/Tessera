@@ -16,6 +16,7 @@ struct Config {
     int limiter_vblank_lead_us = 2000;  // starting lead of a present before its blank (adapted at run time)
     int limiter_tearline_us = 0;  // scan line sync (limiter_vblank, no V-Sync): present this long after the blank starts
     bool limiter_game_sleep = false;  // P1 mode 1: hold the game thread's frame start (Reflex, Anti-Lag 2, XeLL)
+    bool console_clock = false;  // P7: the game's clock advances by the present cadence from frame start to frame start
     bool rtss_osd = false;      // D4: limiter numbers in RTSS's on-screen display (when RTSS runs)
     bool osd = false;           // D6: the layer's own on-screen display (frame rate, frame time graph)
     int osd_key = 0x7B;         // virtual key that shows and hides it (F12), 0 = none

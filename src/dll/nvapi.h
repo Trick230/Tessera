@@ -17,6 +17,9 @@ void nvapi_patch_imports();
 // announced them, and no DLL loaded since, are patched here.
 void nvapi_background_tick();
 void activate_stream_imports();
+// P7 console clock: QueryPerformanceCounter imports of the game modules
+// (clock_import_hook), now and in DLLs loaded later.
+void activate_clock_imports();
 
 // P1 (limiter_reflex): NVIDIA Reflex for a game that does not use it. Turns
 // on the driver's low latency mode and boost on `device` (ID3D11Device or

@@ -59,6 +59,26 @@ struct Row {
     int kind;
 };
 
+// Reads the clock about every `step` ticks until stopped.
+struct ClockWorker {
+    std::atomic<bool> stop{false};
+    int64_t step = 0;
+};
+DWORD WINAPI clock_worker_main(void* p) {
+    auto& w = *static_cast<ClockWorker*>(p);
+    int64_t next = qpc();
+    while (!w.stop.load(std::memory_order_relaxed)) {
+        const int64_t now = qpc();
+        if (now < next) {
+            YieldProcessor();
+            continue;
+        }
+        next = now + w.step;
+        Sleep(0);
+    }
+    return 0;
+}
+
 // D3D12: a queue and a flip swap chain from a DXGI factory, the path a D3D12
 // game takes (the layer sees it as dxgi.dll). Nothing is rendered: the back
 // buffers stay in the present state.
@@ -153,6 +173,18 @@ int limiter_bench(int fps, const wchar_t* csv, bool d3d12) {
     std::vector<Row> rows;
     rows.reserve(kFrames);
     uint32_t rng = 12345;
+    // A worker thread reading the clock all frame long (engines' job systems,
+    // audio): the console clock must not hold the frame start for its reads.
+    // Only with TESSERA_BENCH_WORKER=1 (the console clock checks): the other
+    // checks' bounds were set without a busy core.
+    ClockWorker worker;
+    worker.step = static_cast<int64_t>(interval / 32);
+    wchar_t want_worker[4] = {};
+    HANDLE wth = nullptr;
+    if (GetEnvironmentVariableW(L"TESSERA_BENCH_WORKER", want_worker, 4) && want_worker[0] == L'1') {
+        wth = CreateThread(nullptr, 0, clock_worker_main, &worker, 0, nullptr);
+        if (!wth) return bench_fail("worker thread");
+    }
     if (FAILED(sc->Present(0, 0))) return bench_fail("initial present");
     for (int i = 0; i < kFrames; ++i) {
         const int64_t start = qpc();
@@ -160,6 +192,11 @@ int limiter_bench(int fps, const wchar_t* csv, bool d3d12) {
         while (qpc() < end) YieldProcessor();
         rows.push_back({start, qpc(), frame_kind(i)});
         if (FAILED(sc->Present(0, 0))) return bench_fail("present");
+    }
+    if (wth) {
+        worker.stop.store(true);
+        WaitForSingleObject(wth, INFINITE);
+        CloseHandle(wth);
     }
     sc->Release();
     keep->Release();
@@ -210,12 +247,23 @@ int limiter_report(const wchar_t* dir, const wchar_t* csv, int fps) {
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
     const double ms = 1000.0 / freq.QuadPart, interval = 1000.0 / fps;
-    std::vector<double> latency, after_stutter, deviation;
-    int short_after = 0, misses = 0;
-    double latency_sum = 0;
+    std::vector<double> latency, after_stutter, deviation, anim, anim_steady;
+    int short_after = 0, misses = 0, anim_over = 0;
+    double latency_sum = 0, anim_sum = 0;
     for (size_t i = 1; i < rows.size(); ++i) {
         const double lat = (released[i] - rows[i].start) * ms;
         const double gap = (released[i] - released[i - 1]) * ms;
+        // Animation error: the game's frame time (its clock at frame start,
+        // the console clock's when on) against the interval its present got.
+        const double err = std::fabs((rows[i].start - rows[i - 1].start) * ms - gap);
+        anim.push_back(err);
+        anim_sum += err;
+        anim_over += err > 1.0;
+        // Presents on the cadence (this one and the one before): what is left
+        // is when the frame started (the start hold, the present's own time).
+        if (i >= 2 && std::fabs(gap - interval) < 0.2 &&
+            std::fabs((released[i - 1] - released[i - 2]) * ms - interval) < 0.2)
+            anim_steady.push_back(err);
         const bool stutter = rows[i].kind == kStutter;
         const bool recovering = rows[i - 1].kind == kStutter || (i >= 2 && rows[i - 2].kind == kStutter) ||
                                 (i >= 3 && rows[i - 3].kind == kStutter);
@@ -244,6 +292,12 @@ int limiter_report(const wchar_t* dir, const wchar_t* csv, int fps) {
                 latency_sum / latency.size(), pct(latency, 0.5), pct(latency, 0.99),
                 *std::max_element(after_stutter.begin(), after_stutter.end()), sd, pct(deviation, 0.99),
                 short_after, misses, deviation.size());
+    double steady_sum = 0;
+    for (double e : anim_steady) steady_sum += e;
+    std::printf("animation error: mean=%.3f p99=%.3f ms, over 1 ms=%d/%zu; on cadence mean=%.3f p99=%.3f ms (%zu)\n",
+                anim_sum / anim.size(), pct(anim, 0.99), anim_over, anim.size(),
+                anim_steady.empty() ? 0.0 : steady_sum / anim_steady.size(),
+                anim_steady.empty() ? 0.0 : pct(anim_steady, 0.99), anim_steady.size());
     return 0;
 }
 

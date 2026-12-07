@@ -203,6 +203,23 @@ focus, the primary monitor).
   hold comes before `vkLatencySleepNV`, whose delay the game waits for afterwards); when one SDK calls
   another, only the outermost call holds. The log shows `low latency: <entry point> found` and, for
   Anti-Lag 2, `... frame start hooked`.
+- `console_clock=1` (off by default; with a cap, modes 0 and 1): the game's own clock advances by the
+  cadence, as on a console with a locked frame rate. The `QueryPerformanceCounter` imports of the game exe
+  and its engine module (`UnityPlayer.dll`, `GameAssembly.dll`; not middleware such as frame generation,
+  upscalers or chained layers, which compare their clock with the display's) go through the layer, which
+  adds an offset set at each frame start it releases
+  (the present returned in mode 0, the start hold ended in mode 1, the game's SDK frame start with
+  `limiter_game_sleep`): that start reads its present target minus two intervals (on every path). The game's frame time then
+  equals the interval between its presents instead of the jitter of when the frame happened to start (the
+  start hold, a present that blocked). Between frame starts the clock runs at the real rate; it never goes
+  backwards on a thread (two threads' reads can differ by at most the last drop of the offset) and the
+  offset is kept within three intervals (a pause, a stall). Not in mode 2. When another tool already wraps the
+  game's `QueryPerformanceCounter`, it stays off (`... wrapped by another module, console clock off`).
+  Bench, 60 FPS, a worker thread reading the clock all along, presents on the cadence: animation error
+  0.031-0.036 -> 0.002 ms mean in mode 1, 0.012 -> 0.002 ms in mode 0; late frames are not changed. Games
+  that time frames with `timeGetTime`, `GetTickCount` or their own `rdtsc` are not covered. The log shows
+  `console clock: QueryPerformanceCounter hooked` and, once the session is stable (60 s), the frame starts
+  seen and the offset.
 - `rtss_osd=1` (off by default): while RivaTuner Statistics Server runs, the limiter's numbers appear in its
   on-screen display, twice a second: cap, frame rate, mean wait, predicted work, margin, and whether the GPU
   is the limit or presents are locked to vertical blanks. It uses one OSD slot of RTSS's public shared memory

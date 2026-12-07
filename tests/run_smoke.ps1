@@ -122,6 +122,22 @@ function CheckPacing {
                     (Select-String -Path $vlog -Pattern "frame trace GPU: $fence" -SimpleMatch -Quiet))
             }
         }
+        # P7 console clock: the bench's frame starts read their present targets (one interval apart while
+        # the presents keep the cadence: on cadence error ~0, 0.04 ms mean without it).
+        # The bench has a worker thread reading the clock all along (it must not hold the frame start).
+        $env:TESSERA_BENCH_WORKER = "1"
+        foreach ($mode in 1, 0) {
+            $env:TESSERA_DATA_DIR = Join-Path $run "data-clock-$mode"
+            Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=$mode`nlimiter_vblank=0`nconsole_clock=1" -Encoding ascii
+            & "$run\d3d11_smoke.exe" --limiter-bench 60 "$env:TESSERA_DATA_DIR.csv" | Write-Host
+            $out = & "$run\d3d11_smoke.exe" --limiter-report "$env:TESSERA_DATA_DIR\sessions" "$env:TESSERA_DATA_DIR.csv" 60
+            $out | Write-Host
+            $clockLog = "$env:TESSERA_DATA_DIR\logs\d3d11_smoke.exe.log"
+            $ok = "$out" -match 'on cadence mean=([0-9.]+) ' -and [double]$Matches[1] -lt 0.015 -and
+                (Test-Path $clockLog) -and (Select-String -Path $clockLog -Pattern "console clock: QueryPerformanceCounter hooked" -SimpleMatch -Quiet)
+            Check "console_clock=1 (mode $mode): frame starts read their present targets" $ok
+        }
+        Remove-Item Env:\TESSERA_BENCH_WORKER
         # GPU feedback must not keep the game's device alive (recreation, D3D12 device removal).
         # Control first: without feedback the runtime itself must release and recover.
         foreach ($api in "d3d11", "d3d12") {

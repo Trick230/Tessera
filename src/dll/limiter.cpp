@@ -50,6 +50,9 @@ int64_t qpc() {
     return t.QuadPart;
 }
 
+std::atomic<FrameClock> g_frame_clock{nullptr};  // P7 console clock (set_frame_clock)
+int64_t g_clock_next = 0;  // kPresentEdge: target of the frame about to start, once (g_lock)
+
 thread_local HANDLE t_timer = nullptr;
 
 // Timer wake-up lateness, measured on every sleep. The spin before a deadline
@@ -671,6 +674,7 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
             g_vb_locked = locked;
             g_vb_tear = locked && tear;
             g_target = next;
+            g_clock_next = next;
         }
         waited = qpc_to_us(release - now);
         g_primary_last = g_last_release = release;
@@ -686,13 +690,27 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
 }
 
 uint32_t after_present(const void* chain, int rate, int mode, const GpuFence* gpu) {
-    if (rate <= 0 || mode == kPresentEdge || !TryAcquireSRWLockExclusive(&g_lock)) return 0;
+    const FrameClock clock = g_frame_clock.load(std::memory_order_acquire);
+    if (rate <= 0) return 0;
+    if (mode == kPresentEdge) {
+        // The next frame starts now: it reads its present target's time
+        // (set by this frame's before_present; none when that one was busy).
+        if (!clock || chain != g_primary.load(std::memory_order_relaxed) || !TryAcquireSRWLockExclusive(&g_lock))
+            return 0;
+        if (chain == g_primary.load(std::memory_order_relaxed) && mode == g_mode && g_clock_next)
+            clock(g_clock_next - 2 * g_interval, qpc(), 3 * g_interval);
+        g_clock_next = 0;
+        ReleaseSRWLockExclusive(&g_lock);
+        return 0;
+    }
+    if (!TryAcquireSRWLockExclusive(&g_lock)) return 0;
     uint32_t waited = 0;
     if (chain == g_primary.load(std::memory_order_relaxed) && g_in_frame && mode == g_mode) {
         g_in_frame = false;
         const int64_t now = qpc();
         int64_t start = now;
-        if (mode == kLowLatency && game_sleep_active()) {
+        const bool game_sleep = game_sleep_active();  // read once: it or game_frame_start sets the clock
+        if (mode == kLowLatency && game_sleep) {
             // The game holds its frame start itself (game_frame_start).
         } else if (mode == kLowLatency) {
             predict();
@@ -713,6 +731,8 @@ uint32_t after_present(const void* chain, int rate, int mode, const GpuFence* gp
         g_start = start;
         g_primary_last = start;
         waited = qpc_to_us(start - now);
+        if (clock && mode == kLowLatency && !game_sleep && g_target)
+            clock(g_target - 2 * g_interval, start, 3 * g_interval);
     }
     ReleaseSRWLockExclusive(&g_lock);
     return waited;
@@ -721,7 +741,7 @@ uint32_t after_present(const void* chain, int rate, int mode, const GpuFence* gp
 uint32_t game_frame_start(int rate, int mode) {
     if (rate <= 0 || mode != kLowLatency) return 0;
     const int64_t now = qpc();
-    int64_t at = 0;
+    int64_t at = 0, want = 0, bound = 0;
     AcquireSRWLockExclusive(&g_sleep_lock);
     g_sleep_quiet.store(0, std::memory_order_relaxed);
     const int64_t t0 = g_pub_target.load(std::memory_order_acquire);
@@ -751,9 +771,16 @@ uint32_t game_frame_start(int rate, int mode) {
         g_assigned_at = (g_assigned_at + 1) % kAssigned;
         g_assigned_n = std::min(g_assigned_n + 1, kAssigned);
         at = std::min(t - lead, now + step);  // never more than one game frame
+        // Two steps before the target, as the other paths (no jump when the
+        // game's sleep calls start or stop); the start leads its target by
+        // `lead` (up to 4 steps), so the offset stays within two steps.
+        want = t - 2 * step;
+        bound = 3 * step;
     }
     ReleaseSRWLockExclusive(&g_sleep_lock);
     if (at > now) wait_until(at, false);
+    if (want)
+        if (const FrameClock clock = g_frame_clock.load(std::memory_order_acquire)) clock(want, qpc(), bound);
     return qpc_to_us(qpc() - now);
 }
 
@@ -784,4 +811,6 @@ void set_tearline(int tearline_us) { g_tearline.store(tearline_us, std::memory_o
 const void* primary() { return g_primary.load(std::memory_order_acquire); }
 
 void reset() { g_reset.store(true, std::memory_order_release); }
+
+void set_frame_clock(FrameClock fn) { g_frame_clock.store(fn, std::memory_order_release); }
 }  // namespace tessera::limiter
