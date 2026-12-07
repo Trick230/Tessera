@@ -467,6 +467,10 @@ fn run_one(
 ) -> io::Result<String> {
     for attempt in 0..=MAX_RELAUNCHES {
         let mut cmd = Command::new(copy);
+        // DXVK writes its logs to the working folder: keep them in the helper's.
+        if let Some(dir) = copy.parent() {
+            cmd.current_dir(dir);
+        }
         cmd.arg(base).arg(peer.unwrap_or_else(|| Path::new("")));
         cmd.arg(if attempt == 0 { "--retry-failed" } else { "" }).arg("--progress");
         if d3d12 { cmd.arg("--d3d12"); }
