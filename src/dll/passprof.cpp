@@ -57,7 +57,7 @@ struct Sig {
 };
 
 ID3D11DeviceContext* g_imm = nullptr;
-DWORD g_tid = 0;  // thread of the first profiled call
+DWORD g_tid = 0;  // the presenting thread: work on other threads goes unmeasured
 bool g_active = false, g_failed = false;
 Frame g_fr[kFrames];
 int g_cur = 0;
@@ -133,7 +133,6 @@ bool try_read(Frame& f);
 void work(ID3D11DeviceContext* ctx, uint8_t kind, uintptr_t key, ID3D11Resource* dst = nullptr) {
     if (!g_active || ctx != g_imm) return;
     const DWORD tid = GetCurrentThreadId();
-    if (!g_tid) g_tid = tid;
     if (tid != g_tid) return;
     Frame& f = g_fr[g_cur];
     if (!f.open) {
@@ -450,13 +449,22 @@ void passprof_present(IDXGISwapChain* chain) {
         logf("pass profile: %s", g_active ? "on (diagnostics: a GPU timestamp per pass)" : "off, no D3D11 device or hooks");
         return;
     }
-    if (g_tid && GetCurrentThreadId() != g_tid) {
-        g_failed = true;
-        g_active = false;
-        logf("pass profile: off, the game presents on another thread than the one drawing");
+    Frame& f = g_fr[g_cur];
+    const DWORD tid = GetCurrentThreadId();
+    if (tid != g_tid) {
+        // Presents moved to another thread (a loading screen's, say): the open
+        // frame is closed unread and measuring follows the new thread.
+        static int s_moves = 0;
+        if (g_tid && ++s_moves <= 5) logf("pass profile: presents moved to thread %lu", tid);
+        if (f.open) {
+            g_imm->End(f.ts[f.n]);
+            g_imm->End(f.disjoint);
+            f.open = f.pending = false;
+        }
+        g_skip = false;
+        g_tid = tid;
         return;
     }
-    Frame& f = g_fr[g_cur];
     if (g_skip) {
         g_skip = false;
     } else if (f.open) {
