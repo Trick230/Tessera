@@ -57,12 +57,16 @@ namespace {
 // it) compiles on worker threads of its own and keeps going after the last
 // create. Leaving then drops half-built pipelines, so wait while the process
 // still burns CPU: done after 1 s under 10% of a core, at most 10 minutes.
-void wait_for_background_compiles() {
+bool d3d11_is_not_the_systems() {
     wchar_t path[MAX_PATH], sys[MAX_PATH];
     const HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll");
     const UINT n = GetSystemDirectoryW(sys, MAX_PATH);
-    if (!d3d11 || !n || n >= MAX_PATH || !GetModuleFileNameW(d3d11, path, MAX_PATH)) return;
-    if (_wcsnicmp(path, sys, n) == 0 && path[n] == L'\\') return;
+    if (!d3d11 || !n || n >= MAX_PATH || !GetModuleFileNameW(d3d11, path, MAX_PATH)) return false;
+    return !(_wcsnicmp(path, sys, n) == 0 && path[n] == L'\\');
+}
+
+void wait_for_background_compiles() {
+    if (!d3d11_is_not_the_systems()) return;
     const auto cpu = [] {
         FILETIME created, exited, kernel, user;
         GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
@@ -254,7 +258,7 @@ bool read_matching_log(const std::wstring& path, const char* header, std::vector
 // Replays the latest result in each log. A peer can supply a successful result
 // for a duplicate, but a refusal in one store does not block the other store.
 // The API tag keeps D3D11 and D3D12 runs on one base from reading each other's "skip" lines as done.
-bool open_log(const std::wstring& path, const wchar_t* peer, unsigned long long driver, const char* api, bool retry,
+bool open_log(const std::wstring& path, const wchar_t* peer, const wchar_t* ext, unsigned long long driver, const char* api, bool retry,
               const std::unordered_set<uint64_t>& retry_created, Log* log) {
     char head[64];
     snprintf(head, sizeof head, "tessera-warm 1 driver %016llx%s", driver, api);
@@ -280,7 +284,7 @@ bool open_log(const std::wstring& path, const wchar_t* peer, unsigned long long 
         log->f = _wfopen(path.c_str(), L"wb");
         if (log->f) fprintf(log->f, "%s\n", head);
     }
-    if (peer && *peer && read_matching_log(std::wstring(peer) + L".twarm", head, old)) {
+    if (peer && *peer && read_matching_log(std::wstring(peer) + ext, head, old)) {
         std::unordered_set<uint64_t> pending;
         for (const auto& [hash, status] : outcomes(old, &pending))
             if (!pending.count(hash) && (status == 'o' || (status == 'm' && !retry_created.count(hash))))
@@ -999,7 +1003,7 @@ int run(Device& w, const std::wstring& base, const std::vector<Shader>& shaders,
             if (shader.stage == TESSERA_STAGE_GS || shader.stage == TESSERA_STAGE_GS_SO)
                 geometry.insert(shader.hash);
     }
-    if (!open_log(base + log_extension, peer, w.driver(), "", retry, geometry, &log)) {
+    if (!open_log(base + log_extension, peer, log_extension, w.driver(), "", retry, geometry, &log)) {
         fprintf(stderr, "cannot write the warm-up log\n");
         return 1;
     }
@@ -1105,5 +1109,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     device.index_vertex_sources(shaders);
-    return run(device, base, shaders, warp ? nullptr : peer, retry, progress, warp ? L".warp.twarm" : L".twarm");
+    // DXVK (beside this exe) fills other caches than the system D3D11: its own log.
+    const wchar_t* ext = warp ? L".warp.twarm" : d3d11_is_not_the_systems() ? L".dxvk.twarm" : L".twarm";
+    return run(device, base, shaders, warp ? nullptr : peer, retry, progress, ext);
 }
