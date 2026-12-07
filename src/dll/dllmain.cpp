@@ -16,6 +16,7 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     const bool host = reason == DLL_PROCESS_ATTACH && tessera::session_host_loaded();
 #else
     const bool host = false;
+    if (reason == DLL_PROCESS_ATTACH && !tessera::session_safe_mode()) tessera::session_enable_vk_layer();
 #endif
     if (reason == DLL_PROCESS_ATTACH && !host && !tessera::session_safe_mode()) tessera::nvapi_patch_imports();
     if (reason == DLL_PROCESS_DETACH) {

@@ -54,12 +54,14 @@ try {
     Copy-Item "$x64Dir\src\dll\tessera_d3d11.dll" "$out\tessera_d3d11.dll" -Force
     Copy-Item "$x64Dir\src\dll\tessera_dxgi.dll" "$out\tessera_dxgi.dll" -Force
     Copy-Item "$x64Dir\src\dll\tessera_vulkan.dll" "$out\tessera_vulkan.dll" -Force
+    Copy-Item "$x64Dir\src\dll\tessera_vklayer.dll", "$root\src\dll\tessera_vklayer.json" $out -Force
     Copy-Item "$x64Dir\src\warm\tessera_warm.exe" "$out\tessera_warm.exe" -Force
     Copy-Item "$x64Dir\src\d3d12_capture\tessera_d3d12_capture.dll" "$out\tessera_d3d12_capture.dll" -Force
     Build-Native $x86Dir x86 "x86"
     Copy-Item "$x86Dir\src\dll\tessera_d3d11.dll" "$out\tessera_d3d11_x86.dll" -Force
     Copy-Item "$x86Dir\src\dll\tessera_dxgi.dll" "$out\tessera_dxgi_x86.dll" -Force
     Copy-Item "$x86Dir\src\dll\tessera_vulkan.dll" "$out\tessera_vulkan_x86.dll" -Force
+    Copy-Item "$x86Dir\src\dll\tessera_vklayer.dll" "$out\tessera_vklayer_x86.dll" -Force
     Copy-Item "$x86Dir\src\warm\tessera_warm.exe" "$out\tessera_warm_x86.exe" -Force
     if ($Quality) {
         $q = "$buildRoot\quality"

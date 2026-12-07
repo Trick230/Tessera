@@ -549,6 +549,9 @@ extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetDeviceProcAddr(VkHandle device,
 extern "C" void VKAPI Tessera_vkGetDeviceQueue(VkHandle device, uint32_t family, uint32_t index, VkHandle* queue);
 extern "C" void VKAPI Tessera_vkGetDeviceQueue2(VkHandle device, const void* info, VkHandle* queue);
 extern "C" void VKAPI Tessera_vkDestroyDevice(VkHandle device, const void* allocator);
+#ifdef TESSERA_VULKAN_LAYER
+static void layer_device_gone(VkHandle device);
+#endif
 
 extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPresentInfoKHR* info) {
     const PFN_QueuePresent fn = present_target();
@@ -690,6 +693,9 @@ extern "C" void VKAPI Tessera_vkDestroyDevice(VkHandle device, const void* alloc
     }
     const auto fn = real<PFN_DestroyDevice>(tessera::exports::kvkDestroyDevice);
     if (fn) fn(device, allocator);
+#ifdef TESSERA_VULKAN_LAYER
+    if (device) layer_device_gone(device);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1631,12 +1637,254 @@ static PFN_vkVoidFunction latency_function(VkHandle device, const char* name, PF
     return p;
 }
 
+#ifdef TESSERA_VULKAN_LAYER
+// ---------------------------------------------------------------------------
+// The same code as a Vulkan layer (tessera_vklayer.dll), for DXVK: the D3D11
+// host enables it for its process (host.h), so it sits in DXVK's chain
+// whichever vulkan-1.dll the process loaded first. The "real" functions are
+// the next layer's, from the loader's link info, instead of vulkan-1.dll's
+// exports; resolve_export never loads a system DLL in this build.
+//
+// One device at a time is ours: the first made with VK_KHR_swapchain, until
+// it is destroyed. tessera_real then holds that device's entry points and
+// its instance's (the next layer's functions are per chain and per driver:
+// another GPU's device, or an instance with other layers, must never reach
+// them). Every other device gets the next layer's functions untouched.
+extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetInstanceProcAddr(VkHandle instance, const char* name);
+namespace {
+constexpr int32_t kStLoaderInstanceInfo = 47, kStLoaderDeviceInfo = 48;  // VK_STRUCTURE_TYPE_LOADER_*_CREATE_INFO
+constexpr int32_t kLayerLinkInfo = 0;                                    // VK_LAYER_LINK_INFO
+struct LayerInstanceLink {
+    LayerInstanceLink* pNext;
+    PFN_GetInstanceProcAddr next_gipa;
+    void* next_gpdpa;
+};
+struct LayerDeviceLink {
+    LayerDeviceLink* pNext;
+    PFN_GetInstanceProcAddr next_gipa;
+    PFN_GetDeviceProcAddr next_gdpa;
+};
+template <class Link>
+struct LayerCreateInfo {  // VkLayerInstanceCreateInfo / VkLayerDeviceCreateInfo (the union's first member)
+    int32_t sType;
+    const void* pNext;
+    int32_t function;
+    Link* link;
+};
+struct InBase {
+    int32_t sType;
+    const InBase* pNext;
+};
+
+template <class Link>
+LayerCreateInfo<Link>* link_info(const void* chain, int32_t st) {
+    for (auto* p = static_cast<const InBase*>(chain); p; p = p->pNext)
+        if (p->sType == st && reinterpret_cast<const LayerCreateInfo<Link>*>(p)->function == kLayerLinkInfo)
+            return const_cast<LayerCreateInfo<Link>*>(reinterpret_cast<const LayerCreateInfo<Link>*>(p));
+    return nullptr;
+}
+
+// The loader's dispatch key: a physical device shares its instance's.
+void* dispatch_key(VkHandle h) { return h ? *static_cast<void**>(h) : nullptr; }
+
+constexpr int kSlots = 16;
+struct InstanceSlot {
+    void* key;
+    VkHandle instance;
+    PFN_GetInstanceProcAddr gipa;
+    uint32_t api;
+};
+struct DeviceSlot {
+    void* key;
+    PFN_GetDeviceProcAddr gdpa;
+};
+SRWLOCK g_layer_lock = SRWLOCK_INIT;
+InstanceSlot g_instances[kSlots];  // by dispatch key; a reused key is overwritten
+DeviceSlot g_devices[kSlots];
+void* g_owned = nullptr;  // dispatch key of our device (under g_layer_lock)
+
+template <class Slot>
+Slot* slot_for(Slot (&slots)[kSlots], void* key, bool add) {
+    Slot* free_slot = nullptr;
+    for (Slot& s : slots) {
+        if (s.key == key) return &s;
+        if (!s.key && !free_slot) free_slot = &s;
+    }
+    return add ? free_slot : nullptr;
+}
+
+constexpr int kInstanceFns[] = {
+    tessera::exports::kvkGetPhysicalDeviceProperties,
+    tessera::exports::kvkGetPhysicalDeviceFeatures2,
+    tessera::exports::kvkEnumerateDeviceExtensionProperties,
+    tessera::exports::kvkGetPhysicalDeviceMemoryProperties,
+    tessera::exports::kvkGetPhysicalDeviceQueueFamilyProperties,
+    tessera::exports::kvkGetPhysicalDeviceSurfaceCapabilitiesKHR,
+};
+constexpr int kDeviceFns[] = {
+    tessera::exports::kvkGetDeviceQueue,      tessera::exports::kvkGetDeviceQueue2,
+    tessera::exports::kvkDestroyDevice,       tessera::exports::kvkCreateSwapchainKHR,
+    tessera::exports::kvkDestroySwapchainKHR, tessera::exports::kvkQueuePresentKHR,
+};
+
+void set_real(int idx, PFN_vkVoidFunction p) {
+    InterlockedExchangePointer(&tessera_real[idx], reinterpret_cast<void*>(p));
+}
+
+// Each call's own next layer (a game's instance may have layers DXVK's has not).
+thread_local PFN_CreateInstance t_next_instance = nullptr;
+VkResult VKAPI layer_next_create_instance(const VkInstanceCreateInfo* ci, const void* alloc, VkHandle* out) {
+    return t_next_instance ? t_next_instance(ci, alloc, out) : -3;  // VK_ERROR_INITIALIZATION_FAILED
+}
+
+// Tessera_vkCreateDevice may call the next vkCreateDevice twice (again
+// without its additions when the driver refuses them): each call starts the
+// next layer from its own link.
+thread_local LayerCreateInfo<LayerDeviceLink>* t_dev_link = nullptr;
+thread_local LayerDeviceLink* t_dev_next = nullptr;
+thread_local PFN_CreateDevice t_next_create = nullptr;
+thread_local PFN_GetDeviceProcAddr t_next_gdpa = nullptr;
+
+VkResult VKAPI layer_next_create_device(VkHandle phys, const VkDeviceCreateInfo* ci, const void* alloc, VkHandle* out) {
+    if (!t_dev_link || !t_next_create) return -3;
+    t_dev_link->link = t_dev_next;
+    const VkResult r = t_next_create(phys, ci, alloc, out);
+    // Our device's entry points before Tessera_vkCreateDevice tracks it.
+    if (r == kSuccess && out && *out)
+        for (const int idx : kDeviceFns) set_real(idx, t_next_gdpa(*out, tessera::exports::kNames[idx]));
+    return r;
+}
+
+bool has_swapchain(const VkDeviceCreateInfo* ci) {
+    for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i)
+        if (ci->ppEnabledExtensionNames[i] && !strcmp(ci->ppEnabledExtensionNames[i], "VK_KHR_swapchain")) return true;
+    return false;
+}
+}  // namespace
+
+extern "C" VkResult VKAPI Layer_vkCreateInstance(const VkInstanceCreateInfo* ci, const void* alloc, VkHandle* out) {
+    auto* li = ci ? link_info<LayerInstanceLink>(ci->pNext, kStLoaderInstanceInfo) : nullptr;
+    if (!li || !li->link) return -3;
+    const PFN_GetInstanceProcAddr gipa = li->link->next_gipa;
+    const auto next = reinterpret_cast<PFN_CreateInstance>(gipa(nullptr, "vkCreateInstance"));
+    if (!next) return -3;
+    li->link = li->link->pNext;
+    set_real(tessera::exports::kvkCreateInstance, reinterpret_cast<PFN_vkVoidFunction>(&layer_next_create_instance));
+    t_next_instance = next;
+    const VkResult r = Tessera_vkCreateInstance(ci, alloc, out);
+    t_next_instance = nullptr;
+    if (r == kSuccess && out && *out) {
+        const uint32_t api = ci->pApplicationInfo ? ci->pApplicationInfo->apiVersion : 0;
+        AcquireSRWLockExclusive(&g_layer_lock);
+        if (InstanceSlot* s = slot_for(g_instances, dispatch_key(*out), true))
+            *s = {dispatch_key(*out), *out, gipa, api ? api : (1u << 22)};
+        ReleaseSRWLockExclusive(&g_layer_lock);
+    }
+    return r;
+}
+
+extern "C" VkResult VKAPI Layer_vkCreateDevice(VkHandle phys, const VkDeviceCreateInfo* ci, const void* alloc,
+                                                VkHandle* out) {
+    auto* li = ci ? link_info<LayerDeviceLink>(ci->pNext, kStLoaderDeviceInfo) : nullptr;
+    if (!li || !li->link || !out) return -3;
+    const PFN_GetInstanceProcAddr gipa = li->link->next_gipa;
+    const PFN_GetDeviceProcAddr gdpa = li->link->next_gdpa;
+    const auto next = reinterpret_cast<PFN_CreateDevice>(gipa(nullptr, "vkCreateDevice"));
+    if (!next || !gdpa) return -3;
+    LayerDeviceLink* const after = li->link->pNext;
+    // Ours: the first device that can present while none is; its instance known.
+    AcquireSRWLockExclusive(&g_layer_lock);
+    const InstanceSlot* inst = slot_for(g_instances, dispatch_key(phys), false);
+    const bool mine = !g_owned && inst && has_swapchain(ci);
+    if (mine) g_owned = reinterpret_cast<void*>(1);  // reserved until the device exists
+    const InstanceSlot owner = inst ? *inst : InstanceSlot{};
+    ReleaseSRWLockExclusive(&g_layer_lock);
+    VkResult r;
+    if (!mine) {
+        li->link = after;
+        r = next(phys, ci, alloc, out);
+    } else {
+        g_inst_api.store(owner.api, std::memory_order_relaxed);
+        for (const int idx : kInstanceFns) set_real(idx, gipa(owner.instance, tessera::exports::kNames[idx]));
+        set_real(tessera::exports::kvkGetInstanceProcAddr, reinterpret_cast<PFN_vkVoidFunction>(gipa));
+        set_real(tessera::exports::kvkGetDeviceProcAddr, reinterpret_cast<PFN_vkVoidFunction>(gdpa));
+        set_real(tessera::exports::kvkCreateDevice, reinterpret_cast<PFN_vkVoidFunction>(&layer_next_create_device));
+        t_dev_link = li;
+        t_dev_next = after;
+        t_next_create = next;
+        t_next_gdpa = gdpa;
+        r = Tessera_vkCreateDevice(phys, ci, alloc, out);
+        t_dev_link = nullptr;
+        t_dev_next = nullptr;
+        t_next_create = nullptr;
+        t_next_gdpa = nullptr;
+    }
+    AcquireSRWLockExclusive(&g_layer_lock);
+    if (r == kSuccess && *out)
+        if (DeviceSlot* s = slot_for(g_devices, dispatch_key(*out), true)) *s = {dispatch_key(*out), gdpa};
+    if (mine) g_owned = r == kSuccess && *out ? dispatch_key(*out) : nullptr;
+    ReleaseSRWLockExclusive(&g_layer_lock);
+    if (mine && r == kSuccess) tessera::logf("vulkan layer: device %p paced", *out);
+    return r;
+}
+
+// Device lookups for a device that is not ours: the next layer's, untouched.
+// Null when the device is ours (or unknown: a lookup without a device).
+static PFN_GetDeviceProcAddr layer_foreign_gdpa(VkHandle device) {
+    if (!device) return nullptr;
+    void* const key = dispatch_key(device);
+    AcquireSRWLockShared(&g_layer_lock);
+    const DeviceSlot* s = key == g_owned ? nullptr : slot_for(g_devices, key, false);
+    const PFN_GetDeviceProcAddr gdpa = s ? s->gdpa : nullptr;
+    ReleaseSRWLockShared(&g_layer_lock);
+    return gdpa;
+}
+
+// Our device destroyed: the next device that can present may be ours.
+static void layer_device_gone(VkHandle device) {
+    void* const key = dispatch_key(device);
+    AcquireSRWLockExclusive(&g_layer_lock);
+    if (DeviceSlot* s = slot_for(g_devices, key, false)) *s = {};
+    if (key && key == g_owned) {
+        g_owned = nullptr;
+        for (const int idx : kDeviceFns) set_real(idx, nullptr);
+        g_present.store(nullptr, std::memory_order_release);
+    }
+    ReleaseSRWLockExclusive(&g_layer_lock);
+}
+
+struct NegotiateLayerInterface {  // VkNegotiateLayerInterface
+    int32_t sType;                // LAYER_NEGOTIATE_INTERFACE_STRUCT (1)
+    void* pNext;
+    uint32_t loaderLayerInterfaceVersion;
+    PFN_GetInstanceProcAddr gipa;
+    PFN_GetDeviceProcAddr gdpa;
+    void* gpdpa;
+};
+// Only with a host in the process: the environment that enables the layer
+// is inherited by child processes, which must not get it.
+extern "C" VkResult VKAPI Tessera_vkNegotiateLoaderLayerInterfaceVersion(NegotiateLayerInterface* info) {
+    if (!info || info->sType != 1 || info->loaderLayerInterfaceVersion < 2) return -3;
+    if (!tessera::session_host_loaded()) return -3;
+    info->loaderLayerInterfaceVersion = 2;
+    info->gipa = &Tessera_vkGetInstanceProcAddr;
+    info->gdpa = &Tessera_vkGetDeviceProcAddr;
+    info->gpdpa = nullptr;
+    return kSuccess;
+}
+#endif
+
 PFN_vkVoidFunction own_device_function(const char* name, PFN_vkVoidFunction p) {
     if (!strcmp(name, "vkGetDeviceQueue")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetDeviceQueue);
     if (!strcmp(name, "vkGetDeviceQueue2")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetDeviceQueue2);
     if (!strcmp(name, "vkDestroyDevice")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkDestroyDevice);
+#ifdef TESSERA_VULKAN_LAYER
+    if (!strcmp(name, "vkCreateInstance")) return reinterpret_cast<PFN_vkVoidFunction>(&Layer_vkCreateInstance);
+    if (!strcmp(name, "vkCreateDevice")) return reinterpret_cast<PFN_vkVoidFunction>(&Layer_vkCreateDevice);
+#else
     if (!strcmp(name, "vkCreateInstance")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkCreateInstance);
     if (!strcmp(name, "vkCreateDevice")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkCreateDevice);
+#endif
     if (!strcmp(name, "vkCreateSwapchainKHR"))
         return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkCreateSwapchainKHR);
     if (!strcmp(name, "vkDestroySwapchainKHR"))
@@ -1646,6 +1894,9 @@ PFN_vkVoidFunction own_device_function(const char* name, PFN_vkVoidFunction p) {
 
 // Device-level lookups: present gets the wrapper.
 extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetDeviceProcAddr(VkHandle device, const char* name) {
+#ifdef TESSERA_VULKAN_LAYER
+    if (const PFN_GetDeviceProcAddr foreign = layer_foreign_gdpa(device)) return foreign(device, name);
+#endif
     const auto gdpa = real<PFN_GetDeviceProcAddr>(tessera::exports::kvkGetDeviceProcAddr);
     if (!gdpa) return nullptr;
     const PFN_vkVoidFunction p = gdpa(device, name);
@@ -1658,6 +1909,22 @@ extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetDeviceProcAddr(VkHandle device,
 }
 
 extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetInstanceProcAddr(VkHandle instance, const char* name) {
+#ifdef TESSERA_VULKAN_LAYER
+    // The layer's own creation entry points; everything else is this
+    // instance's next layer, untouched (device functions are given per device).
+    if (!name) return nullptr;
+    if (!strcmp(name, "vkCreateInstance")) return reinterpret_cast<PFN_vkVoidFunction>(&Layer_vkCreateInstance);
+    if (!strcmp(name, "vkGetInstanceProcAddr"))
+        return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetInstanceProcAddr);
+    if (!strcmp(name, "vkGetDeviceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetDeviceProcAddr);
+    if (!strcmp(name, "vkCreateDevice")) return reinterpret_cast<PFN_vkVoidFunction>(&Layer_vkCreateDevice);
+    if (!instance) return nullptr;
+    AcquireSRWLockShared(&g_layer_lock);
+    const InstanceSlot* s = slot_for(g_instances, dispatch_key(instance), false);
+    const PFN_GetInstanceProcAddr next = s ? s->gipa : nullptr;
+    ReleaseSRWLockShared(&g_layer_lock);
+    return next ? next(instance, name) : nullptr;
+#endif
     const auto gipa = real<PFN_GetInstanceProcAddr>(tessera::exports::kvkGetInstanceProcAddr);
     if (!gipa) return nullptr;
     const PFN_vkVoidFunction p = gipa(instance, name);

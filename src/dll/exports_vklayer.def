@@ -1,0 +1,5 @@
+; Tessera Vulkan layer (tessera_vklayer.dll): the loader negotiates, then asks these two.
+EXPORTS
+    vkNegotiateLoaderLayerInterfaceVersion=Tessera_vkNegotiateLoaderLayerInterfaceVersion
+    vkGetInstanceProcAddr=Tessera_vkGetInstanceProcAddr
+    vkGetDeviceProcAddr=Tessera_vkGetDeviceProcAddr
