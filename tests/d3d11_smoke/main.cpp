@@ -9,6 +9,7 @@
 //   d3d11_smoke --limiter-lifetime [d3d12]   GPU feedback never keeps the device alive (limiter_bench.cpp)
 //   d3d11_smoke --osd [d3d11|d3d12] [bmp]   the on-screen display's box lands in the back buffer (limiter_bench.cpp)
 //   d3d11_smoke --limiter-gpubench <fps>   limiter GPU feedback on a GPU-bound load (limiter_bench.cpp)
+//   d3d11_smoke --limiter-display <fps> [frames]   the same load on screen, timed by the display (limiter_bench.cpp)
 //   d3d11_smoke --verify <sessions dir> [fps]   check the newest session file;
 //       with fps, also check that the frame limiter held that rate
 #include <d3d11_3.h>
@@ -31,6 +32,7 @@ int limiter_report(const wchar_t* dir, const wchar_t* csv, int fps);
 int limiter_lifetime(bool d3d12);
 int osd_mode(bool d3d12, const wchar_t* bmp);
 int limiter_gpubench(int fps);
+int limiter_display(int fps, int frames);
 
 namespace {
 int fail(const char* what, HRESULT hr = S_OK) {
@@ -1585,6 +1587,8 @@ int wmain(int argc, wchar_t** argv) {
     if (argc >= 4 && wcscmp(argv[1], L"--limiter-bench") == 0)
         return limiter_bench(_wtoi(argv[2]), argv[3], argc >= 5 && wcscmp(argv[4], L"d3d12") == 0);
     if (argc >= 3 && wcscmp(argv[1], L"--limiter-gpubench") == 0) return limiter_gpubench(_wtoi(argv[2]));
+    if (argc >= 3 && wcscmp(argv[1], L"--limiter-display") == 0)
+        return limiter_display(_wtoi(argv[2]), argc >= 4 ? _wtoi(argv[3]) : 600);
     if (argc >= 2 && wcscmp(argv[1], L"--osd") == 0) return osd_mode(argc >= 3 && wcscmp(argv[2], L"d3d12") == 0, argc >= 4 ? argv[3] : nullptr);
     if (argc >= 2 && wcscmp(argv[1], L"--limiter-lifetime") == 0)
         return limiter_lifetime(argc >= 3 && wcscmp(argv[2], L"d3d12") == 0);

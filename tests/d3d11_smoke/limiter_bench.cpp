@@ -301,6 +301,153 @@ int limiter_report(const wchar_t* dir, const wchar_t* csv, int fps) {
     return 0;
 }
 
+// --limiter-display <fps> [frames]: the bench's load in a borderless window
+// covering the primary monitor (independent flip, so the display's frame
+// statistics are real), flip model with 4 buffers. Each present's time on
+// screen comes from DXGI's frame statistics; the game's clock is
+// QueryPerformanceCounter through the import table (the console clock's when
+// on), latency is measured with the real clock. Prints the display's cadence:
+// frames shown more than 1.5 intervals after the one before (a hitch), the
+// animation error (the game's frame time against its time on screen) and the
+// latency from frame start to screen.
+int limiter_display(int fps, int frames) {
+    if (fps < 20 || frames < 120) return bench_fail("fps or frames");
+    using Qpc = BOOL(WINAPI*)(LARGE_INTEGER*);
+    const auto real_qpc_fn = reinterpret_cast<Qpc>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "QueryPerformanceCounter"));
+    if (!real_qpc_fn) return bench_fail("real clock");
+    const auto real_qpc = [&] {
+        LARGE_INTEGER t;
+        real_qpc_fn(&t);
+        return t.QuadPart;
+    };
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"tessera_limiter_display";
+    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    RegisterClassW(&wc);
+    const int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    const HWND wnd = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"limiter display", WS_POPUP | WS_VISIBLE, 0, 0,
+                                     w, h, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!wnd) return bench_fail("window");
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    IDXGIFactory2* factory = nullptr;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev,
+                                 nullptr, &ctx)) ||
+        FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+        return bench_fail("device");
+    DXGI_SWAP_CHAIN_DESC1 d = {};
+    d.Width = static_cast<UINT>(w);
+    d.Height = static_cast<UINT>(h);
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    d.BufferCount = 4;
+    d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    IDXGISwapChain1* sc = nullptr;
+    if (FAILED(factory->CreateSwapChainForHwnd(dev, wnd, &d, nullptr, nullptr, &sc))) return bench_fail("swap chain");
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    const double interval = double(freq.QuadPart) / fps, ms = 1000.0 / freq.QuadPart;
+    struct Frame {
+        int64_t start, real_start;
+        UINT id;
+        int kind;
+    };
+    std::vector<Frame> fr;
+    fr.reserve(frames);
+    std::vector<std::pair<UINT, int64_t>> shown;  // present id -> first time seen on screen
+    shown.reserve(frames * 2);
+    const auto poll = [&] {
+        DXGI_FRAME_STATISTICS st;
+        if (SUCCEEDED(sc->GetFrameStatistics(&st)) && st.PresentCount &&
+            (shown.empty() || shown.back().first != st.PresentCount))
+            shown.push_back({st.PresentCount, st.SyncQPCTime.QuadPart});
+    };
+    uint32_t rng = 12345;
+    const float grey[4] = {0.02f, 0.02f, 0.02f, 1.0f};
+    // TESSERA_DISPLAY_SYNC=<n>: present with that sync interval (DXGI's own behaviour, without a cap).
+    wchar_t sync_text[8] = {};
+    const UINT sync = GetEnvironmentVariableW(L"TESSERA_DISPLAY_SYNC", sync_text, 8) ? _wtoi(sync_text) : 0;
+    for (int i = 0; i < 60; ++i) sc->Present(0, 0);  // settle into independent flip
+    for (int i = 0; i < frames; ++i) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        const int64_t start = qpc(), real_start = real_qpc();
+        const int64_t end = start + static_cast<int64_t>(frame_work(i, rng) * interval);
+        while (qpc() < end) YieldProcessor();
+        ID3D11Texture2D* bb = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        sc->GetBuffer(0, IID_PPV_ARGS(&bb));
+        dev->CreateRenderTargetView(bb, nullptr, &rtv);
+        ctx->ClearRenderTargetView(rtv, grey);
+        rtv->Release();
+        bb->Release();
+        if (FAILED(sc->Present(sync, 0))) return bench_fail("present");
+        UINT id = 0;
+        sc->GetLastPresentCount(&id);
+        fr.push_back({start, real_start, id, frame_kind(i)});
+        poll();
+    }
+    const int64_t until = real_qpc() + freq.QuadPart / 4;
+    while (real_qpc() < until) {
+        poll();
+        Sleep(1);
+    }
+    sc->Release();
+    factory->Release();
+    ctx->Release();
+    dev->Release();
+    DestroyWindow(wnd);
+
+    std::vector<double> anim, lat;
+    int hitches = 0, pairs = 0, mapped = 0;
+    size_t s = 0;
+    std::vector<int64_t> disp(fr.size(), 0);
+    for (size_t i = 0; i < fr.size(); ++i) {
+        while (s < shown.size() && shown[s].first < fr[i].id) ++s;
+        if (s < shown.size() && shown[s].first == fr[i].id) {
+            disp[i] = shown[s].second;
+            ++mapped;
+        }
+    }
+    for (size_t i = 1; i < fr.size(); ++i) {
+        if (!disp[i]) continue;
+        lat.push_back((disp[i] - fr[i].real_start) * ms);
+        if (!disp[i - 1]) continue;
+        const double gap = (disp[i] - disp[i - 1]) * ms;
+        ++pairs;
+        hitches += gap > 1500.0 / fps;
+        anim.push_back(std::fabs((fr[i].start - fr[i - 1].start) * ms - gap));
+    }
+    if (anim.empty()) return bench_fail("no frame statistics (composed, not independent flip?)");
+    // TESSERA_DISPLAY_CSV=<path>: the frames, for a closer look.
+    wchar_t csv[MAX_PATH];
+    FILE* f = nullptr;
+    if (GetEnvironmentVariableW(L"TESSERA_DISPLAY_CSV", csv, MAX_PATH) && !_wfopen_s(&f, csv, L"w") && f) {
+        std::fprintf(f, "i,kind,start_ms,real_start_ms,shown_ms\n");
+        const int64_t t0 = fr[0].real_start;
+        for (size_t i = 0; i < fr.size(); ++i)
+            std::fprintf(f, "%zu,%d,%.3f,%.3f,%.3f\n", i, fr[i].kind, (fr[i].start - fr[0].start) * ms,
+                         (fr[i].real_start - t0) * ms, disp[i] ? (disp[i] - t0) * ms : -1.0);
+        std::fclose(f);
+    }
+    const auto pct = [](std::vector<double> v, double p) {
+        std::sort(v.begin(), v.end());
+        return v[std::min(v.size() - 1, static_cast<size_t>(p * v.size()))];
+    };
+    double asum = 0, lsum = 0;
+    int over = 0;
+    for (double a : anim) asum += a, over += a > 1.0;
+    for (double l : lat) lsum += l;
+    std::printf("display: %d/%zu frames seen, hitches %d/%d, animation error mean=%.3f p99=%.3f ms over 1 ms=%d, "
+                "latency mean=%.2f p99=%.2f ms\n",
+                mapped, fr.size(), hitches, pairs, asum / anim.size(), pct(anim, 0.99), over, lsum / lat.size(),
+                pct(lat, 0.99));
+    return 0;
+}
+
 // A game the GPU cannot keep at the cap: light CPU work, GPU work (texture
 // copies) calibrated to 1.3 intervals. Latency = frame start -> GPU done with
 // the frame, timed by a thread waiting on the app's own fence. Prints
