@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cstring>
 
+#include "clock.h"
 #include "log.h"
 #include "low_latency.h"
 #include "memory.h"
@@ -247,9 +248,27 @@ bool in_image(const void* p) {
 }
 // Points one module's GetProcAddress imports at ours. False while the
 // loader has not bound them yet (it announces a DLL before binding it).
-bool patch_module(uint8_t* base, bool stream_only = false) {
+// `only`: 0 every group, else only the stream I/O (kOnlyStream) or clock
+// (kOnlyClock) imports, for a group turned on after the modules loaded.
+constexpr int kOnlyStream = 1, kOnlyClock = 2;
+// P7: the game's own code only, the exe or an engine module (Unity's player,
+// IL2CPP's game code). Middleware in the folder (frame generation, upscalers,
+// chained layers, audio, store SDKs) compares its clock with the display's and
+// the driver's, which the console clock does not move.
+bool clock_module(uint8_t* base) {
+    if (base == reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr))) return true;
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(reinterpret_cast<HMODULE>(base), path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
+    const wchar_t* file = wcsrchr(path, L'\\');
+    file = file ? file + 1 : path;
+    return _wcsicmp(file, L"UnityPlayer.dll") == 0 || _wcsicmp(file, L"GameAssembly.dll") == 0;
+}
+bool patch_module(uint8_t* base, int only = 0) {
+    const bool stream_only = only != 0;
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
     if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE) return true;
+    const bool clock_here = only != kOnlyStream && clock_import_wanted("QueryPerformanceCounter") && clock_module(base);
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) return true;
     const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
@@ -265,10 +284,12 @@ bool patch_module(uint8_t* base, bool stream_only = false) {
             if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
             auto* by_name = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
             const char* const name = reinterpret_cast<const char*>(by_name->Name);
-            const bool stream = g_stream_imports.load(std::memory_order_relaxed) && stream_import_wanted(name);
+            const bool stream = only != kOnlyClock && g_stream_imports.load(std::memory_order_relaxed) &&
+                                stream_import_wanted(name);
+            const bool clock = clock_here && clock_import_wanted(name);
             const bool gpa = !stream_only && std::strcmp(name, "GetProcAddress") == 0;
             const bool latency = !stream_only && latency_import_wanted(name);
-            if (!stream && !gpa && !latency && (stream_only || !memory_import_wanted(name))) continue;
+            if (!stream && !clock && !gpa && !latency && (stream_only || !memory_import_wanted(name))) continue;
             void* const current = reinterpret_cast<void*>(iat->u1.Function);
             if (iat->u1.Function == names->u1.AddressOfData || (prebound && !in_image(current))) {
                 bound = false;  // still the name entry
@@ -276,6 +297,11 @@ bool patch_module(uint8_t* base, bool stream_only = false) {
             }
             if (latency) {
                 if (void* h = latency_import_hook(name, current))
+                    write_slot(reinterpret_cast<void* volatile*>(&iat->u1.Function), h);
+                continue;
+            }
+            if (clock) {
+                if (void* h = clock_import_hook(name, current))
                     write_slot(reinterpret_cast<void* volatile*>(&iat->u1.Function), h);
                 continue;
             }
@@ -475,8 +501,10 @@ void reflex_sleep(IUnknown* device) {
 
 bool reflex_game_owned() { return g_game_reflex.load(std::memory_order_relaxed); }
 
-void activate_stream_imports() {
-    g_stream_imports.store(true, std::memory_order_relaxed);
+namespace {
+// Patches one import group in the game modules already loaded (later ones go
+// through on_dll with every group).
+void patch_loaded(int only) {
     HMODULE mods[512];
     DWORD bytes = 0;
     if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &bytes)) return;
@@ -490,9 +518,19 @@ void activate_stream_imports() {
         wchar_t path[MAX_PATH];
         const DWORD len = GetModuleFileNameW(held, path, MAX_PATH);
         if (held == exe || (len && len < MAX_PATH && in_game_dir(path, len)))
-            patch_module(reinterpret_cast<uint8_t*>(held), true);
+            patch_module(reinterpret_cast<uint8_t*>(held), only);
         FreeLibrary(held);
     }
+}
+}  // namespace
+
+void activate_stream_imports() {
+    g_stream_imports.store(true, std::memory_order_relaxed);
+    patch_loaded(kOnlyStream);
+}
+
+void activate_clock_imports() {
+    if (g_self) patch_loaded(kOnlyClock);  // not in safe mode (no import patching at all)
 }
 
 // ---- The driver's V-Sync override for this game (limiter_vblank): forced on,

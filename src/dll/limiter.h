@@ -135,6 +135,15 @@ uint32_t game_frame_start(int rate_mhz, int mode);
 // The chain being paced (null before any). Never blocks.
 const void* primary();
 
+// P7 console clock: called at each frame start the limiter releases (the
+// present returned in kPresentEdge, the start hold ended in kLowLatency, or
+// game_frame_start) with the time that start should read, in QPC ticks (the
+// frame's present target minus two intervals, on every path), the real time
+// now, and the largest offset between them to keep (three intervals). Not
+// called in kFrameStart.
+using FrameClock = void (*)(int64_t want, int64_t now, int64_t bound);
+void set_frame_clock(FrameClock fn);
+
 // Forgets the cadence and prediction (another pacer took over, or resumed).
 void reset();
 }  // namespace tessera::limiter

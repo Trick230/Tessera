@@ -181,6 +181,14 @@ Measure cache reuse per shader stage and pipeline on the tested GPU and driver. 
 - **P3 Frame latency** — `SetMaximumFrameLatency`, waitable object.
 - **P4 CPU sets** — the thread that calls `Present` on P-cores (hybrid CPUs).
 - **P5 Process** — timer resolution, EcoQoS off (`SetProcessInformation`), moderate priority.
+- **P7 Console clock** — a console's locked frame rate on PC: (a) the game's `QueryPerformanceCounter`
+  (import table of the exe and its engine module, never middleware) gets an offset set at each frame start
+  the limiter releases, so that start reads its present target minus two intervals: the game's frame time
+  equals its time on screen, not the jitter of when it started. Monotonic per thread, within three intervals
+  of real time; off when another tool wraps the clock.
+  (b) Next: an elastic queue, frames running one or two ahead of a fixed-cadence present queue, each given
+  the clock of the blank it will be shown at, so a spike shorter than the queue's slack is not seen
+  (latency of the queue; its own mode, not the default).
 - **P6 No back-off** — by the author's decision, a cap the user turned on never yields: not to Reflex or
   NVAPI sleep intervals, `VK_NV_low_latency2`, frame generation runtimes, RTSS or the NVIDIA limiter.
 
@@ -375,7 +383,11 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
    Unreal `.upipelinecache` (S2) and Unity variant collections. Still unbuilt without a recording: OpenGL
    (GLSL) and D3D9 warm-up, Vulkan ray tracing. A Godot game with baked shaders and one with an encrypted
    pack.
-1. Limiter: check the new defaults in FF7R (`limiter_reflex` and `limiter_vblank` on, mode 0 after the
+1. P7 console clock (2026-12-07: part (a) built, `console_clock`, off; bench animation error on the cadence
+   0.031-0.036 -> 0.002 ms in mode 1, with a worker thread reading the clock): measure in a game with the layer's own metric (PresentMon's animation
+   error uses the present return, not the game's clock), then part (b), the elastic queue, which is where
+   the bench's late frames (41 of 479 over 1 ms, all after heavy frames and stutters) would go.
+   Limiter: check the new defaults in FF7R (`limiter_reflex` and `limiter_vblank` on, mode 0 after the
    flush change), then on more games and against the NVIDIA limiter, Steam and Special K;
    `limiter_game_sleep` with Reflex, Anti-Lag 2, XeLL, their markers and with frame generation; the FSR 3.1
    frame generation hold is unmeasured. Unmeasured too: the vblank lock on a VRR display with a divisor cap,

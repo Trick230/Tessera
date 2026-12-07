@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cwchar>
 
+#include "clock.h"
+#include "limiter.h"
 #include "config.h"
 #include "overlay.h"
 #include "dedup.h"
@@ -193,6 +195,7 @@ DWORD WINAPI writer_main(void*) {
             if (last && static_cast<uint64_t>(last) - g_init_qpc > 60 * static_cast<uint64_t>(g_freq.QuadPart)) {
                 write_counter(0);
                 logf("session stable, crash counter cleared");
+                clock_report();
                 stable = true;
             }
         }
@@ -284,6 +287,9 @@ BOOL CALLBACK init_once(PINIT_ONCE, void*, void**) {
     CloseHandle(th);
     g_enabled = true;
     stream_start(g_exe_path);
+    // P7: needs the limiter's cadence and its frame starts (modes 0 and 1).
+    if (config().console_clock && (config().fps_limit_mhz || config().fps_auto) && config().limiter_mode != limiter::kFrameStart)
+        clock_activate();
     return TRUE;
 }
 }  // namespace
