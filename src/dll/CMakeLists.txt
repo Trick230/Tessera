@@ -30,6 +30,7 @@ set(layer_sources
   pacing.cpp
   limiter.cpp
   clock.cpp
+  cores.cpp
   low_latency.cpp
   osd.cpp
   overlay.cpp

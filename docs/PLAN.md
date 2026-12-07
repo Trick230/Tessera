@@ -180,6 +180,10 @@ Measure cache reuse per shader stage and pipeline on the tested GPU and driver. 
   after `Present`. Off by default until validated in real games.
 - **P3 Frame latency** — `SetMaximumFrameLatency`, waitable object.
 - **P4 CPU sets** — the thread that calls `Present` on P-cores (hybrid CPUs).
+- **P8 Core partition** — a console's dedicated cores inside the game process: the presenting thread and
+  up to two busy threads of the game's own modules (found at run time by their CPU time) each get a physical
+  performance core with its hyper-threading sibling, the rest of the process the other CPUs. Off by default
+  (`core_partition`); bench under full CPU load: missed intervals 135-150 -> 2-6 of 475, unchanged without load.
 - **P5 Process** — timer resolution, EcoQoS off (`SetProcessInformation`), moderate priority.
 - **P7 Console clock** — a console's locked frame rate on PC: (a) the game's `QueryPerformanceCounter`
   (import table of the exe and its engine module, never middleware) gets an offset set at each frame start
@@ -388,7 +392,10 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
    Unreal `.upipelinecache` (S2) and Unity variant collections. Still unbuilt without a recording: OpenGL
    (GLSL) and D3D9 warm-up, Vulkan ray tracing. A Godot game with baked shaders and one with an encrypted
    pack.
-1. P7 console clock (2026-12-07: part (a) built, `console_clock`, off; bench animation error on the cadence
+1. P8 core partition (2026-12-07, `core_partition`, off): measure in FF7R (game, render and RHI threads)
+   with PresentMon, off/on, two rounds, then decide the default. Then B (D3D12 asynchronous residency,
+   `EnqueueMakeResident` ahead of use when over budget) once an over-budget D3D12 case is measured.
+   P7 console clock (2026-12-07: part (a) built, `console_clock`, off; bench animation error on the cadence
    0.031-0.036 -> 0.002 ms in mode 1, with a worker thread reading the clock; on screen, mode 0 locked at
    240 Hz, `--limiter-display`: 0.51 -> 0.49-0.50 ms mean, the rest is the bench's stutters): measure in a
    game with mode 1, where the start hold jitters most (PresentMon's animation error uses the present

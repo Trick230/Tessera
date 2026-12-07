@@ -8,6 +8,7 @@ struct Config {
     bool process = true;        // P5: EcoQoS off, 1 ms timer resolution
     bool priority = true;       // P5: above-normal priority when the game runs at normal
     bool present_cpu_sets = true;   // P4: select performance cores for the presenting thread (hybrid CPUs only)
+    bool core_partition = false;    // P8: critical threads each get a physical performance core to themselves (replaces P4)
     bool residency = true;      // M2: eviction priority of render targets and buffers
     int fps_limit_mhz = 0;      // P1: frame limiter in millihertz (59.94 fps = 59940), 0 = off
     bool fps_auto = false;      // P1: fps_limit=auto, a VRR cap below the monitor's refresh rate

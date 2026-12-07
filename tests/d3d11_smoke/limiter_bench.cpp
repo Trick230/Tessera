@@ -59,6 +59,13 @@ struct Row {
     int kind;
 };
 
+// Keeps a CPU busy until stopped.
+DWORD WINAPI load_main(void* p) {
+    auto& stop = *static_cast<std::atomic<bool>*>(p);
+    while (!stop.load(std::memory_order_relaxed)) YieldProcessor();
+    return 0;
+}
+
 // Reads the clock about every `step` ticks until stopped.
 struct ClockWorker {
     std::atomic<bool> stop{false};
@@ -185,6 +192,31 @@ int limiter_bench(int fps, const wchar_t* csv, bool d3d12) {
         wth = CreateThread(nullptr, 0, clock_worker_main, &worker, 0, nullptr);
         if (!wth) return bench_fail("worker thread");
     }
+    // TESSERA_BENCH_LOAD=<n>: n threads keeping a CPU busy all along (a loaded
+    // job system), and TESSERA_BENCH_WARMUP=<frames> presented first and not
+    // measured (the core partition finds its threads in a few seconds).
+    wchar_t env[16] = {};
+    const int load = GetEnvironmentVariableW(L"TESSERA_BENCH_LOAD", env, 16) ? std::clamp(_wtoi(env), 0, 64) : 0;
+    const int warmup = GetEnvironmentVariableW(L"TESSERA_BENCH_WARMUP", env, 16) ? std::clamp(_wtoi(env), 0, 3600) : 0;
+    static std::atomic<bool> load_stop;  // static: loaders outlive an early return (the process ends then)
+    load_stop.store(false);
+    HANDLE loaders[64] = {};
+    for (int i = 0; i < load; ++i)
+        loaders[i] = CreateThread(nullptr, 0, load_main, &load_stop, 0, nullptr);
+    bool warm_ok = true;
+    for (int i = 0; i < warmup && warm_ok; ++i) {
+        const int64_t end = qpc() + static_cast<int64_t>(0.45 * interval);
+        while (qpc() < end) YieldProcessor();
+        warm_ok = SUCCEEDED(sc->Present(0, 0));
+    }
+    if (!warm_ok) {
+        load_stop.store(true);
+        worker.stop.store(true);
+        for (int i = 0; i < load; ++i)
+            if (loaders[i]) WaitForSingleObject(loaders[i], INFINITE);
+        if (wth) WaitForSingleObject(wth, INFINITE);
+        return bench_fail("present");
+    }
     if (FAILED(sc->Present(0, 0))) return bench_fail("initial present");
     for (int i = 0; i < kFrames; ++i) {
         const int64_t start = qpc();
@@ -198,6 +230,12 @@ int limiter_bench(int fps, const wchar_t* csv, bool d3d12) {
         WaitForSingleObject(wth, INFINITE);
         CloseHandle(wth);
     }
+    load_stop.store(true);
+    for (int i = 0; i < load; ++i)
+        if (loaders[i]) {
+            WaitForSingleObject(loaders[i], INFINITE);
+            CloseHandle(loaders[i]);
+        }
     sc->Release();
     keep->Release();
     DestroyWindow(wnd);

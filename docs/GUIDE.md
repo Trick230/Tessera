@@ -61,6 +61,7 @@ have a switch in the app. Everything below is **off by default**, except the two
 | `rt_recycle=1` | Keeps released large render targets and hands them back on an identical create. Set by the app when it installs the layer in an Unreal game. |
 | `flip_model=1` | Flip presentation for blit-model swap chains in borderless windows. |
 | `present_cpu_sets=0` | On by default: puts the presenting thread on performance cores (hybrid CPUs only; does nothing elsewhere). `0` turns it off. |
+| `core_partition=1` | Gives the presenting thread and the busiest game threads (a third of the performance cores at most) a physical core each, which the rest of the process keeps off (P8). Replaces `present_cpu_sets` when on. |
 | `texture_dedup=1` | Shares byte-identical immutable textures on the same device. The game gets the same object for each copy, so a game that stores its own data on a texture object (private data) or expects distinct pointers can misbehave. |
 | `stream_io=1` / `2` | Learn file reads / replay them as low-priority prefetch on the next launch. `stream_root` overrides the asset folder. |
 | `mip_prediction=1` | Learns which textures are bound together; with `stream_io`, prefetches matching file ranges. |
@@ -339,6 +340,25 @@ These are D3D11 previews, off by default, in the app's Textures tab; P4 (perform
 
 - **P4** `present_cpu_sets=1` (default) selects performance cores for the presenting thread on a hybrid CPU, unless
   the game already set CPU sets.
+- **P8** `core_partition=1` (off by default; replaces P4 when on): the game's critical threads each get a
+  physical performance core that no other thread of the process uses (both logical processors, so nothing of
+  the game shares it through hyper-threading), as a console gives its game dedicated cores. The process
+  default CPU sets become every CPU but the reserved cores (this moves every thread of the process without
+  sets of its own, overlays' and the driver's included, off those cores); a reserved thread runs on its core
+  and, when work from outside the game holds that core, on any CPU not reserved for another thread.
+  Critical: the thread that presents (always; the least busy other reservation gives way), then the busiest
+  threads of the game's own code (started in the exe, its engine module or the C runtime, as `std::thread`
+  does; not middleware in its folder) that keep a core 35% busy two seconds in a row. At most a third of the
+  performance cores (two on an 8-core CPU, up to three). Found while the game runs, checked every second; a
+  reserved thread keeps its core while 15% busy (the presenter while it presents) or until a thread 20
+  points busier takes it. The most favoured cores (highest boost) go first, core 0 last; parked cores are
+  skipped. Off on CPUs with fewer than six physical performance cores, with more than one processor group, or
+  with the performance cores under more than one last-level cache (dual-die CPUs such as dual-CCD X3D parts,
+  whose driver picks the die); stops for good when the game sets CPU sets, pins two or more of its threads
+  itself, or another tool changes the process default, undoing only what is still its own. Bench, 60 FPS,
+  mode 1, i7-13700F, a busy thread on each of the 24 CPUs: intervals missed 135-150 -> 2-6 of 475, cadence
+  rms 3.5-3.6 -> 0.28-0.42 ms, latency p99 22-23 -> 12.5-12.9 ms; no load: the same (3 rounds, rms 0.25).
+  The log shows `core partition: thread <id> (present|game, <busy>%) has core <n> to itself`.
 - **M8** `texture_dedup=1` verifies every pixel or compressed block (row padding excluded) before sharing.
   It covers single-slice BC and 8-bit RGBA/BGRA textures up to 2 MiB. The session counts eligible textures,
   avoided creates and bytes avoided.

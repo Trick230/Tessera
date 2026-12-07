@@ -13,6 +13,7 @@
 #include "clock.h"
 #include "limiter.h"
 #include "config.h"
+#include "cores.h"
 #include "overlay.h"
 #include "dedup.h"
 #include "log.h"
@@ -181,7 +182,8 @@ DWORD WINAPI writer_main(void*) {
             memory_background_tick();
             workset_background_tick();
             residency_background_tick();
-            if (config().present_cpu_sets) present_cpu_sets_tick();
+            if (config().core_partition) core_partition_tick();
+            else if (config().present_cpu_sets) present_cpu_sets_tick();
             if (config().texture_dedup) dedup_background_tick();
         }
         shaders_background_tick();
