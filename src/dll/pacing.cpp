@@ -639,26 +639,24 @@ UINT pace_present_sync(const void* chain, UINT sync, UINT* flags) {
     return static_cast<UINT>(n);
 }
 
-// Under DXVK: how much earlier than the Vulkan layer's own target the game
-// thread is released (DXVK's submission and present on its thread).
-constexpr int kDxvkMarginUs = 2000;
-
 // D3D11/D3D12: with the swap chain's GPU fence (limiter mode 1) and, with
 // limiter_vblank, the display's vblank clock.
 uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     track_display(sc, nullptr, sc);
     const int rate = cap_mhz();
     if (rate <= 0) return 0;
+    // Handed off (host.h): Tessera's Vulkan layer paces at DXVK's present; here
+    // the limiter only keeps its grid for the console clock (P7), no waits.
+    if (session_handed_off()) {
+        limiter::set_clock_only(true);
+        return limiter::before_present(sc, rate, config().limiter_mode, nullptr, nullptr);
+    }
     limiter::VblankClock clock = g_vblank_clock;
     const limiter::VblankClock* vb = nullptr;
     if (config().limiter_vblank) {
-        // Handed off (host.h): DXVK presents later on its own thread, where the
-        // Vulkan layer aligns the frame to its blank; the game thread is released
-        // that much earlier, and the sync interval stays the game's.
-        const bool handed = session_handed_off();
-        limiter::set_vblank_lead(config().limiter_vblank_lead_us + (handed ? kDxvkMarginUs : 0));
+        limiter::set_vblank_lead(config().limiter_vblank_lead_us);
         limiter::set_tearline(config().limiter_tearline_us);
-        clock.can_hold = !handed;  // pace_present_sync picks the sync interval
+        clock.can_hold = true;  // pace_present_sync picks the sync interval
         // Without V-Sync a flip model present tears only with ALLOW_TEARING in
         // a window covering its monitor (independent flip; else the compositor
         // shows it at a blank); exclusive full screen always.
@@ -736,8 +734,9 @@ uint32_t pace_after_present(IDXGISwapChain* sc) {
     // The driver's sleep comes first. The limiter's own GPU hold stays on with
     // it: in a GPU-bound bench injected Reflex alone left ~1 s of frames queued
     // (the hold: ~27 ms), and with Reflex working the hold finds nothing to wait for.
-    reflex_frame_start(sc);
     const int rate = cap_mhz();
+    if (session_handed_off()) return rate > 0 ? limiter::after_present(sc, rate, config().limiter_mode, nullptr) : 0;
+    reflex_frame_start(sc);
     if (rate <= 0) return 0;
     ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
     return limiter::after_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr);

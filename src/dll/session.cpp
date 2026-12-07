@@ -670,7 +670,7 @@ bool host_hand_off() {
             if (a == 1) {
                 tessera::g_handed_off.store(true, std::memory_order_relaxed);
                 tessera::logf("vulkan layer aligns DXVK's presents to the display and owns the OSD and frame records; "
-                              "the D3D11 limiter paces the game thread ahead of it");
+                              "the D3D11 layer keeps the game's clock on the cadence (P7), no waits on the game thread");
             } else {
                 tessera::logf("vulkan layer in this process, but the next layer is not DXVK: the D3D11 limiter stays");
             }
