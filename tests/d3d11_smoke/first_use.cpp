@@ -208,3 +208,80 @@ int first_use_probe(const wchar_t* variant, int count) {
     }
     return 0;
 }
+
+// Driver probe (--create-burst): the CPU cost of a level's worth of resources
+// created with initial data in one go (FF7R's load-in frame: ~3900 vertex
+// buffers, ~4000 index buffers, ~1000 BC textures, ~600 MB). Per kind: total
+// ms, us per call and GB/s, on one thread and split over 4.
+namespace {
+struct BurstArgs {
+    ID3D11Device* dev;
+    int from, to;
+    double ms;
+};
+std::vector<unsigned char> g_burst_data;
+
+void burst_create(ID3D11Device* dev, int i, std::vector<ComPtr<ID3D11DeviceChild>>& keep) {
+    // 3 buffers (60 KB vertex, 15 KB index, 60 KB vertex) and 1 in 8 a 512^2 BC7 texture with mips.
+    D3D11_SUBRESOURCE_DATA init = {g_burst_data.data(), 0, 0};
+    D3D11_BUFFER_DESC bd = {};
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    for (const UINT size_bind : {60u << 10 | 1u, 15u << 10 | 2u}) {
+        bd.ByteWidth = size_bind & ~0x3FFu;
+        bd.BindFlags = (size_bind & 1) ? D3D11_BIND_VERTEX_BUFFER : D3D11_BIND_INDEX_BUFFER;
+        ComPtr<ID3D11Buffer> b;
+        if (SUCCEEDED(dev->CreateBuffer(&bd, &init, &b))) keep.push_back(b);
+    }
+    if (i % 8 == 0) {
+        D3D11_TEXTURE2D_DESC d = {};
+        d.Width = d.Height = 512;
+        d.MipLevels = 10;
+        d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_BC7_UNORM;
+        d.SampleDesc.Count = 1;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA m[10];
+        for (int k = 0; k < 10; ++k) {
+            const int w = (512 >> k) < 4 ? 4 : 512 >> k;
+            m[k] = {g_burst_data.data(), static_cast<UINT>(w / 4 * 16), 0};
+        }
+        ComPtr<ID3D11Texture2D> t;
+        if (SUCCEEDED(dev->CreateTexture2D(&d, m, &t))) keep.push_back(t);
+    }
+}
+
+DWORD WINAPI burst_main(void* p) {
+    auto* a = static_cast<BurstArgs*>(p);
+    std::vector<ComPtr<ID3D11DeviceChild>> keep;
+    keep.reserve(static_cast<size_t>(a->to - a->from) * 3);
+    const double t = now_ms();
+    for (int i = a->from; i < a->to; ++i) burst_create(a->dev, i, keep);
+    a->ms = now_ms() - t;
+    return 0;
+}
+}  // namespace
+
+int create_burst_probe(int count) {
+    ComPtr<ID3D11Device> dev;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev,
+                                 nullptr, nullptr)))
+        return std::puts("FAIL create-burst: device"), 1;
+    g_burst_data.assign(512 * 512, 0x5a);  // >= the largest init (512^2 BC7 top mip, 60 KB buffer)
+    const double mb = count * (75.0 / 1024) + count / 8 * 0.33;
+    for (int threads : {1, 4}) {
+        BurstArgs a[4];
+        HANDLE h[4];
+        const double t = now_ms();
+        for (int k = 0; k < threads; ++k) {
+            a[k] = {dev.Get(), count * k / threads, count * (k + 1) / threads, 0};
+            h[k] = CreateThread(nullptr, 0, burst_main, &a[k], 0, nullptr);
+        }
+        WaitForMultipleObjects(threads, h, TRUE, INFINITE);
+        const double wall = now_ms() - t;
+        for (int k = 0; k < threads; ++k) CloseHandle(h[k]);
+        const int calls = count * 2 + count / 8;
+        std::printf("create-burst %d thread%s: %d creates, %.0f MB in %.1f ms (%.1f us/create, %.1f GB/s)\n", threads,
+                    threads > 1 ? "s" : "", calls, mb, wall, wall * 1000 / calls, mb / 1024 / (wall / 1000));
+    }
+    return 0;
+}
