@@ -554,14 +554,14 @@ std::atomic<uint64_t> g_marker_ms{0};       // ... of the last marker standing i
 }  // namespace
 
 void pace_game_frame_start() {
-    if (!config().limiter_game_sleep || session_handed_off()) return;  // host.h: the satellite paces
+    if (!config().limiter_game_sleep) return;
     g_frame_start_ms.store(GetTickCount64(), std::memory_order_relaxed);
     const int rate = cap_mhz();
     if (rate > 0) limiter::game_frame_start(rate, config().limiter_mode);
 }
 
 void pace_marker_frame_start() {
-    if (!config().limiter_game_sleep || session_handed_off()) return;  // host.h: the satellite paces
+    if (!config().limiter_game_sleep) return;
     const uint64_t now = GetTickCount64();
     if (now - g_frame_start_ms.load(std::memory_order_relaxed) < 1000) return;
     g_marker_ms.store(now, std::memory_order_relaxed);
@@ -570,7 +570,7 @@ void pace_marker_frame_start() {
 }
 
 void pace_fg_prepare() {
-    if (!config().limiter_game_sleep || session_handed_off()) return;  // host.h: the satellite paces
+    if (!config().limiter_game_sleep) return;
     const uint64_t now = GetTickCount64();
     if (now - g_frame_start_ms.load(std::memory_order_relaxed) < 1000 ||
         now - g_marker_ms.load(std::memory_order_relaxed) < 1000)
@@ -639,6 +639,10 @@ UINT pace_present_sync(const void* chain, UINT sync, UINT* flags) {
     return static_cast<UINT>(n);
 }
 
+// Under DXVK: how much earlier than the Vulkan layer's own target the game
+// thread is released (DXVK's submission and present on its thread).
+constexpr int kDxvkMarginUs = 2000;
+
 // D3D11/D3D12: with the swap chain's GPU fence (limiter mode 1) and, with
 // limiter_vblank, the display's vblank clock.
 uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
@@ -648,9 +652,13 @@ uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     limiter::VblankClock clock = g_vblank_clock;
     const limiter::VblankClock* vb = nullptr;
     if (config().limiter_vblank) {
-        limiter::set_vblank_lead(config().limiter_vblank_lead_us);
+        // Handed off (host.h): DXVK presents later on its own thread, where the
+        // Vulkan layer aligns the frame to its blank; the game thread is released
+        // that much earlier, and the sync interval stays the game's.
+        const bool handed = session_handed_off();
+        limiter::set_vblank_lead(config().limiter_vblank_lead_us + (handed ? kDxvkMarginUs : 0));
         limiter::set_tearline(config().limiter_tearline_us);
-        clock.can_hold = true;  // pace_present_sync picks the sync interval
+        clock.can_hold = !handed;  // pace_present_sync picks the sync interval
         // Without V-Sync a flip model present tears only with ALLOW_TEARING in
         // a window covering its monitor (independent flip; else the compositor
         // shows it at a blank); exclusive full screen always.

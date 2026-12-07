@@ -278,8 +278,8 @@ function CheckDxvkSatellite {
         Check "DXVK: 60 FPS cap held by the Vulkan layer satellite" $ok
         $logs = @(Get-ChildItem "$env:TESSERA_DATA_DIR\logs" -ErrorAction SilentlyContinue)
         $sat = $logs.Count -eq 1 -and (Select-String -Path $logs[0].FullName -Pattern "vulkan: satellite of the Tessera layer")
-        $off = $logs.Count -eq 1 -and (Select-String -Path $logs[0].FullName -Pattern "D3D11 limiter, OSD and frame records off")
-        Check "DXVK: one log, satellite found its host, D3D11 limiter stepped aside" ($sat -and $off)
+        $off = $logs.Count -eq 1 -and (Select-String -Path $logs[0].FullName -Pattern "owns the OSD and frame records")
+        Check "DXVK: one log, satellite found its host, D3D11 layer handed off the display side" ($sat -and $off)
         Check "DXVK: one session file" (@(Get-ChildItem "$env:TESSERA_DATA_DIR\sessions" -ErrorAction SilentlyContinue).Count -eq 1)
     } finally { $env:TESSERA_DATA_DIR = $previousDataDir; Remove-Item Env:DXVK_LOG_PATH -ErrorAction SilentlyContinue }
 }
