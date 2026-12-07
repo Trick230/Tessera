@@ -178,6 +178,9 @@ int g_vb_clean = 0;                 // frames since the last drain
 bool g_vb_blind = false;            // the chain's pending presents are unknown
 bool g_vb_off = false;              // the GPU tail outgrew the widest lead: no lock
 int g_vb_maxed = 0;                 // consecutive drains with the lead at its widest
+bool g_vb_hold = false;              // the tail outgrew the lead at 2+ refreshes a frame: hold each frame n blanks (sync interval n) instead
+int64_t g_vb_hold_at = 0;           // when it started: the lock is tried again after kHoldRetry
+constexpr int64_t kHoldRetry = 60;  // seconds (a retry costs up to 3 repeated frames)
 bool g_vb_locked = false;           // the last target was on the vblank grid
 int64_t g_vb_per = 0;               // the display's refresh period
 int64_t g_vb_step = 0;              // the locked interval: a whole number of refreshes
@@ -282,6 +285,7 @@ void clear_timing() {
     g_vb_blind = false;
     g_vb_off = false;
     g_vb_maxed = 0;
+    g_vb_hold = false;
     g_work_n = g_work_at = g_heavy = 0;
     g_predicted = 0;
     g_margin = std::min(us_to_qpc(500), margin_cap());
@@ -430,6 +434,12 @@ bool vblank_target(const VblankClock* vb, int64_t base, bool restart, int64_t& t
         g_tear_off = false;
         g_tear_n = g_tear_late = 0;
     }
+    // Holding n blanks costs a frame of latency and hides whether the tail
+    // still needs it (nothing drains): after a while lock without it again.
+    if (g_vb_hold && base - g_vb_hold_at > kHoldRetry * g_freq) {
+        g_vb_hold = false;
+        g_vb_maxed = 0;
+    }
     using W = VblankWhy;
     if (!vb) return g_vb_why = W::kNoClock, false;
     if (tear ? g_tear_off : g_vb_off) return g_vb_why = tear ? W::kTearOff : W::kVsyncOff, false;
@@ -569,10 +579,21 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
                     // widen it; narrow it back while no frame misses. Still
                     // draining at the widest lead: the tail is longer than
                     // the grid can absorb, and every drain repeats a frame,
-                    // so stop locking to the grid.
+                    // so stop locking to the grid. With 2+ refreshes a frame
+                    // the display's queue can absorb it instead: each frame
+                    // is presented to be held n blanks (sync interval n),
+                    // a frame of latency for an even cadence.
                     const int64_t widest = g_vb_per * 3 / 4;
                     g_vb_maxed = g_vb_lead >= widest ? g_vb_maxed + 1 : 0;
-                    if (g_vb_maxed >= 3) g_vb_off = true;
+                    if (g_vb_maxed >= 3) {
+                        const int64_t n = g_vb_per > 0 ? (g_vb_step + g_vb_per / 2) / g_vb_per : 0;
+                        if (n >= 2 && n <= 4 && vb->can_hold) {
+                            g_vb_hold = true;
+                            g_vb_hold_at = release;
+                        } else {
+                            g_vb_off = true;
+                        }
+                    }
                     g_vb_lead = std::min(g_vb_lead + us_to_qpc(500), widest);
                     g_vb_clean = 0;
                     g_target += g_vb_per;
@@ -701,6 +722,8 @@ Stats stats() {
     s.vblank_locked = g_vb_locked;
     s.vblank_why = g_vb_why;
     s.tearline = g_vb_locked && g_vb_tear;
+    s.vblank_refreshes = g_vb_locked && g_vb_per > 0 ? static_cast<int>((g_vb_step + g_vb_per / 2) / g_vb_per) : 0;
+    s.vblank_hold = g_vb_locked && g_vb_hold;
     ReleaseSRWLockShared(&g_lock);
     return s;
 }
