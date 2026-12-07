@@ -36,8 +36,8 @@ Stutters come from shaders compiled the first time something appears, data loade
 | Shader discovery and warming (Unreal, Unity, Godot, recompiled games, D3D11/D3D12/Vulkan bytecode) | Works; first-session stutter test still to do |
 | D3D12 and Vulkan pipeline recording and offline replay | Works as a tool; game benefit not yet measured |
 | Frame limiter (D3D11, D3D12, Vulkan), process tweaks, frame latency (D3D11) | 60 FPS at 240 Hz: 2.1% of frames off cadence (RTSS 3.6%, the game's own cap 30%) |
-| Unreal texture streaming profile | 47.8 / 51.5 → 59.8 FPS at a 60 cap; off by default |
-| Render target reuse | Hitches over 50 ms: 8.0 → 1.5 per minute at 4K; off by default |
+| Unreal texture streaming profile | 47.8 / 51.5 → 59.8 FPS at a 60 cap; on by default in Unreal games |
+| Render target reuse | Hitches over 50 ms: 8.0 → 1.5 per minute at 4K; on by default in Unreal games |
 | Texture memory saving (tiled textures, deduplication, recompression) | Tested synthetically; needs a game and GPU that qualify |
 | File prefetch and texture prediction | Prefetch works in game; stutter reduction not yet shown; not in the app (needs an earlier session) |
 | Direct3D 12 optimization layer | Not started (recording tools exist) |

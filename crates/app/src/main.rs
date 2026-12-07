@@ -1558,7 +1558,20 @@ fn layer_action(ui: &MainWindow, state: &Shared, view_idx: i32, do_install: bool
         .or(g.layer_proxy()).unwrap_or(install::PROXY_D3D11);
     let result = if do_install {
         let Some(architecture) = g.scan.architecture else { return };
-        install::install(&dir, &payload_path(architecture, proxy), proxy)
+        install::install(&dir, &payload_path(architecture, proxy), proxy).and_then(|r| {
+            // Unreal games start with render target reuse and, on x64 (the
+            // executable scan), the texture streaming profile: both measured
+            // as gains in FF7R. The view that follows writes the variables.
+            if is_unreal(g) {
+                let keys: &[(&str, &str)] = if architecture == Architecture::X64 {
+                    &[("rt_recycle", "1"), ("ue_streaming", "1")]
+                } else {
+                    &[("rt_recycle", "1")]
+                };
+                install::set_missing_keys(&dir, keys)?;
+            }
+            Ok(r)
+        })
     } else {
         install::uninstall(&dir)
     };

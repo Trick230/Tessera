@@ -116,6 +116,22 @@ fn set_key(dir: &Path, name: &str, value: Option<&str>) -> io::Result<()> {
     set_keys(dir, &[(name, value)])
 }
 
+/// Adds the keys tessera.ini does not have yet (defaults for a kind of game),
+/// keeping every other line: a value already there, set by hand or in the
+/// app, stays.
+pub fn set_missing_keys(dir: &Path, keys: &[(&str, &str)]) -> io::Result<()> {
+    let _g = INI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text = fs::read_to_string(dir.join(INI)).unwrap_or_default();
+    let has = |key: &str| {
+        text.lines().filter_map(|l| l.split_once('=')).any(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+    };
+    let missing: Vec<(&str, Option<&str>)> = keys.iter().filter(|(k, _)| !has(k)).map(|&(k, v)| (k, Some(v))).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    set_keys(dir, &missing)
+}
+
 fn set_keys(dir: &Path, keys: &[(&str, Option<&str>)]) -> io::Result<()> {
     let old = fs::read_to_string(dir.join(INI)).unwrap_or_default();
     let mut out = String::from("[tessera]\n");
@@ -545,6 +561,15 @@ mod tests {
 
         assert_eq!(uninstall(&game).unwrap(), InstallState::NotInstalled);
         assert_eq!(fs::read_dir(&game).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn missing_keys_are_added_and_set_ones_kept() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join(INI), "[tessera]\nnext=\nrt_recycle=0\nfps_limit=60\n").unwrap();
+        set_missing_keys(t.path(), &[("rt_recycle", "1"), ("ue_streaming", "1")]).unwrap();
+        let s = settings(t.path());
+        assert!(!s.rt_recycle && s.ue_streaming && s.fps_limit_mhz == 60000);
     }
 
     #[test]

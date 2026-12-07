@@ -113,7 +113,7 @@ Format: **realistic** (first version) → **potential** (full version).
 - **M10 RAM budget** — removed mips go to RAM: fixed cap → dynamic + LZ4 of the mips in RAM.
 - **M11 Working-set meter** — measures the invisible minimum per area → suggests the ideal budget per game.
 - **R1 Render target reuse** — big render targets the game releases are kept (fixed cap) and handed back
-  on the next create with the same descriptor; avoids free+alloc close to the budget. Off by default
+  on the next create with the same descriptor; avoids free+alloc close to the budget. On by default in Unreal games, set by the app at install
   (`rt_recycle`). Runs below tiled tier 2; no `SetEvictionPriority`. FF7R at 4K: hitches
   >50 ms/min 8.0 → 1.5.
 
@@ -383,8 +383,8 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
    global or the game profile, and the right adapter on hybrid-GPU laptops). The app reads the refresh rate
    as a whole number (59.94 Hz -> 59), so fractional displays get no exact divisor yet.
 2. U1 A/B in FF7R: base `ue_streaming` vs `ue_drs_off` vs `ue_rt_grow` (2 rounds), then `ue_pool_vram`,
-   `ue_shaders_on_load`, `ue_load_limits`. Then decide whether `ue_streaming` and R1 become defaults for
-   Unreal games (both measured as gains).
+   `ue_shaders_on_load`, `ue_load_limits`. Both became defaults for Unreal games on 2026-12-07 (FF7R, 30 s at 60 FPS, 240 Hz,
+   PresentMon: 0 frames over 25 ms and no GPU frame over 25 ms, against 2-10 and 2-6 before).
 3. Open M1 design points: write `vram_budget_mb` only for D3D11 games; `g_other_api` is sticky (a D3D11
    game probing D3D12 loses M1); volk and `ID3D12DeviceFactory` are not detected.
 4. Phase 2 exit criterion: a first-session play test; measure whether D3D12/Vulkan replay removes in-game
