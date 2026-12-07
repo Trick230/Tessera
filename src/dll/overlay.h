@@ -44,7 +44,7 @@ void present_mark(uint64_t index, uint32_t flags, bool gpu);
 // GetLastPresentCount) and the display's frame statistics, the last present
 // on screen and the refresh it came on (0, 0: none). While these come, the
 // graph shows the display's own times, not the estimate.
-void display_stats(uint32_t count, uint32_t shown_count, int64_t shown_qpc);
+void display_stats(uint32_t count, uint32_t shown_count, int64_t shown_qpc, uint32_t shown_refresh);
 
 // The frame trace's waiter thread: frame `index` finished on the GPU at
 // `qpc` (`exact`: timed as it finished).

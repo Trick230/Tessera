@@ -65,6 +65,9 @@ struct VblankClock {
     // This present tears (sync interval 0 with tearing allowed, or exclusive
     // full screen): scan line sync instead of the V-Sync lock (see below).
     bool tearing = false;
+    // The caller presents with a sync interval it picks (pace_present_sync,
+    // DXGI): a tail too long for the lead holds frames n blanks instead.
+    bool can_hold = false;
 };
 
 // A clock passed to before_present locks the present cadence (modes 0 and 1)
@@ -112,6 +115,8 @@ struct Stats {
     bool gpu_bound;      // the last frame start waited for the GPU
     bool vblank_locked;  // presents locked to the display's blanks
     bool tearline;       // ... with scan line sync (tearing presents)
+    int vblank_refreshes;  // refreshes per locked frame (0 not locked)
+    bool vblank_hold;      // ... and the GPU tail needs each frame held that many blanks (sync interval)
     VblankWhy vblank_why;
 };
 Stats stats();

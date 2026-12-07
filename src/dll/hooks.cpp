@@ -544,7 +544,7 @@ static void overlay_display_stats(IDXGISwapChain* sc) {
     if (FAILED(sc->GetLastPresentCount(&count))) return;
     // Composed (windowed) chains refuse: the estimate stays (~2-4 us a frame either way).
     if (FAILED(sc->GetFrameStatistics(&st))) st = {};
-    overlay::display_stats(count, st.PresentCount, st.SyncQPCTime.QuadPart);
+    overlay::display_stats(count, st.PresentCount, st.SyncQPCTime.QuadPart, st.SyncRefreshCount);
 }
 
 // D5: the present's V-Sync for the session's frame record.
@@ -576,6 +576,7 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags
     if (osd) overlay_present_dxgi(self);
     if (frame) {
         const uint32_t waited = pace_before_present(self, sync, flags);
+        sync = pace_present_sync(self, sync, &flags);
         traced = pacing_trace_chain(self);
         const uint32_t fflags = frame_flags(sync, flags);
         const uint64_t index = session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed), fflags, traced);
@@ -619,6 +620,7 @@ HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* self, UINT sync, UINT fla
     if (osd) overlay_present_dxgi(self);
     if (frame) {
         const uint32_t waited = pace_before_present(self, sync, flags);
+        sync = pace_present_sync(self, sync, &flags);
         traced = pacing_trace_chain(self);
         const uint32_t fflags = frame_flags(sync, flags);
         const uint64_t index = session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed), fflags, traced);

@@ -225,6 +225,7 @@ Counted g_counted[kCounted];
 int64_t g_mark_qpc = 0;    // the last present_mark()
 uint32_t g_s_count = 0;    // the last present seen on screen ...
 int64_t g_s_qpc = 0;       // ... and the refresh it came on
+uint32_t g_s_refresh = 0;  // ... and that refresh's count
 int64_t g_stats_at = 0;    // when the statistics last showed a new present
 // Text, refreshed twice a second from the frames since the last refresh.
 int64_t g_text_at = 0;
@@ -549,24 +550,37 @@ void present_mark(uint64_t index, uint32_t flags, bool gpu) {
     }
 }
 
-void display_stats(uint32_t count, uint32_t shown_count, int64_t shown_qpc) {
+void display_stats(uint32_t count, uint32_t shown_count, int64_t shown_qpc, uint32_t shown_refresh) {
     if (!g_freq || !count) return;
     g_counted[count % kCounted] = {count, g_mark_qpc};
     if (!shown_count || shown_qpc <= 0 || shown_count == g_s_count) return;
     // A new present on screen: the one before stayed from its refresh to this one.
     if (g_s_count && shown_count > g_s_count && shown_qpc > g_s_qpc && shown_qpc - g_s_qpc < g_freq) {
-        const Counted& a = g_counted[shown_count % kCounted];
-        const Counted& b = g_counted[(shown_count - 1) % kCounted];
-        const bool both = a.count == shown_count && b.count == shown_count - 1 && a.present > b.present;
-        g_ring[g_at] = to_us(shown_qpc - g_s_qpc);
-        g_cring[g_at] = both ? to_us(a.present - b.present) : g_ring[g_at];
-        g_at = (g_at + 1) % kRing;
-        if (g_count < kRing) ++g_count;
-        if (g_new_frames < kMaxW) ++g_new_frames;
+        // Several presents reached the screen since the last look (a frame
+        // waits in the queue): the statistics name only the last, so the time
+        // is shared between them, not drawn as one long frame. Only when as
+        // many refreshes passed (each shown frame holds one at least): fewer,
+        // and presents were dropped (RESTART, sync 0), so the frame before
+        // really stayed that long.
+        uint32_t k = shown_count - g_s_count < 8 ? shown_count - g_s_count : 8;
+        if (shown_refresh - g_s_refresh < k) k = 1;
+        const int64_t each = (shown_qpc - g_s_qpc) / k;
+        for (uint32_t j = k; j-- > 0;) {
+            const uint32_t c = shown_count - j;
+            const Counted& a = g_counted[c % kCounted];
+            const Counted& b = g_counted[(c - 1) % kCounted];
+            const bool both = a.count == c && b.count == c - 1 && a.present > b.present;
+            g_ring[g_at] = to_us(each);
+            g_cring[g_at] = both ? to_us(a.present - b.present) : g_ring[g_at];
+            g_at = (g_at + 1) % kRing;
+            if (g_count < kRing) ++g_count;
+            if (g_new_frames < kMaxW) ++g_new_frames;
+        }
         g_stats_at = g_mark_qpc;
     }
     g_s_count = shown_count;
     g_s_qpc = shown_qpc;
+    g_s_refresh = shown_refresh;
 }
 
 void gpu_done(uint64_t index, int64_t qpc, bool exact) {
