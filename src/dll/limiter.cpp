@@ -435,8 +435,9 @@ bool vblank_target(const VblankClock* vb, int64_t base, bool restart, int64_t& t
         g_tear_n = g_tear_late = 0;
     }
     // Holding n blanks costs a frame of latency and hides whether the tail
-    // still needs it (nothing drains): after a while lock without it again.
-    if (g_vb_hold && base - g_vb_hold_at > kHoldRetry * g_freq) {
+    // still needs it (nothing drains): after a while lock without it again
+    // (low latency mode; kPresentEdge trades that latency for cadence).
+    if (g_vb_hold && g_mode == kLowLatency && base - g_vb_hold_at > kHoldRetry * g_freq) {
         g_vb_hold = false;
         g_vb_maxed = 0;
     }
@@ -456,6 +457,16 @@ bool vblank_target(const VblankClock* vb, int64_t base, bool restart, int64_t& t
     if (!tear && g_vb_blind && n == 1) return g_vb_why = W::kBlind, false;
     g_vb_why = W::kLocked;
     g_vb_step = n * per;
+    // kPresentEdge is the cadence-first mode: like a console's flip rate,
+    // each frame is held n blanks from the start (the display's queue
+    // absorbs the GPU finishing early or late), not after missed blanks.
+    // With the widest lead, as a hold reached through missed blanks has: each
+    // frame then has the most time before the blank it is due on.
+    if (g_mode == kPresentEdge && !tear && vb->can_hold && n >= 2 && n <= 4 && !g_vb_hold) {
+        g_vb_hold = true;
+        g_vb_hold_at = base;
+        g_vb_lead = per * 3 / 4;
+    }
     int64_t t = base + g_vb_step;
     if (!g_vb_lead) g_vb_lead = us_to_qpc(g_vblank_lead.load(std::memory_order_relaxed));
     const int64_t want = tear ? vt + std::clamp<int64_t>(us_to_qpc(g_tearline.load(std::memory_order_relaxed)), -per / 2, per / 2)
@@ -574,7 +585,10 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
             if (vb && !tear && vb_fit && g_target && release - g_target <= us_to_qpc(200)) {
                 const int pending = vb->pending ? vb->pending(vb->self, chain) : -1;
                 g_vb_blind = pending < 0;
-                if (g_vb_locked && pending > 0) {
+                // kPresentEdge keeps one frame queued (a console's triple
+                // buffering): a refresh of latency, no frame repeated to
+                // drain it. Low latency drains any.
+                if (g_vb_locked && pending > (g_mode == kLowLatency ? 0 : 1)) {
                     // The lead did not cover the GPU's tail after the present:
                     // widen it; narrow it back while no frame misses. Still
                     // draining at the widest lead: the tail is longer than
