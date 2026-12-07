@@ -595,7 +595,10 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
     const bool osd = tessera::config().osd && tessera::pacing_main_chain(chain);
     const uint64_t osd_sem = osd ? vk_osd_draw(queue, info) : 0;
     AcquireSRWLockExclusive(&g_ring_lock);
-    const uint32_t waited = tessera::pace_before_present_any(chain, ring_for(queue), vc ? &vp : nullptr);
+    // Under DXVK the D3D11 layer paces the game thread; here only the snap to the display.
+    const uint32_t waited = tessera::session_has_host()
+                                ? tessera::pace_snap_any(chain, vc ? &vp : nullptr)
+                                : tessera::pace_before_present_any(chain, ring_for(queue), vc ? &vp : nullptr);
     ReleaseSRWLockExclusive(&g_ring_lock);
     const bool traced = tessera::pacing_trace_chain(chain);
     const uint64_t index = tessera::session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed), fflags, traced);

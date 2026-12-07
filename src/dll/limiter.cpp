@@ -140,9 +140,7 @@ void cpu_pause() { YieldProcessor(); }
 // within a fraction of a millisecond; without it the plain timer's lateness
 // is measured the same way and the spin grows to cover it.
 // `learn`: the caller holds g_lock and may update the lateness statistics.
-std::atomic<bool> g_clock_only{false};  // set_clock_only: the grid and the clock, no waits
 void wait_until(int64_t deadline, bool learn = true) {
-    if (g_clock_only.load(std::memory_order_relaxed)) return;  // set_clock_only: no wait on this thread
     int64_t spin = g_spin.load(std::memory_order_relaxed);
     if (!spin) spin = g_freq / 2000;  // 0.5 ms until measured
     const int64_t now = qpc();
@@ -807,7 +805,7 @@ Stats stats() {
 }
 
 void set_vblank_lead(int lead_us) { g_vblank_lead.store(lead_us, std::memory_order_relaxed); }
-void set_clock_only(bool on) { g_clock_only.store(on, std::memory_order_relaxed); }
+void hold_until(int64_t deadline) { wait_until(deadline, false); }
 
 void set_tearline(int tearline_us) { g_tearline.store(tearline_us, std::memory_order_relaxed); }
 

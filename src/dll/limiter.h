@@ -82,10 +82,8 @@ struct VblankClock {
 // refresh, so the queue drains (the repeat already happened). The clock is
 // read only inside the before_present call it is passed to.
 void set_vblank_lead(int lead_us);
-// No waits (every wait_until returns at once): the limiter keeps its grid and
-// gives the console clock (P7) each frame's target, the pacing is done
-// elsewhere (under DXVK by Tessera's Vulkan layer, host.h).
-void set_clock_only(bool on);
+// Waits until the QPC time `deadline` (high-resolution timer, then a spin).
+void hold_until(int64_t deadline);
 
 // Scan line sync (a clock with `tearing`): without V-Sync a present flips at
 // once, wherever the scan out is, and the tear sits there. With the cap
