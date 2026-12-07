@@ -218,14 +218,14 @@ int64_t g_p_present = 0, g_p_shown = 0, g_lag = 0;  // previous frame; GPU finis
 int64_t g_text_at = 0;
 int g_text_frames = 0;
 char g_fps[16] = "-", g_ms[16] = "-";
-// The rows under the API's: GPU, CPU and VRAM, each a value and a unit.
+// The rows above the API's: CPU, GPU and VRAM, each a value and a unit.
 struct Cell {
     const char* label;
     uint8_t ink;
     char value[16];
     const char* unit;
 };
-Cell g_cells[3] = {{"GPU", kGpuInk, "-", ""}, {"CPU", kCpuInk, "-", ""}, {"VRAM", kVramInk, "-", ""}};
+Cell g_cells[3] = {{"CPU", kCpuInk, "-", ""}, {"GPU", kGpuInk, "-", ""}, {"VRAM", kVramInk, "-", ""}};
 const char* g_api = "";  // graphics API of the chain drawn on, first row's label (like RTSS's)
 uint32_t g_avg_us = 16667;
 bool g_visible = true;
@@ -335,10 +335,10 @@ void compose_full() {
     }
     // Rows like RTSS's: a coloured label on the left, then values right-aligned
     // in two columns, each with its unit after it.
-    //   D3D11    61 FPS   16.4 ms
-    //   GPU      75 %
     //   CPU      30 %
+    //   GPU      75 %
     //   VRAM    5.2 GB
+    //   D3D11    61 FPS   16.4 ms
     if (g_fonts) {
         const int col1 = g_pad + (g_w - 2 * g_pad) * 60 / 100, col2 = g_w - g_pad;
         const auto value = [](int right, int base, const char* v, const char* unit) {
@@ -351,14 +351,14 @@ void compose_full() {
             put_text(g_medium, g_pad, base - g_medium.ascent, s, ink);
         };
         int base = g_pad - g_medium.ink_top + g_medium.ascent;
+        for (const Cell& c : g_cells) {
+            label(base, c.label, c.ink);
+            value(col1, base, c.value, c.unit);
+            base += g_row_h;
+        }
         label(base, g_api[0] ? g_api : "FPS", kApiInk);
         value(col1, base, g_fps, g_fps[0] != '-' && g_api[0] ? "FPS" : "");
         value(col2, base, g_ms, g_ms[0] != '-' ? "ms" : "");
-        for (const Cell& c : g_cells) {
-            base += g_row_h;
-            label(base, c.label, c.ink);
-            value(col1, base, c.value, c.unit);
-        }
     }
     // Scale: two and a half average frames tall; frames over twice the
     // average are spikes (the stutters a player notices).
@@ -568,7 +568,7 @@ bool frame(int width, int height, const char* api, Box& box) {
         // GPU, CPU and VRAM from the statistics thread (started with the box).
         sysstats::start();
         const sysstats::Stats st = sysstats::get();
-        const int pct[2] = {st.gpu, st.cpu};
+        const int pct[2] = {st.cpu, st.gpu};
         for (int i = 0; i < 2; ++i) {
             Cell& c = g_cells[i];
             if (pct[i] < 0) {

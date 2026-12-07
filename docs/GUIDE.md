@@ -258,19 +258,19 @@ administrator rights, PresentMon's display times (`MsBetweenDisplayChange`) are 
 
 ### On-screen display (`osd`)
 
-`osd=1` (off by default) shows rows like RivaTuner's: the graphics API the game presents with (D3D11, D3D12
-or Vulkan) with the frame rate and frame time, then GPU, CPU and VRAM, and under them a graph of the recent
-frame times, one pixel each. The line is the estimated time on screen, as the Session tab draws it: a frame shows once the GPU
+`osd=1` (off by default) shows rows like RivaTuner's: CPU, GPU and VRAM, then the graphics API the game
+presents with (D3D11, D3D12 or Vulkan) with the frame rate and frame time, and under them a graph of the
+recent frame times, one pixel each. The line is the estimated time on screen, as the Session tab draws it: a frame shows once the GPU
 finished it (timed by the frame trace on D3D11 and D3D12; Vulkan uses the present) and, with V-Sync, no sooner
 than its sync interval of refreshes after the frame before; the graph runs a frame or two behind for it. Spikes
 over twice the average are orange, the area under the line is filled, and a faint grey line under it is
 present to present (what a CPU-side graph shows), taken after the limiter's wait in a small dark box with rounded corners in a corner of the game. It
 works on D3D11, D3D12 and Vulkan, on the game's main swap chain only, and with or without an FPS limit.
 
-The GPU, CPU and VRAM rows show:
+The CPU, GPU and VRAM rows show:
+- CPU: the whole system's CPU use.
 - GPU: the graphics engine's use on the NVIDIA GPU the game renders on (all processes), from the driver's own
   counter, as MSI Afterburner reads it. Other GPUs show `-`.
-- CPU: the whole system's CPU use.
 - VRAM: the game's own local video memory use.
 
 These are read once a second, one cheap call each (NVAPI, `D3DKMTQueryVideoMemoryInfo` and `GetSystemTimes`), on
