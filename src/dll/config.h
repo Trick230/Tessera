@@ -28,6 +28,7 @@ struct Config {
     bool limiter_reflex = false;  // P1: NVIDIA Reflex low latency mode + boost for D3D11/D3D12/Vulkan games without it
     int max_frame_latency = 0;  // P3: DXGI maximum frame latency, 0 = leave the game's
     bool d3d11_call_diagnostics = false;
+    bool gpu_pass_profile = false;  // D7: GPU time per pass, slow frames logged with the passes that grew (diagnostics)
     int vram_budget_mb = 0;     // M1: highest VRAM budget reported to the game, 0 = the real one
     bool flip_model = false;    // P2: windowed blit swapchains become flip model (+ tearing)
     bool d3d11_prefer_11_1 = false;  // experiment: try feature level 11_1 before the game's 11_0 request

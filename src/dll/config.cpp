@@ -101,6 +101,7 @@ BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
     c.limiter_tearline_us = clamp_int(static_cast<int>(wcstol(tear, nullptr, 10)), -8000, 8000);
     c.max_frame_latency = clamp_int(get(L"max_frame_latency", 0), 0, 16);
     c.d3d11_call_diagnostics = get(L"d3d11_call_diagnostics", 0) != 0;
+    c.gpu_pass_profile = get(L"gpu_pass_profile", 0) != 0;
     c.vram_budget_mb = clamp_int(get(L"vram_budget_mb", 0), 0, 1 << 20);
     if (c.vram_budget_mb && c.vram_budget_mb < 1024) c.vram_budget_mb = 0;  // below 1 GB: a typo, off
     c.flip_model = get(L"flip_model", 0) != 0;

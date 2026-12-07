@@ -237,6 +237,23 @@ function CheckD3D11Calls {
     } finally { $env:TESSERA_DATA_DIR = $previousDataDir }
 }
 
+# D7: the pass profiler names the pass that grew (a run of 200 large copies every 60th frame).
+function CheckPassProfile {
+    $bin = Split-Path $exe
+    $run = Join-Path $root "build\pass-profile-smoke\$([guid]::NewGuid())"
+    New-Item -ItemType Directory -Path $run -Force | Out-Null
+    Copy-Item -LiteralPath $exe, "$bin\d3d11.dll" -Destination $run
+    $previousDataDir = $env:TESSERA_DATA_DIR
+    try {
+        $env:TESSERA_DATA_DIR = Join-Path $run "data"
+        Set-Content "$run\tessera.ini" -Value "[tessera]`ngpu_pass_profile=1" -Encoding ascii
+        & "$run\d3d11_smoke.exe" --pass-profile | Write-Host
+        $log = "$env:TESSERA_DATA_DIR\logs\d3d11_smoke.exe.log"
+        $slow = @(if (Test-Path $log) { Select-String -Path $log -Pattern "pass profile:   \+[0-9.]+ ms  pass 0 copy 2048x2048 fmt 2, .*, 201 calls" })
+        Check "pass profiler names the heavy copy pass" ($LASTEXITCODE -eq 0 -and $slow.Count -ge 3)
+    } finally { $env:TESSERA_DATA_DIR = $previousDataDir }
+}
+
 if ($PacingOnly -or $D3D11CallsOnly) {
     if ($PacingOnly) { CheckPacing }
     if ($D3D11CallsOnly) { CheckD3D11Calls }
@@ -335,6 +352,7 @@ try {
 
 CheckPacing
 CheckD3D11Calls
+CheckPassProfile
 
 # R1: a released big render target comes back on the next matching create; held ones and initial data never.
 Set-Content -Path $ini -Value "[tessera]`nrt_recycle=1" -Encoding ascii
