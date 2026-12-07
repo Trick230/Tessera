@@ -72,6 +72,37 @@ const HostApi* g_host = nullptr;          // satellite: the host's API
 std::atomic<bool> g_handed_off{false};  // host: the satellite paces
 bool g_vk_layer_env = false;            // host: the Vulkan layer was enabled for this process (logged at init)
 
+// Host, handed off (diagnostics): the game thread's present cadence, which
+// the satellite no longer paces directly. Logged every 10 s.
+std::atomic<uint32_t> g_gc_n{0}, g_gc_off{0}, g_gc_max_us{0};
+std::atomic<uint64_t> g_gc_dev_us{0};  // sum of |interval - cap interval|
+
+void game_cadence(int64_t prev, int64_t now) {
+    if (!prev || prev > now) return;
+    const int64_t us = (now - prev) * 1000000 / g_freq.QuadPart;
+    if (us > 1000000) return;  // a pause, not a frame
+    const int mhz = config().fps_limit_mhz;
+    const int64_t want = mhz > 0 ? 1000000000LL / mhz : 0;
+    const int64_t dev = want ? (us > want ? us - want : want - us) : 0;
+    g_gc_n.fetch_add(1, std::memory_order_relaxed);
+    if (dev > 1500) g_gc_off.fetch_add(1, std::memory_order_relaxed);
+    g_gc_dev_us.fetch_add(static_cast<uint64_t>(dev), std::memory_order_relaxed);
+    uint32_t m = g_gc_max_us.load(std::memory_order_relaxed);
+    while (static_cast<uint32_t>(us) > m &&
+           !g_gc_max_us.compare_exchange_weak(m, static_cast<uint32_t>(us), std::memory_order_relaxed)) {
+    }
+}
+
+void game_cadence_log() {
+    const uint32_t n = g_gc_n.exchange(0, std::memory_order_relaxed);
+    const uint32_t off = g_gc_off.exchange(0, std::memory_order_relaxed);
+    const uint32_t max_us = g_gc_max_us.exchange(0, std::memory_order_relaxed);
+    const uint64_t dev = g_gc_dev_us.exchange(0, std::memory_order_relaxed);
+    if (!n) return;
+    logf("game thread presents (handed off) last 10 s: %u, off the cap by >1.5 ms %.1f%%, mean deviation %.2f ms, "
+         "longest %.1f ms", n, 100.0 * off / n, dev / 1000.0 / n, max_us / 1000.0);
+}
+
 // The Tessera layer DXVK sits behind: d3d11.dll, else dxgi.dll (export lookup only).
 using PFN_TesseraHost = const HostApi*(*)();
 PFN_TesseraHost host_entry() {
@@ -203,6 +234,7 @@ DWORD WINAPI writer_main(void*) {
     while (WaitForSingleObject(g_stop, 250) == WAIT_TIMEOUT) {
         flush(false);
         ++tick;
+        if (tick % 40 == 1) game_cadence_log();  // every 10 s, once handed off
         if ((tick & 3) == 1) {  // every 1 s, first after 250 ms
             memory_background_tick();
             workset_background_tick();
@@ -437,6 +469,7 @@ uint64_t session_frame(uint32_t wait_us, uint32_t start_wait_us, uint32_t frame_
     QueryPerformanceCounter(&now);
     const int64_t prev = g_last_present.exchange(now.QuadPart, std::memory_order_relaxed);
     if (g_handed_off.load(std::memory_order_relaxed)) {  // host: the satellite records the frames
+        game_cadence(prev, now.QuadPart);
         workset_frame();
         residency_frame();
         return 0;
@@ -636,8 +669,8 @@ bool host_hand_off() {
         if (answer.compare_exchange_strong(expected, a, std::memory_order_acq_rel)) {
             if (a == 1) {
                 tessera::g_handed_off.store(true, std::memory_order_relaxed);
-                tessera::logf("vulkan layer paces the frames at DXVK's present: D3D11 limiter, OSD and frame records "
-                              "off%s", tessera::config().console_clock ? "; console clock (P7) idle" : "");
+                tessera::logf("vulkan layer aligns DXVK's presents to the display and owns the OSD and frame records; "
+                              "the D3D11 limiter paces the game thread ahead of it");
             } else {
                 tessera::logf("vulkan layer in this process, but the next layer is not DXVK: the D3D11 limiter stays");
             }
