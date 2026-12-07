@@ -10,6 +10,7 @@
 //   d3d11_smoke --osd [d3d11|d3d12] [bmp]   the on-screen display's box lands in the back buffer (limiter_bench.cpp)
 //   d3d11_smoke --limiter-gpubench <fps>   limiter GPU feedback on a GPU-bound load (limiter_bench.cpp)
 //   d3d11_smoke --limiter-display <fps> [frames]   the same load on screen, timed by the display (limiter_bench.cpp)
+//   d3d11_smoke --first-use <at-use|pretouch|immediate> [textures]   driver probe: GPU cost of first use (first_use.cpp)
 //   d3d11_smoke --verify <sessions dir> [fps]   check the newest session file;
 //       with fps, also check that the frame limiter held that rate
 #include <d3d11_3.h>
@@ -1548,6 +1549,7 @@ int uecvars_mode(bool stale) {
 }
 
 int upload_flight_probe();
+int first_use_probe(const wchar_t* variant, int count);
 
 static int exports_mode() {
     HMODULE proxy = GetModuleHandleW(L"d3d11.dll");
@@ -1575,6 +1577,7 @@ static int exports_mode() {
 int wmain(int argc, wchar_t** argv) {
     if (argc >= 2 && wcscmp(argv[1], L"--exports") == 0) return exports_mode();
     if (argc >= 2 && wcscmp(argv[1], L"--upload-flight") == 0) return upload_flight_probe();
+    if (argc >= 3 && wcscmp(argv[1], L"--first-use") == 0) return first_use_probe(argv[2], argc >= 4 ? _wtoi(argv[3]) : 32);
     if (argc >= 2 && wcscmp(argv[1], L"--uecvars") == 0) return uecvars_mode(argc >= 3 && wcscmp(argv[2], L"stale") == 0);
     if (argc >= 2 && wcscmp(argv[1], L"--bench") == 0)
         return bench(argc >= 3 && wcscmp(argv[2], L"repeated") == 0);
