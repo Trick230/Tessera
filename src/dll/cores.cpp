@@ -4,7 +4,7 @@
 #include "cores.h"
 
 #include <windows.h>
-#include <tlhelp32.h>
+#include <winternl.h>
 
 #include <cwchar>
 
@@ -40,6 +40,7 @@ struct Thread {
     bool game;      // started in the game's exe, its engine module or the C runtime
     bool refused;   // could not be given a core (the game manages it): never tried again
     bool seen;
+    bool pinned;    // a game thread with an affinity of its own when first seen
 };
 Thread g_threads[kMaxThreads];
 int g_nthreads = 0;
@@ -65,6 +66,39 @@ State g_state = State::kProbe;
 
 using NtQit = LONG(NTAPI*)(HANDLE, ULONG, void*, ULONG, ULONG*);
 NtQit g_nt_qit = nullptr;
+using NtQsi = LONG(NTAPI*)(ULONG, void*, ULONG, ULONG*);
+NtQsi g_nt_qsi = nullptr;
+BYTE* g_sys = nullptr;  // SystemProcessInformation buffer, grown only when too small
+ULONG g_sys_size = 0;
+
+// This process's entry in SystemProcessInformation (threads follow it), or null.
+const SYSTEM_PROCESS_INFORMATION* own_process(DWORD pid) {
+    if (!g_nt_qsi) return nullptr;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!g_sys) {
+            g_sys_size = g_sys_size ? g_sys_size : 1u << 20;
+            g_sys = static_cast<BYTE*>(VirtualAlloc(nullptr, g_sys_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            if (!g_sys) return nullptr;
+        }
+        ULONG need = 0;
+        const LONG st = g_nt_qsi(5 /* SystemProcessInformation */, g_sys, g_sys_size, &need);
+        if (st == static_cast<LONG>(0xC0000004) /* STATUS_INFO_LENGTH_MISMATCH */) {
+            VirtualFree(g_sys, 0, MEM_RELEASE);
+            g_sys = nullptr;
+            g_sys_size = need > g_sys_size && need < (64u << 20) ? need + (256u << 10) : g_sys_size * 2;
+            if (g_sys_size > (64u << 20)) return nullptr;
+            continue;
+        }
+        if (st < 0) return nullptr;
+        for (ULONG off = 0;;) {
+            const auto* p = reinterpret_cast<const SYSTEM_PROCESS_INFORMATION*>(g_sys + off);
+            if (static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(p->UniqueProcessId)) == pid) return p;
+            if (!p->NextEntryOffset) return nullptr;
+            off += p->NextEntryOffset;
+        }
+    }
+    return nullptr;
+}
 
 // False (with the reason logged) when the partition cannot work here.
 bool probe() {
@@ -314,8 +348,15 @@ void core_partition_tick() {
             g_state = State::kOff;
             return;
         }
-        if (HMODULE nt = GetModuleHandleW(L"ntdll.dll"))
+        if (HMODULE nt = GetModuleHandleW(L"ntdll.dll")) {
             g_nt_qit = reinterpret_cast<NtQit>(GetProcAddress(nt, "NtQueryInformationThread"));
+            g_nt_qsi = reinterpret_cast<NtQsi>(GetProcAddress(nt, "NtQuerySystemInformation"));
+        }
+        if (!g_nt_qsi) {
+            logf("core partition: no NtQuerySystemInformation, off");
+            g_state = State::kOff;
+            return;
+        }
         logf("core partition: %d physical performance cores, up to %d reserved", g_perf_cores, g_max_res);
         g_state = State::kOn;
     }
@@ -335,36 +376,36 @@ void core_partition_tick() {
     const DWORD pid = GetCurrentProcessId();
     for (int i = 0; i < g_nthreads; ++i) g_threads[i].seen = false;
 
-    int pinned = 0;  // game threads with an affinity of their own
-    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
-    THREADENTRY32 te = {};
-    te.dwSize = sizeof te;
-    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
-        if (te.th32OwnerProcessID != pid) continue;
-        const HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
-        if (!h) continue;
-        FILETIME c = {}, e = {}, k = {}, u = {};
-        const bool times = GetThreadTimes(h, &c, &e, &k, &u) != 0;
-        const uint64_t busy = (static_cast<uint64_t>(k.dwHighDateTime) << 32 | k.dwLowDateTime) +
-                              (static_cast<uint64_t>(u.dwHighDateTime) << 32 | u.dwLowDateTime);
-        Thread* t = find(te.th32ThreadID);
+    // This process's threads and their CPU times in one system call (a
+    // Toolhelp snapshot maps a view per thread of the whole system: ~25 ms of
+    // kernel time a second with a game running, measured in an ETW trace).
+    const auto* proc = own_process(pid);
+    if (!proc) return;
+    const auto* threads = reinterpret_cast<const SYSTEM_THREAD_INFORMATION*>(proc + 1);
+    int pinned = 0;  // game threads with an affinity of their own (checked when first seen)
+    for (ULONG n = 0; n < proc->NumberOfThreads; ++n) {
+        const SYSTEM_THREAD_INFORMATION& st = threads[n];
+        const DWORD tid = static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(st.ClientId.UniqueThread));
+        const uint64_t busy = static_cast<uint64_t>(st.Reserved1[0].QuadPart) +  // kernel time
+                              static_cast<uint64_t>(st.Reserved1[1].QuadPart);   // user time
+        Thread* t = find(tid);
         if (!t && g_nthreads < kMaxThreads) {
             t = &g_threads[g_nthreads++];
-            *t = {te.th32ThreadID, busy, 0, 0, game_thread(h), false, true};
+            *t = {tid, busy, 0, 0, false, false, true, false};
+            if (const HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, tid)) {
+                t->game = game_thread(h);
+                GROUP_AFFINITY ga = {};
+                t->pinned = t->game && GetThreadGroupAffinity(h, &ga) && ga.Mask != proc_mask;
+                CloseHandle(h);
+            }
         } else if (t) {
-            t->pct = elapsed && times && busy >= t->busy ? static_cast<int>((busy - t->busy) * 100 / elapsed) : 0;
+            t->pct = elapsed && busy >= t->busy ? static_cast<int>((busy - t->busy) * 100 / elapsed) : 0;
             t->busy = busy;
             t->seen = true;
             t->hot = t->pct >= kHotPct ? static_cast<uint8_t>(t->hot < 255 ? t->hot + 1 : 255) : 0;
         }
-        if (t && t->game && reserved_index(t->tid) < 0) {
-            GROUP_AFFINITY ga = {};
-            if (GetThreadGroupAffinity(h, &ga) && ga.Mask != proc_mask) ++pinned;
-        }
-        CloseHandle(h);
+        if (t && t->pinned && reserved_index(t->tid) < 0) ++pinned;
     }
-    CloseHandle(snap);
     for (int i = 0; i < g_nthreads; ++i)
         if (!g_threads[i].seen) g_threads[i--] = g_threads[--g_nthreads];
     // An engine that pins its own threads to CPUs keeps them there whatever

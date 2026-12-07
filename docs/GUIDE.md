@@ -394,6 +394,13 @@ These are D3D11 previews, off by default, in the app's Textures tab; P4 (perform
 - `cargo run -p tessera-core --example layer -- calls <session.tsess>` exports slow D3D11 context calls and
   creates as CSV, to match against a PresentMon capture taken with `--v1_metrics --qpc_time`.
 - `cargo run -p tessera-core --example layer -- ue <dir> <exe>` rewrites the Unreal cvar lines of a `tessera.ini`.
+- Stutter autopsy: `cargo run --release -p tessera-core --example etw -- <trace.etl> <presentmon.csv> [slow ms]`.
+  Record both in an elevated shell while the game runs: `wpr -start CPU -filemode`, PresentMon with
+  `--qpc_time`, then `wpr -stop <trace.etl>` (a few GB for a few minutes). For each frame over the slow
+  threshold it lists the game's threads: CPU time, leaf modules, the most common call chains (the game
+  executable's functions from its unwind table, named by the strings they reference), time waiting and who
+  woke them. `ETW_ROLES=<tid>=game,<tid>=render` labels threads (the layer's log names the presenting one);
+  `ETW_FULL=<tid>` keeps system frames in that thread's chains.
 - `tools/global_test.ps1` runs interleaved A/B launches through Steam with PresentMon (elevated); `-Api d3d12|vulkan` installs the layer as
   `dxgi.dll` or `vulkan-1.dll`, `ext:<name>` variants are runs with another limiter set up by hand (RTSS,
   NVIDIA, AMD, framepacer), and the summary adds display cadence, present-to-screen and PC latency;
