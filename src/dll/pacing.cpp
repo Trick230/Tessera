@@ -600,19 +600,14 @@ uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu)
     return rate > 0 ? limiter::after_present(chain, rate, config().limiter_mode, gpu) : 0;
 }
 
-// The last present held its frame n blanks (pace_present_sync). Present thread.
-static bool g_holding = false;
-
 UINT pace_present_sync(const void* chain, UINT sync, UINT* flags) {
     // The limiter paces one chain: others (a second window, overlays, SDKs)
     // keep their presents untouched.
     if (chain != limiter::primary()) return sync;
-    g_holding = false;
     if (!config().limiter_vblank || cap_mhz() <= 0) return sync;
-    // Only once the limiter finds the GPU tail too long for its lead (it
-    // would stop locking otherwise): games it fits keep their interval and
-    // latency. Tearing presents (scan line sync) keep the game's choice; any other is
-    // shown at a blank anyway (V-Sync, forced V-Sync, flip model without
+    // When the limiter holds (kPresentEdge from the start; low latency once
+    // the GPU tail outgrew its lead). Tearing presents (scan line sync) keep
+    // the game's choice; any other is shown at a blank anyway (V-Sync, forced V-Sync, flip model without
     // ALLOW_TEARING, the compositor), so holding n blanks only evens it out.
     const limiter::Stats s = limiter::stats();
     const int n = s.vblank_refreshes;
@@ -630,7 +625,6 @@ UINT pace_present_sync(const void* chain, UINT sync, UINT* flags) {
     // frame waiting for its blanks whenever the next one comes (recompiled
     // games present with it): the held queue is the point.
     *flags &= ~(DXGI_PRESENT_ALLOW_TEARING | DXGI_PRESENT_RESTART);
-    g_holding = true;
     return static_cast<UINT>(n);
 }
 
@@ -662,11 +656,7 @@ uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
             if (nvidia_driver_vsync() == 1 && clock.tearing) {
                 clock.tearing = false;
                 clock.pending = nullptr;
-            }
-        }
-        // Held n blanks, a frame waiting in the display's queue is the point,
-        // not a queue a refresh behind: no drain (as without statistics).
-        if (g_holding) clock.pending = nullptr;
+            }        }
         vb = &clock;
     }
     // Waiting right before the present: D3D11 holds the frame's last commands

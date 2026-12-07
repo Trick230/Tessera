@@ -588,7 +588,16 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
                 // kPresentEdge keeps one frame queued (a console's triple
                 // buffering): a refresh of latency, no frame repeated to
                 // drain it. Low latency drains any.
-                if (g_vb_locked && pending > (g_mode == kLowLatency ? 0 : 1)) {
+                // Held n blanks, the statistics count the frame waiting for its
+                // blanks and the one presented after it (2 pending is the steady
+                // state; draining at it costs a blank a frame: 48 instead of 60 FPS
+                // on 240 Hz). A third means the queue filled after a slip: drain.
+                // (Low latency holds with no drain, as before: its retry ends it.)
+                if (g_vb_locked && g_vb_hold && g_mode == kPresentEdge && pending > 2) {
+                    g_target += g_vb_per;
+                    wait_until(g_target);
+                    release = qpc();
+                } else if (g_vb_locked && !g_vb_hold && pending > (g_mode == kLowLatency ? 0 : 1)) {
                     // The lead did not cover the GPU's tail after the present:
                     // widen it; narrow it back while no frame misses. Still
                     // draining at the widest lead: the tail is longer than
@@ -613,7 +622,7 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
                     g_target += g_vb_per;
                     wait_until(g_target);
                     release = qpc();
-                } else if (g_vb_locked && pending == 0 && ++g_vb_clean >= 120) {  // blind: the lead stays
+                } else if (g_vb_locked && !g_vb_hold && pending == 0 && ++g_vb_clean >= 120) {  // blind or held: the lead stays
                     g_vb_lead = std::max(us_to_qpc(500), g_vb_lead - us_to_qpc(100));
                     g_vb_clean = 0;
                 }
@@ -737,7 +746,10 @@ Stats stats() {
     s.vblank_why = g_vb_why;
     s.tearline = g_vb_locked && g_vb_tear;
     s.vblank_refreshes = g_vb_locked && g_vb_per > 0 ? static_cast<int>((g_vb_step + g_vb_per / 2) / g_vb_per) : 0;
-    s.vblank_hold = g_vb_locked && g_vb_hold;
+    // Only while the display's statistics are read (direct flip, full screen):
+    // composed (an overlay, a notification, a capture tool on top), the
+    // compositor's own queue turns a held interval into a ragged cadence.
+    s.vblank_hold = g_vb_locked && g_vb_hold && !g_vb_blind;
     ReleaseSRWLockShared(&g_lock);
     return s;
 }
