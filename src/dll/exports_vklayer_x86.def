@@ -1,0 +1,5 @@
+; Tessera Vulkan layer (tessera_vklayer.dll), x86: stdcall names.
+EXPORTS
+    vkNegotiateLoaderLayerInterfaceVersion=_Tessera_vkNegotiateLoaderLayerInterfaceVersion@4
+    vkGetInstanceProcAddr=_Tessera_vkGetInstanceProcAddr@8
+    vkGetDeviceProcAddr=_Tessera_vkGetDeviceProcAddr@8

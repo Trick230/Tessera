@@ -6,6 +6,8 @@
 
 #include <windows.h>
 
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+
 #include <atomic>
 #include <cstdio>
 #include <cwchar>
@@ -68,6 +70,7 @@ wchar_t g_safe_path[MAX_PATH];
 // Host and satellite (host.h).
 const HostApi* g_host = nullptr;          // satellite: the host's API
 std::atomic<bool> g_handed_off{false};  // host: the satellite paces
+bool g_vk_layer_env = false;            // host: the Vulkan layer was enabled for this process (logged at init)
 
 // The Tessera layer DXVK sits behind: d3d11.dll, else dxgi.dll (export lookup only).
 using PFN_TesseraHost = const HostApi*(*)();
@@ -310,6 +313,7 @@ BOOL CALLBACK init_once(PINIT_ONCE, void*, void**) {
     g_started = true;
     config_load();
     config_log();
+    if (g_vk_layer_env) logf("vulkan: environment set for Tessera's Vulkan layer (tessera_vklayer.json); a satellite line follows if the loader took it");
     if (config().process) apply_process_tweaks();
 
     g_ring = static_cast<Slot*>(VirtualAlloc(nullptr, kRing * sizeof(Slot), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -357,6 +361,45 @@ bool session_handed_off() { return g_handed_off.load(std::memory_order_relaxed);
 bool session_take_frames() { return !g_host || g_host->hand_off(); }
 
 bool session_host_loaded() { return host_entry() != nullptr; }
+
+namespace {
+
+// Appends `value` to the process's environment variable `name` (`;` lists), once.
+bool env_append(const wchar_t* name, const wchar_t* value, bool front) {
+    wchar_t cur[4096], next[4096];
+    DWORD n = GetEnvironmentVariableW(name, cur, _countof(cur));
+    if (n >= _countof(cur)) return false;
+    if (n == 0) cur[0] = 0;
+    const size_t len = wcslen(value);
+    for (const wchar_t* p = cur; *p;) {  // already an entry of the list (a whole one)
+        const wchar_t* end = wcschr(p, L';');
+        const size_t n_entry = end ? static_cast<size_t>(end - p) : wcslen(p);
+        if (n_entry == len && _wcsnicmp(p, value, len) == 0) return true;
+        if (!end) break;
+        p = end + 1;
+    }
+    const int w = !cur[0] ? _snwprintf_s(next, _TRUNCATE, L"%s", value)
+                  : front ? _snwprintf_s(next, _TRUNCATE, L"%s;%s", value, cur)
+                          : _snwprintf_s(next, _TRUNCATE, L"%s;%s", cur, value);
+    return w >= 0 && SetEnvironmentVariableW(name, next);
+}
+}  // namespace
+
+// Host (host.h): with tessera_vklayer.json next to this DLL (installed with
+// DXVK), the Vulkan loader of this process loads Tessera's layer into every
+// instance made from now on: DXVK's among them. Kernel32 only: DllMain.
+void session_enable_vk_layer() {
+    wchar_t dir[MAX_PATH], json[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), dir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+    wchar_t* slash = wcsrchr(dir, L'\\');
+    if (!slash) return;
+    *slash = 0;
+    if (_snwprintf_s(json, _TRUNCATE, L"%s\\tessera_vklayer.json", dir) < 0) return;
+    if (GetFileAttributesW(json) == INVALID_FILE_ATTRIBUTES) return;
+    g_vk_layer_env = env_append(L"VK_ADD_LAYER_PATH", dir, true) &&
+                     env_append(L"VK_INSTANCE_LAYERS", L"VK_LAYER_TESSERA_limiter", false);
+}
 
 bool session_data_path(const wchar_t* sub, const wchar_t* ext, wchar_t* out) {
     if (!g_started) return false;

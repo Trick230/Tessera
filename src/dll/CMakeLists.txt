@@ -54,7 +54,18 @@ target_compile_definitions(tessera_dxgi PRIVATE TESSERA_PROXY_DXGI)
 add_library(tessera_vulkan SHARED ${layer_sources} vk_present.cpp ${vulkan_exports})
 target_compile_definitions(tessera_vulkan PRIVATE TESSERA_PROXY_VULKAN)
 
-foreach(layer tessera_d3d11 tessera_dxgi tessera_vulkan)
+# The same Vulkan code as a loader layer (tessera_vklayer.dll + tessera_vklayer.json): under DXVK the
+# D3D11 layer enables it for its own process, whichever vulkan-1.dll that process loaded first.
+set(vklayer_def exports_vklayer.def)
+if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+  set(vklayer_def exports_vklayer_x86.def)
+endif()
+list(GET vulkan_exports 0 vulkan_stubs)  # tessera_real and the stubs, none of them exported
+add_library(tessera_vklayer SHARED ${layer_sources} vk_present.cpp ${vulkan_stubs} ${vklayer_def})
+target_compile_definitions(tessera_vklayer PRIVATE TESSERA_PROXY_VULKAN TESSERA_VULKAN_LAYER)
+configure_file(tessera_vklayer.json ${CMAKE_CURRENT_BINARY_DIR}/tessera_vklayer.json COPYONLY)
+
+foreach(layer tessera_d3d11 tessera_dxgi tessera_vulkan tessera_vklayer)
   target_include_directories(${layer} PRIVATE ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
   # No C++ exceptions, no RTTI in the layer. Never link d3d11.lib or dxgi.lib: we are those DLLs.
   target_compile_definitions(${layer} PRIVATE _HAS_EXCEPTIONS=0)

@@ -36,6 +36,9 @@ bool next_is_dxvk();
 // DllMain of the vulkan-1.dll proxy: a Tessera host is loaded in this process
 // (export lookup only, safe under the loader lock).
 bool session_host_loaded();
+// DllMain of the d3d11.dll and dxgi.dll proxies: with tessera_vklayer.json next to the
+// DLL, enables Tessera's Vulkan layer for this process (environment only).
+void session_enable_vk_layer();
 }  // namespace tessera
 
 // Exported by the d3d11.dll and dxgi.dll builds; null when the host's session is off.

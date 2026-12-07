@@ -156,6 +156,10 @@ void log_11_1_trial(HRESULT hr) {
 }  // namespace
 
 void* resolve_export(unsigned idx) {
+#ifdef TESSERA_VULKAN_LAYER
+    // The layer's next functions come from the loader's chain (vk_present.cpp), never from a DLL.
+    return idx < static_cast<unsigned>(tessera::exports::kCount) ? tessera_real[idx] : nullptr;
+#else
     InitOnceExecuteOnce(&g_load_once, load_real, nullptr, nullptr);
     void* p = nullptr;
     if (idx < static_cast<unsigned>(tessera::exports::kCount)) {
@@ -165,6 +169,7 @@ void* resolve_export(unsigned idx) {
     }
     if (p) InterlockedExchangePointer(&tessera_real[idx], p);
     return p;
+#endif
 }
 
 extern "C" void* tessera_resolve(unsigned idx) {

@@ -254,7 +254,8 @@ function CheckPassProfile {
     } finally { $env:TESSERA_DATA_DIR = $previousDataDir }
 }
 # Under DXVK (optional: a DXVK release's x64/x32 folder in TESSERA_DXVK_DIR, default build\dxvk\x64|x32):
-# the vulkan-1.dll layer DXVK loads becomes the satellite of d3d11.dll and paces at vkQueuePresentKHR.
+# Tessera's Vulkan layer (tessera_vklayer.json beside d3d11.dll), which d3d11.dll enables for its process,
+# becomes its satellite in DXVK's chain and paces at vkQueuePresentKHR. DXVK gets System32's vulkan-1.dll.
 function CheckDxvkSatellite {
     $dxvk = if ($env:TESSERA_DXVK_DIR) { $env:TESSERA_DXVK_DIR } else { Join-Path $root "build\dxvk\$(if ($X86) { 'x32' } else { 'x64' })" }
     if (-not (Test-Path "$dxvk\d3d11.dll") -or -not (Test-Path "$dxvk\dxgi.dll")) { "SKIP DXVK satellite (no DXVK in $dxvk)"; return }
@@ -264,7 +265,7 @@ function CheckDxvkSatellite {
     Copy-Item -LiteralPath "$bin\d3d11_smoke.exe", "$bin\d3d11.dll" -Destination $run
     Copy-Item -LiteralPath "$dxvk\d3d11.dll" -Destination "$run\dxvk_d3d11.dll"
     Copy-Item -LiteralPath "$dxvk\dxgi.dll" -Destination $run
-    Copy-Item -LiteralPath "$bin\tessera_vulkan.dll" -Destination "$run\vulkan-1.dll"
+    Copy-Item -LiteralPath "$bin\tessera_vklayer.dll", "$bin\tessera_vklayer.json" -Destination $run
     $previousDataDir = $env:TESSERA_DATA_DIR
     try {
         $env:TESSERA_DATA_DIR = Join-Path $run "data"
@@ -274,7 +275,7 @@ function CheckDxvkSatellite {
         $code = $LASTEXITCODE
         $out | Write-Host
         $ok = $code -eq 0 -and "$out" -match 'median=([0-9.]+) ms' -and [double]$Matches[1] -ge 16
-        Check "DXVK: 60 FPS cap held by the vulkan-1.dll satellite" $ok
+        Check "DXVK: 60 FPS cap held by the Vulkan layer satellite" $ok
         $logs = @(Get-ChildItem "$env:TESSERA_DATA_DIR\logs" -ErrorAction SilentlyContinue)
         $sat = $logs.Count -eq 1 -and (Select-String -Path $logs[0].FullName -Pattern "vulkan: satellite of the Tessera layer")
         $off = $logs.Count -eq 1 -and (Select-String -Path $logs[0].FullName -Pattern "D3D11 limiter, OSD and frame records off")
