@@ -666,7 +666,11 @@ uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
             if (nvidia_driver_vsync() == 1 && clock.tearing) {
                 clock.tearing = false;
                 clock.pending = nullptr;
-            }        }
+            }
+            // (No sync interval hold for tearing presents: on a chain made for
+            // tearing (FF7R) the frame statistics stop moving while it presents
+            // with an interval, the hold then turns off and on every ~250 ms.)
+        }
         vb = &clock;
     }
     // Waiting right before the present: D3D11 holds the frame's last commands
