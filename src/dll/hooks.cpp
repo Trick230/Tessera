@@ -537,6 +537,16 @@ HRESULT STDMETHODCALLTYPE hk_CreateSwapChainForComposition(IDXGIFactory2* self, 
     return hr;
 }
 
+// The OSD's graph: the display's own times for the present just made.
+static void overlay_display_stats(IDXGISwapChain* sc) {
+    UINT count = 0;
+    DXGI_FRAME_STATISTICS st{};
+    if (FAILED(sc->GetLastPresentCount(&count))) return;
+    // Composed (windowed) chains refuse: the estimate stays (~2-4 us a frame either way).
+    if (FAILED(sc->GetFrameStatistics(&st))) st = {};
+    overlay::display_stats(count, st.PresentCount, st.SyncQPCTime.QuadPart);
+}
+
 // D5: the present's V-Sync for the session's frame record.
 static uint32_t frame_flags(UINT sync, UINT flags) {
     return (sync & TESSERA_FRAME_SYNC_MASK) | TESSERA_FRAME_SYNC_KNOWN |
@@ -573,6 +583,7 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags
         if (osd) overlay::present_mark(index, fflags, gpu);  // after the limiter, as the frame leaves
     }
     const HRESULT hr = orig<F>(g_present, self)(self, sync, flags);
+    if (osd && SUCCEEDED(hr)) overlay_display_stats(self);
     flip_after_present(ff);
     if (managed) residency_after_present();
     else if (frame) workset_after_present(self);
@@ -615,6 +626,7 @@ HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* self, UINT sync, UINT fla
         if (osd) overlay::present_mark(index, fflags, gpu);  // after the limiter, as the frame leaves
     }
     const HRESULT hr = orig<F>(g_present1, self)(self, sync, flags, params);
+    if (osd && SUCCEEDED(hr)) overlay_display_stats(self);
     flip_after_present(ff);
     if (managed) residency_after_present();
     else if (frame) workset_after_present(self);

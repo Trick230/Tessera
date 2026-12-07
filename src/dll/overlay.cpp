@@ -214,6 +214,18 @@ std::atomic<uint32_t> g_note_put{0};
 uint32_t g_note_get = 0;
 std::atomic<int> g_refresh_mhz{0};
 int64_t g_p_present = 0, g_p_shown = 0, g_lag = 0;  // previous frame; GPU finish after the present
+// The display's own times (DXGI frame statistics), when the chain gives them:
+// the graph then shows them, not the estimate. Present thread only.
+struct Counted {
+    uint32_t count;   // the chain's present count
+    int64_t present;  // its present_mark() time
+};
+constexpr uint32_t kCounted = 32;
+Counted g_counted[kCounted];
+int64_t g_mark_qpc = 0;    // the last present_mark()
+uint32_t g_s_count = 0;    // the last present seen on screen ...
+int64_t g_s_qpc = 0;       // ... and the refresh it came on
+int64_t g_stats_at = 0;    // when the statistics last showed a new present
 // Text, refreshed twice a second from the frames since the last refresh.
 int64_t g_text_at = 0;
 int g_text_frames = 0;
@@ -481,12 +493,15 @@ void resolve(const Pending& f) {
         const int64_t floor = g_p_shown + static_cast<int64_t>(f.sync * (g_freq * 1000.0 / mhz));
         shown = floor > shown ? floor : shown;
     }
-    g_ring[g_at] = to_us(shown - g_p_shown);
-    g_cring[g_at] = to_us(f.present - g_p_present);
-    g_at = (g_at + 1) % kRing;
-    if (g_count < kRing) ++g_count;
+    // The display's own times stand in while they come (display_stats()).
+    if (!g_stats_at || f.present - g_stats_at > g_freq / 2) {
+        g_ring[g_at] = to_us(shown - g_p_shown);
+        g_cring[g_at] = to_us(f.present - g_p_present);
+        g_at = (g_at + 1) % kRing;
+        if (g_count < kRing) ++g_count;
+        if (g_new_frames < kMaxW) ++g_new_frames;
+    }
     ++g_text_frames;
-    if (g_new_frames < kMaxW) ++g_new_frames;
     g_p_present = f.present;
     g_p_shown = shown;
 }
@@ -506,6 +521,7 @@ void present_mark(uint64_t index, uint32_t flags, bool gpu) {
         g_pend_head = (g_pend_head + 1) % kPending;
         --g_pend_n;
     }
+    g_mark_qpc = now.QuadPart;
     Pending& p = g_pend[(g_pend_head + g_pend_n++) % kPending];
     p = {index, now.QuadPart, 0, (flags & TESSERA_FRAME_SYNC_KNOWN) ? static_cast<int>(flags & TESSERA_FRAME_SYNC_MASK) : 0,
          gpu && index, false};
@@ -531,6 +547,26 @@ void present_mark(uint64_t index, uint32_t flags, bool gpu) {
         g_pend_head = (g_pend_head + 1) % kPending;
         --g_pend_n;
     }
+}
+
+void display_stats(uint32_t count, uint32_t shown_count, int64_t shown_qpc) {
+    if (!g_freq || !count) return;
+    g_counted[count % kCounted] = {count, g_mark_qpc};
+    if (!shown_count || shown_qpc <= 0 || shown_count == g_s_count) return;
+    // A new present on screen: the one before stayed from its refresh to this one.
+    if (g_s_count && shown_count > g_s_count && shown_qpc > g_s_qpc && shown_qpc - g_s_qpc < g_freq) {
+        const Counted& a = g_counted[shown_count % kCounted];
+        const Counted& b = g_counted[(shown_count - 1) % kCounted];
+        const bool both = a.count == shown_count && b.count == shown_count - 1 && a.present > b.present;
+        g_ring[g_at] = to_us(shown_qpc - g_s_qpc);
+        g_cring[g_at] = both ? to_us(a.present - b.present) : g_ring[g_at];
+        g_at = (g_at + 1) % kRing;
+        if (g_count < kRing) ++g_count;
+        if (g_new_frames < kMaxW) ++g_new_frames;
+        g_stats_at = g_mark_qpc;
+    }
+    g_s_count = shown_count;
+    g_s_qpc = shown_qpc;
 }
 
 void gpu_done(uint64_t index, int64_t qpc, bool exact) {
