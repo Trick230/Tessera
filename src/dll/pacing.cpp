@@ -615,7 +615,11 @@ uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu
 // most a refresh, or what keeps the frames n refreshes apart: DXVK's thread is
 // not held a whole frame (that queued every frame a frame behind the input).
 namespace {
-int64_t g_snap_last = 0;  // the last release point (g_ring_lock held by the caller)
+int64_t g_snap_last = 0;                // the last release point (g_ring_lock held by the caller)
+int64_t g_snap_expect = 0;              // the blank the last released frame is due on
+std::atomic<int64_t> g_snap_per{0};     // the refresh period at the last snap
+std::atomic<int64_t> g_snap_ref0{0};    // origin of the refresh count (pace_snap_shown)
+std::atomic<bool> g_snap_late{false};   // a frame showed a refresh late
 }  // namespace
 
 uint32_t pace_snap_any(const void* chain, const VkPacing* vk) {
@@ -647,13 +651,40 @@ uint32_t pace_snap_any(const void* chain, const VkPacing* vk) {
         due = vt + off + ((due - (vt + off) + per / 2) / per) * per;
         if (due > t) t = due;
     }
-    g_snap_last = t;
     if (t > now) limiter::hold_until(t);
+    // The frame before showed a refresh late (the GPU finished after its
+    // blank): this one goes a refresh later too, so that one stays its n
+    // refreshes (4 + 3 instead of 4 + 2: one step, not two).
+    if (g_snap_late.exchange(false, std::memory_order_relaxed)) {
+        t += per;
+        limiter::hold_until(t);
+    }
+    g_snap_last = t;
+    g_snap_expect = tearing ? t : t - off;  // V-Sync: the blank its lead is before
+    g_snap_per.store(per, std::memory_order_relaxed);
     QueryPerformanceCounter(&q);
     const uint32_t waited = static_cast<uint32_t>((q.QuadPart - now) * 1000000 / g_qpc_freq);
     osd_present(chain, waited);
     return waited;
 }
+
+int64_t pace_snap_expected() { return g_snap_expect; }
+
+uint32_t pace_snap_shown(int64_t shown, int64_t expected) {
+    const int64_t per = g_snap_per.load(std::memory_order_relaxed);
+    if (per <= 0) return 0;
+    // Later than its blank by over half a refresh (and not a stall: those
+    // restart from their own present): the next frame keeps it on screen.
+    const int64_t late = shown - expected;
+    if (expected && late > per / 2 && late < 3 * per) g_snap_late.store(true, std::memory_order_relaxed);
+    int64_t ref0 = g_snap_ref0.load(std::memory_order_relaxed);
+    if (!ref0) {
+        g_snap_ref0.store(shown, std::memory_order_relaxed);
+        ref0 = shown;
+    }
+    return static_cast<uint32_t>((shown - ref0 + per / 2) / per) + 1;
+}
+
 uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu) {
     const int rate = cap_mhz();
     if (!gpu_feedback()) gpu = nullptr;
