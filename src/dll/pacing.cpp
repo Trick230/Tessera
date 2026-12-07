@@ -524,12 +524,19 @@ bool vb_sample(void*, int64_t* vblank, int64_t* period) {
 }
 // Presents of the DXGI chain still waiting for a blank (frame statistics:
 // flip model or full screen), -1 unknown. Only DXGI chains get this clock.
+// Statistics that stopped moving (a composed window can keep answering with
+// those of an earlier flip: the count then grows a present a frame) or a
+// queue deeper than DXGI keeps are unknown, not a queue to drain.
 int vb_pending(void*, const void* chain) {
     auto* sc = static_cast<IDXGISwapChain*>(const_cast<void*>(chain));
     UINT last = 0;
     DXGI_FRAME_STATISTICS st{};
     if (FAILED(sc->GetLastPresentCount(&last)) || FAILED(sc->GetFrameStatistics(&st))) return -1;
-    return last > st.PresentCount ? static_cast<int>(last - st.PresentCount) : 0;
+    if (last <= st.PresentCount) return 0;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (last - st.PresentCount > 16 || now.QuadPart - st.SyncQPCTime.QuadPart > g_qpc_freq / 4) return -1;
+    return static_cast<int>(last - st.PresentCount);
 }
 const limiter::VblankClock g_vblank_clock{nullptr, vb_sample, vb_pending};
 
