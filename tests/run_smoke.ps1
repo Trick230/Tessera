@@ -138,6 +138,24 @@ function CheckPacing {
             Check "console_clock=1 (mode $mode): frame starts read their present targets" $ok
         }
         Remove-Item Env:\TESSERA_BENCH_WORKER
+        # P8 core partition: with a busy thread on every CPU (a loaded job system) the presenting thread keeps
+        # a core of its own (this PC, 24 threads: 134-137 of 475 intervals missed without it, 2-4 with it).
+        $env:TESSERA_DATA_DIR = Join-Path $run "data-cores"
+        $env:TESSERA_BENCH_LOAD = "$([Environment]::ProcessorCount)"
+        $env:TESSERA_BENCH_WARMUP = "300"
+        Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=1`nlimiter_vblank=0`ncore_partition=1" -Encoding ascii
+        & "$run\d3d11_smoke.exe" --limiter-bench 60 "$env:TESSERA_DATA_DIR.csv" | Write-Host
+        $out = & "$run\d3d11_smoke.exe" --limiter-report "$env:TESSERA_DATA_DIR\sessions" "$env:TESSERA_DATA_DIR.csv" 60
+        Remove-Item Env:\TESSERA_BENCH_LOAD, Env:\TESSERA_BENCH_WARMUP
+        $out | Write-Host
+        $coresLog = "$env:TESSERA_DATA_DIR\logs\d3d11_smoke.exe.log"
+        if ((Test-Path $coresLog) -and (Select-String -Path $coresLog -Pattern "core partition: .*needs" -Quiet)) {
+            "SKIP core partition (fewer than six physical performance cores)"
+        } else {
+            $ok = "$out" -match 'misses=([0-9]+)/' -and [int]$Matches[1] -le 20 -and (Test-Path $coresLog) -and
+                (Select-String -Path $coresLog -Pattern "core partition: thread [0-9]+ \(present, [0-9]+%\) has core" -Quiet)
+            Check "core_partition=1: the presenting thread keeps a core of its own under full load" $ok
+        }
         # GPU feedback must not keep the game's device alive (recreation, D3D12 device removal).
         # Control first: without feedback the runtime itself must release and recover.
         foreach ($api in "d3d11", "d3d12") {
