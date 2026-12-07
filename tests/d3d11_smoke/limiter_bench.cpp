@@ -8,6 +8,7 @@
 //   d3d11_smoke --limiter-gpubench <fps>   GPU-bound game: latency to GPU completion and frame rate
 #include <d3d11_4.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #include <dxgi1_4.h>
 #include <windows.h>
 
@@ -880,4 +881,100 @@ int osd_mode(bool d3d12, const wchar_t* bmp) {
     const int rc = d3d12 ? osd_d3d12(wnd) : osd_d3d11(wnd, bmp);
     DestroyWindow(wnd);
     return rc;
+}
+
+// D7 pass profiler check (--pass-profile): light frames of a clear, a draw-free
+// copy pass and a compute-free render target pass, and every 60th frame a run
+// of large copies into a 2048x2048 RGBA32F texture. The layer
+// (gpu_pass_profile=1) should log that copy pass as the one that grew.
+int pass_profile_mode() {
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"tessera_pass_profile";
+    RegisterClassW(&wc);
+    const HWND wnd = CreateWindowExW(0, wc.lpszClassName, L"pass profile", WS_OVERLAPPEDWINDOW, 0, 0, 320, 180,
+                                     nullptr, nullptr, wc.hInstance, nullptr);
+    if (!wnd) return bench_fail("window");
+    IUnknown* keep = nullptr;
+    IDXGISwapChain* sc = d3d11_swapchain(wnd, &keep);
+    if (!sc) return bench_fail("device");
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    if (FAILED(keep->QueryInterface(IID_PPV_ARGS(&dev)))) return bench_fail("device");
+    dev->GetImmediateContext(&ctx);
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = td.Height = 2048;
+    td.MipLevels = td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    ID3D11Texture2D* big[2] = {};
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &big[0])) || FAILED(dev->CreateTexture2D(&td, nullptr, &big[1])))
+        return bench_fail("textures");
+    td.Width = td.Height = 256;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ID3D11Texture2D* target_tex = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &target_tex)) || FAILED(dev->CreateRenderTargetView(target_tex, nullptr, &rtv)))
+        return bench_fail("target");
+    ID3D11Texture2D* back = nullptr;
+    ID3D11RenderTargetView* back_rtv = nullptr;
+    if (FAILED(sc->GetBuffer(0, IID_PPV_ARGS(&back))) || FAILED(dev->CreateRenderTargetView(back, nullptr, &back_rtv)))
+        return bench_fail("back buffer");
+    static const char kSrc[] =
+        "float4 vs(uint id : SV_VertexID) : SV_Position {\n"
+        "  float2 p = float2((id << 1) & 2, id & 2); return float4(p * float2(2, -2) + float2(-1, 1), 0, 1); }\n"
+        "float4 ps(float4 pos : SV_Position) : SV_Target { return float4(0.2, 0.3, 0.4, 1); }\n";
+    ID3DBlob* vb = nullptr;
+    ID3DBlob* pb = nullptr;
+    ID3D11VertexShader* vs = nullptr;
+    ID3D11PixelShader* ps = nullptr;
+    if (FAILED(D3DCompile(kSrc, sizeof kSrc - 1, "pass", nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vb, nullptr)) ||
+        FAILED(D3DCompile(kSrc, sizeof kSrc - 1, "pass", nullptr, nullptr, "ps", "ps_5_0", 0, 0, &pb, nullptr)) ||
+        FAILED(dev->CreateVertexShader(vb->GetBufferPointer(), vb->GetBufferSize(), nullptr, &vs)) ||
+        FAILED(dev->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, &ps)))
+        return bench_fail("shaders");
+    vb->Release();
+    pb->Release();
+    const D3D11_VIEWPORT vp = {0, 0, 320, 180, 0, 1};
+    const float color[4] = {0.1f, 0.2f, 0.3f, 1.0f};
+    for (int f = 0; f < 300; ++f) {
+        ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        ctx->ClearRenderTargetView(rtv, color);
+        ctx->CopyResource(big[f & 1], big[(f + 1) & 1]);  // the usual copy pass: one copy
+        if (f % 60 == 59)
+            for (int c = 0; c < 200; ++c) ctx->CopyResource(big[c & 1], big[(c + 1) & 1]);
+        ctx->OMSetRenderTargets(1, &back_rtv, nullptr);
+        ctx->ClearRenderTargetView(back_rtv, color);
+        ctx->RSSetViewports(1, &vp);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vs, nullptr, 0);
+        ctx->PSSetShader(ps, nullptr, 0);
+        ctx->Draw(3, 0);  // a light draw pass into the back buffer
+        sc->Present(0, 0);
+        Sleep(4);  // a game's pace: the GPU keeps up, so the timestamps come back
+    }
+    const HRESULT removed = dev->GetDeviceRemovedReason();
+    vs->Release();
+    ps->Release();
+    back_rtv->Release();
+    back->Release();
+    rtv->Release();
+    target_tex->Release();
+    big[0]->Release();
+    big[1]->Release();
+    ctx->Release();
+    dev->Release();
+    sc->Release();
+    keep->Release();
+    DestroyWindow(wnd);
+    if (FAILED(removed)) {
+        std::printf("FAIL pass profile: device removed (0x%08lx)\n", static_cast<unsigned long>(removed));
+        return 1;
+    }
+    std::puts("PASS pass profile frames presented");
+    return 0;
 }
