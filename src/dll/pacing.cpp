@@ -218,14 +218,17 @@ bool gpu_feedback() { return config().limiter_gpu && config().limiter_mode == li
 void vblank_report() {
     static uint32_t counts[8];
     static ULONGLONG since = 0;
-    const limiter::VblankWhy why = limiter::stats().vblank_why;
-    ++counts[static_cast<int>(why) & 7];
+    const limiter::Stats st = limiter::stats();
+    ++counts[static_cast<int>(st.vblank_why) & 7];
+    static uint32_t deferred_at = 0;  // tear_deferred at the last report
     const ULONGLONG now = GetTickCount64();
     if (!since) since = now;
     if (now - since < 10000) return;
     logf("limiter: vblank last 10 s: locked %u, tear off %u, vsync off %u, no scan line %u, cap not a fraction %u, "
-         "blind %u, no clock %u, busy %u",
-         counts[1], counts[3], counts[4], counts[5], counts[6], counts[7], counts[2], counts[0]);
+         "blind %u, no clock %u, busy %u, late tears deferred %u",
+         counts[1], counts[3], counts[4], counts[5], counts[6], counts[7], counts[2], counts[0],
+         st.tear_deferred - deferred_at);
+    deferred_at = st.tear_deferred;
     for (uint32_t& c : counts) c = 0;
     since = now;
 }
