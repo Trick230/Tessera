@@ -21,6 +21,7 @@
 #include "overlay.h"
 #include "pacing.h"
 #include "session.h"
+#include "host.h"
 
 extern "C" void* tessera_real[];
 void* resolve_export(unsigned idx);
@@ -249,6 +250,7 @@ const tessera::limiter::GpuFence* ring_for(VkHandle queue) {
 
 std::atomic<uint32_t> g_start_wait{0};
 std::atomic<bool> g_logged{false};
+std::atomic<int> g_pace{0};  // 0 not asked, 1 we pace, 2 pass through (host.h)
 thread_local int t_depth = 0;
 
 bool layer_on() {
@@ -553,7 +555,16 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
     if (!fn) return kDeviceLost;  // a valid vkQueuePresentKHR error
     const bool frame = t_depth == 0 && info && info->swapchainCount && info->pSwapchains && layer_on();
     if (!frame) return fn(queue, info);
-    if (!g_logged.exchange(true, std::memory_order_relaxed)) tessera::logf("vulkan: present hooked");
+    // Under DXVK the Tessera D3D11 layer steps aside; elsewhere in its process it
+    // keeps pacing and we pass through (host.h). Its answer never changes.
+    int pace = g_pace.load(std::memory_order_acquire);
+    if (!pace) {
+        pace = tessera::session_take_frames() ? 1 : 2;
+        g_pace.store(pace, std::memory_order_release);
+    }
+    if (!g_logged.exchange(true, std::memory_order_relaxed))
+        tessera::logf("vulkan: present hooked%s", pace == 2 ? " (passing through: the D3D11 layer paces)" : "");
+    if (pace == 2) return fn(queue, info);
     // The first swap chain of the call identifies the chain the limiter paces.
     const VkSwapchainKHR sc0 = info->pSwapchains[0];
     const void* chain = reinterpret_cast<const void*>(static_cast<uintptr_t>(sc0));

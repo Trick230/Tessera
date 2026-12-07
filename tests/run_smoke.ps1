@@ -253,6 +253,35 @@ function CheckPassProfile {
         Check "pass profiler names the heavy copy pass" ($LASTEXITCODE -eq 0 -and $slow.Count -ge 3)
     } finally { $env:TESSERA_DATA_DIR = $previousDataDir }
 }
+# Under DXVK (optional: a DXVK release's x64/x32 folder in TESSERA_DXVK_DIR, default build\dxvk\x64|x32):
+# the vulkan-1.dll layer DXVK loads becomes the satellite of d3d11.dll and paces at vkQueuePresentKHR.
+function CheckDxvkSatellite {
+    $dxvk = if ($env:TESSERA_DXVK_DIR) { $env:TESSERA_DXVK_DIR } else { Join-Path $root "build\dxvk\$(if ($X86) { 'x32' } else { 'x64' })" }
+    if (-not (Test-Path "$dxvk\d3d11.dll") -or -not (Test-Path "$dxvk\dxgi.dll")) { "SKIP DXVK satellite (no DXVK in $dxvk)"; return }
+    $bin = Join-Path $root "$native\tests\d3d11_smoke"  # $exe moves to a copy later in this script
+    $run = Join-Path $root "build\dxvk-smoke\$([guid]::NewGuid())"
+    New-Item -ItemType Directory -Path $run -Force | Out-Null
+    Copy-Item -LiteralPath "$bin\d3d11_smoke.exe", "$bin\d3d11.dll" -Destination $run
+    Copy-Item -LiteralPath "$dxvk\d3d11.dll" -Destination "$run\dxvk_d3d11.dll"
+    Copy-Item -LiteralPath "$dxvk\dxgi.dll" -Destination $run
+    Copy-Item -LiteralPath "$bin\tessera_vulkan.dll" -Destination "$run\vulkan-1.dll"
+    $previousDataDir = $env:TESSERA_DATA_DIR
+    try {
+        $env:TESSERA_DATA_DIR = Join-Path $run "data"
+        $env:DXVK_LOG_PATH = $run  # DXVK writes its logs to the current directory otherwise
+        Set-Content "$run\tessera.ini" -Value "[tessera]`nnext=dxvk_d3d11.dll`nfps_limit=60" -Encoding ascii
+        $out = & "$run\d3d11_smoke.exe" --pacing
+        $code = $LASTEXITCODE
+        $out | Write-Host
+        $ok = $code -eq 0 -and "$out" -match 'median=([0-9.]+) ms' -and [double]$Matches[1] -ge 16
+        Check "DXVK: 60 FPS cap held by the vulkan-1.dll satellite" $ok
+        $logs = @(Get-ChildItem "$env:TESSERA_DATA_DIR\logs" -ErrorAction SilentlyContinue)
+        $sat = $logs.Count -eq 1 -and (Select-String -Path $logs[0].FullName -Pattern "vulkan: satellite of the Tessera layer")
+        $off = $logs.Count -eq 1 -and (Select-String -Path $logs[0].FullName -Pattern "D3D11 limiter, OSD and frame records off")
+        Check "DXVK: one log, satellite found its host, D3D11 limiter stepped aside" ($sat -and $off)
+        Check "DXVK: one session file" (@(Get-ChildItem "$env:TESSERA_DATA_DIR\sessions" -ErrorAction SilentlyContinue).Count -eq 1)
+    } finally { $env:TESSERA_DATA_DIR = $previousDataDir; Remove-Item Env:DXVK_LOG_PATH -ErrorAction SilentlyContinue }
+}
 
 if ($PacingOnly -or $D3D11CallsOnly) {
     if ($PacingOnly) { CheckPacing }
@@ -353,6 +382,7 @@ try {
 CheckPacing
 CheckD3D11Calls
 CheckPassProfile
+CheckDxvkSatellite
 
 # R1: a released big render target comes back on the next matching create; held ones and initial data never.
 Set-Content -Path $ini -Value "[tessera]`nrt_recycle=1" -Encoding ascii

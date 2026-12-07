@@ -27,6 +27,7 @@
 #include "log.h"
 #include "module.h"
 #include "session.h"
+#include "host.h"
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 extern "C" void* tessera_real[];
@@ -262,3 +263,25 @@ extern "C" HRESULT WINAPI Tessera_CreateDXGIFactory2(UINT flags, REFIID riid, vo
     return fn ? on_factory(fn(flags, riid, out), out) : E_NOTIMPL;
 }
 #endif
+
+// Host and satellite (host.h): the chained next layer is DXVK. Its config
+// variable's name in the next module's read-only data; read once, at hand-off.
+bool tessera::next_is_dxvk() {
+    const HMODULE m = g_next;
+    if (!m) return false;
+    const auto* base = reinterpret_cast<const unsigned char*>(m);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    static const char kMark[] = "DXVK_CONFIG_FILE";
+    const IMAGE_SECTION_HEADER* s = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++s) {
+        if (std::memcmp(s->Name, ".rdata", 6) != 0) continue;
+        const unsigned char* p = base + s->VirtualAddress;
+        const size_t n = s->Misc.VirtualSize;
+        for (size_t j = 0; j + sizeof kMark - 1 <= n; ++j)
+            if (p[j] == 'D' && std::memcmp(p + j, kMark, sizeof kMark - 1) == 0) return true;
+    }
+    return false;
+}

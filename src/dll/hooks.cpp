@@ -23,6 +23,7 @@
 #include "rtpool.h"
 #include "uecvars.h"
 #include "session.h"
+#include "host.h"
 #include "texture_quality.h"
 #include "vtable.h"
 #include "workset.h"
@@ -573,10 +574,12 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags
     }
     using F = decltype(&hk_Present);
     bool traced = false;
-    const bool osd = frame && config().osd && pacing_main_chain(self);
+    // Under DXVK, a Tessera vulkan-1.dll may pace at DXVK's present instead (host.h).
+    const bool paced = frame && !session_handed_off();
+    const bool osd = paced && config().osd && pacing_main_chain(self);
     if (frame && config().gpu_pass_profile && pacing_main_chain(self)) passprof_present(self);
     if (osd) overlay_present_dxgi(self);
-    if (frame) {
+    if (paced) {
         const uint32_t waited = pace_before_present(self, sync, flags);
         sync = pace_present_sync(self, sync, &flags);
         traced = pacing_trace_chain(self);
@@ -584,6 +587,8 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags
         const uint64_t index = session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed), fflags, traced);
         const bool gpu = pacing_trace_gpu(self, index);
         if (osd) overlay::present_mark(index, fflags, gpu);  // after the limiter, as the frame leaves
+    } else if (frame) {
+        session_frame(0, 0, 0, false);  // handed off: only the per-frame memory ticks
     }
     const HRESULT hr = orig<F>(g_present, self)(self, sync, flags);
     if (frame && config().gpu_pass_profile) passprof_after_present();
@@ -593,7 +598,7 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags
     else if (frame) workset_after_present(self);
     if (config().mip_feedback) feedback_after_present(self);
     if (config().texture_quality == 2) quality_after_present(self);
-    if (frame && SUCCEEDED(hr)) {
+    if (paced && SUCCEEDED(hr)) {
         g_start_wait.store(pace_after_present(self), std::memory_order_relaxed);
         if (traced) session_frame_start();
     }
@@ -619,10 +624,12 @@ HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* self, UINT sync, UINT fla
     }
     using F = decltype(&hk_Present1);
     bool traced = false;
-    const bool osd = frame && config().osd && pacing_main_chain(self);
+    // Under DXVK, a Tessera vulkan-1.dll may pace at DXVK's present instead (host.h).
+    const bool paced = frame && !session_handed_off();
+    const bool osd = paced && config().osd && pacing_main_chain(self);
     if (frame && config().gpu_pass_profile && pacing_main_chain(self)) passprof_present(self);
     if (osd) overlay_present_dxgi(self);
-    if (frame) {
+    if (paced) {
         const uint32_t waited = pace_before_present(self, sync, flags);
         sync = pace_present_sync(self, sync, &flags);
         traced = pacing_trace_chain(self);
@@ -630,6 +637,8 @@ HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* self, UINT sync, UINT fla
         const uint64_t index = session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed), fflags, traced);
         const bool gpu = pacing_trace_gpu(self, index);
         if (osd) overlay::present_mark(index, fflags, gpu);  // after the limiter, as the frame leaves
+    } else if (frame) {
+        session_frame(0, 0, 0, false);  // handed off: only the per-frame memory ticks
     }
     const HRESULT hr = orig<F>(g_present1, self)(self, sync, flags, params);
     if (frame && config().gpu_pass_profile) passprof_after_present();
@@ -639,7 +648,7 @@ HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* self, UINT sync, UINT fla
     else if (frame) workset_after_present(self);
     if (config().mip_feedback) feedback_after_present(self);
     if (config().texture_quality == 2) quality_after_present(self);
-    if (frame && SUCCEEDED(hr)) {
+    if (paced && SUCCEEDED(hr)) {
         g_start_wait.store(pace_after_present(self), std::memory_order_relaxed);
         if (traced) session_frame_start();
     }
