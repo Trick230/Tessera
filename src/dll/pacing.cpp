@@ -605,6 +605,50 @@ uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu
     return waited;
 }
 
+
+// Under DXVK (host.h): the D3D11 layer paces the game thread; DXVK presents
+// later on its own thread, a varying time after. Here each present only
+// snaps to the display: it waits for the next point of the refresh grid (the
+// blank for a tearing present, a lead before it otherwise) and never shows a
+// frame fewer refreshes after the last than the cap gives (n refreshes per
+// frame). A frame that comes late goes at the next point. So the wait is at
+// most a refresh, or what keeps the frames n refreshes apart: DXVK's thread is
+// not held a whole frame (that queued every frame a frame behind the input).
+namespace {
+int64_t g_snap_last = 0;  // the last release point (g_ring_lock held by the caller)
+}  // namespace
+
+uint32_t pace_snap_any(const void* chain, const VkPacing* vk) {
+    track_display(chain, nullptr, nullptr);
+    const int rate = cap_mhz();
+    if (rate <= 0 || !config().limiter_vblank || !pacing_main_chain(chain)) return 0;
+    int64_t vt = 0, per = 0;
+    if (!vb_sample(nullptr, &vt, &per) || per <= 0) return 0;
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    const int64_t now = q.QuadPart;
+    const int64_t interval = g_qpc_freq * 1000 / rate;  // rate in mHz
+    const int64_t n = std::max<int64_t>(1, (interval + per / 2) / per);
+    const bool tearing = vk && vk->tearing && g_window_covers.load(std::memory_order_relaxed);
+    const int64_t off = (tearing ? config().limiter_tearline_us : -config().limiter_vblank_lead_us) * g_qpc_freq / 1000000;
+    // The first grid point at or after now.
+    int64_t t = vt + off;
+    t += ((now - t) / per) * per;
+    while (t < now) t += per;
+    while (t - per >= now) t -= per;
+    // n refreshes after the last (on the same grid, re-snapped against drift).
+    if (g_snap_last && now - g_snap_last < 4 * n * per) {
+        int64_t due = g_snap_last + n * per;
+        due = vt + off + ((due - (vt + off) + per / 2) / per) * per;
+        if (due > t) t = due;
+    }
+    g_snap_last = t;
+    if (t > now) limiter::hold_until(t);
+    QueryPerformanceCounter(&q);
+    const uint32_t waited = static_cast<uint32_t>((q.QuadPart - now) * 1000000 / g_qpc_freq);
+    osd_present(chain, waited);
+    return waited;
+}
 uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu) {
     const int rate = cap_mhz();
     if (!gpu_feedback()) gpu = nullptr;
@@ -645,15 +689,12 @@ uint32_t pace_before_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     track_display(sc, nullptr, sc);
     const int rate = cap_mhz();
     if (rate <= 0) return 0;
-    // Handed off (host.h): Tessera's Vulkan layer paces at DXVK's present; here
-    // the limiter only keeps its grid for the console clock (P7), no waits.
-    if (session_handed_off()) {
-        limiter::set_clock_only(true);
-        return limiter::before_present(sc, rate, config().limiter_mode, nullptr, nullptr);
-    }
     limiter::VblankClock clock = g_vblank_clock;
     const limiter::VblankClock* vb = nullptr;
-    if (config().limiter_vblank) {
+    // Handed off (host.h): DXVK presents later on its own thread, where the
+    // Vulkan layer snaps the frame to the display (pace_snap_any): the cadence
+    // here, the blanks there.
+    if (config().limiter_vblank && !session_handed_off()) {
         limiter::set_vblank_lead(config().limiter_vblank_lead_us);
         limiter::set_tearline(config().limiter_tearline_us);
         clock.can_hold = true;  // pace_present_sync picks the sync interval
@@ -734,9 +775,8 @@ uint32_t pace_after_present(IDXGISwapChain* sc) {
     // The driver's sleep comes first. The limiter's own GPU hold stays on with
     // it: in a GPU-bound bench injected Reflex alone left ~1 s of frames queued
     // (the hold: ~27 ms), and with Reflex working the hold finds nothing to wait for.
-    const int rate = cap_mhz();
-    if (session_handed_off()) return rate > 0 ? limiter::after_present(sc, rate, config().limiter_mode, nullptr) : 0;
     reflex_frame_start(sc);
+    const int rate = cap_mhz();
     if (rate <= 0) return 0;
     ChainFence* f = gpu_feedback() ? chain_fence(sc) : nullptr;
     return limiter::after_present(sc, rate, config().limiter_mode, f ? &f->api : nullptr);

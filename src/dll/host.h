@@ -31,6 +31,8 @@ bool session_handed_off();
 // Satellite: its first present. True when it paces: alone, or the host stepped
 // aside; false when the host keeps pacing (the satellite then passes through).
 bool session_take_frames();
+// Satellite: a host took this process (it paces the game thread; host.h).
+bool session_has_host();
 // Host: the chained next layer (next= in tessera.ini) is DXVK.
 bool next_is_dxvk();
 // DllMain of the vulkan-1.dll proxy: a Tessera host is loaded in this process

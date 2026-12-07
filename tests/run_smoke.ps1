@@ -275,7 +275,7 @@ function CheckDxvkSatellite {
         $code = $LASTEXITCODE
         $out | Write-Host
         $ok = $code -eq 0 -and "$out" -match 'median=([0-9.]+) ms' -and [double]$Matches[1] -ge 16
-        Check "DXVK: 60 FPS cap held by the Vulkan layer satellite" $ok
+        Check "DXVK: 60 FPS cap held (D3D11 limiter, Vulkan layer snaps)" $ok
         $logs = @(Get-ChildItem "$env:TESSERA_DATA_DIR\logs" -ErrorAction SilentlyContinue)
         $sat = $logs.Count -eq 1 -and (Select-String -Path $logs[0].FullName -Pattern "vulkan: satellite of the Tessera layer")
         $off = $logs.Count -eq 1 -and (Select-String -Path $logs[0].FullName -Pattern "owns the OSD and frame records")

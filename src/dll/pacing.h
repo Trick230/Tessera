@@ -42,6 +42,10 @@ struct VkPacing {
 uint32_t pace_before_present_any(const void* chain, const limiter::GpuFence* gpu = nullptr,
                                  const VkPacing* vk = nullptr);
 uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu = nullptr);
+// Under DXVK (host.h), the Vulkan layer's present: snaps to the refresh grid
+// only (at most a refresh, or what keeps n refreshes per frame); the D3D11
+// layer paces the game thread. Returns the wait in microseconds.
+uint32_t pace_snap_any(const void* chain, const VkPacing* vk);
 // P1 (limiter_game_sleep): the game's own frame start on its game thread
 // (Reflex, Anti-Lag 2, XeLL, VK_NV_low_latency2): holds it for the limiter
 // (limiter::game_frame_start).
