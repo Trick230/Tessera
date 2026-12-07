@@ -186,9 +186,14 @@ Measure cache reuse per shader stage and pipeline on the tested GPU and driver. 
   the limiter releases, so that start reads its present target minus two intervals: the game's frame time
   equals its time on screen, not the jitter of when it started. Monotonic per thread, within three intervals
   of real time; off when another tool wraps the clock.
-  (b) Next: an elastic queue, frames running one or two ahead of a fixed-cadence present queue, each given
-  the clock of the blank it will be shown at, so a spike shorter than the queue's slack is not seen
-  (latency of the queue; its own mode, not the default).
+  (b) An elastic queue (frames running one or two ahead of a fixed-cadence present queue, each given the
+  clock of its blank) was built and dropped on 2026-12-07: DXGI's queue cannot hold it at a cap below the
+  refresh rate. On the author's PC (RTX 4060, 240 Hz, independent flip) a present with sync interval 1, 2
+  or 4 every ~8.5 ms is shown every 8.33 ms, ~2.5 ms after the present (`--limiter-display` with
+  `TESSERA_DISPLAY_SYNC`): the interval does not hold a frame n blanks, the screen follows the presents.
+  Running ahead would need the layer's own frame queue and present thread (copies of the game's back
+  buffers, presents from another thread): not done (cost, other modules' swap chain use). At a cap equal
+  to the refresh rate the plain V-Sync queue already behaves this way.
 - **P6 No back-off** — by the author's decision, a cap the user turned on never yields: not to Reflex or
   NVAPI sleep intervals, `VK_NV_low_latency2`, frame generation runtimes, RTSS or the NVIDIA limiter.
 
@@ -384,9 +389,11 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
    (GLSL) and D3D9 warm-up, Vulkan ray tracing. A Godot game with baked shaders and one with an encrypted
    pack.
 1. P7 console clock (2026-12-07: part (a) built, `console_clock`, off; bench animation error on the cadence
-   0.031-0.036 -> 0.002 ms in mode 1, with a worker thread reading the clock): measure in a game with the layer's own metric (PresentMon's animation
-   error uses the present return, not the game's clock), then part (b), the elastic queue, which is where
-   the bench's late frames (41 of 479 over 1 ms, all after heavy frames and stutters) would go.
+   0.031-0.036 -> 0.002 ms in mode 1, with a worker thread reading the clock; on screen, mode 0 locked at
+   240 Hz, `--limiter-display`: 0.51 -> 0.49-0.50 ms mean, the rest is the bench's stutters): measure in a
+   game with mode 1, where the start hold jitters most (PresentMon's animation error uses the present
+   return, not the game's clock). Part (b) dropped (see P7). The same measurement says the limiter's
+   "hold" (sync interval n) holds nothing on this PC: its cadence comes from the limiter's own wait.
    Limiter: check the new defaults in FF7R (`limiter_reflex` and `limiter_vblank` on, mode 0 after the
    flush change), then on more games and against the NVIDIA limiter, Steam and Special K;
    `limiter_game_sleep` with Reflex, Anti-Lag 2, XeLL, their markers and with frame generation; the FSR 3.1
