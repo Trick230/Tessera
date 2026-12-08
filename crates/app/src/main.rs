@@ -867,6 +867,12 @@ fn game_settings(
             gb(peak_mb),
             gb(budget_mb)
         );
+    } else if budget_mb == 0 && (1..=6144).contains(&tessera_core::driver::vram_mb()) {
+        // Before any session: a small card is the case DXVK's extra VRAM hurts most.
+        dxvk_help = format!(
+            "{dxvk_help} This card has {}: play once without DXVK to see how much this game uses.",
+            gb(tessera_core::driver::vram_mb())
+        );
     }
     let gs = GameSettings {
         present: true,
