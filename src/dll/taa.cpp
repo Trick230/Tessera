@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Q2 step 1: TAA probe (taa_probe=1, diagnostics only; it reads constant
-// buffers back with a CPU wait in the sampled frames). Everything runs on
-// the immediate context; deferred contexts pass straight through.
+// Q2: an engine TAA pass, recognised by its pixel shader (taa_ps). The probe
+// (taa_probe=1, diagnostics only; it reads constant buffers back with a CPU
+// wait in the sampled frames) logs it and the passes after it; upscaler=1
+// replaces it with DLSS. Everything runs on the immediate context; deferred
+// contexts pass straight through.
 #include "taa.h"
 
 #include <windows.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
+#include <d3dcompiler.h>
 #include <dxgi.h>
 
 #include <atomic>
@@ -15,16 +18,17 @@
 
 #include "config.h"
 #include "log.h"
+#include "ngx.h"
 #include "vtable.h"
 
 namespace tessera {
 namespace {
 // ID3D11DeviceContext vtable slots (SDK declaration order).
 constexpr int kPsSetShader = 9, kDrawIndexed = 12, kDraw = 13, kDrawIndexedInstanced = 20, kDrawInstanced = 21;
-constexpr int kDrawIndexedIndirect = 39, kDrawIndirect = 40;
+constexpr int kMap = 14, kUnmap = 15, kDrawIndexedIndirect = 39, kDrawIndirect = 40;
 
 constexpr uint32_t kPsCap = 1u << 16;  // pixel shader objects remembered (open addressing)
-constexpr int kMaxTaa = 8;             // hashes from taa_probe_ps
+constexpr int kMaxTaa = 8;             // hashes from taa_ps
 constexpr int kAfterLines = 160;       // draws logged after the TAA draw per sampled frame
 // Frames sampled, counted from the first TAA draw: a pair (to see the jitter step) every
 // kEvery frames, the first pairs on the title screen and later ones in play.
@@ -94,7 +98,8 @@ void describe_resource(ID3D11Resource* r, char* out, size_t size) {
     } else if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
         D3D11_BUFFER_DESC d;
         static_cast<ID3D11Buffer*>(r)->GetDesc(&d);
-        _snprintf_s(out, size, _TRUNCATE, "%08x buffer %u bytes", short_ptr(r), d.ByteWidth);
+        _snprintf_s(out, size, _TRUNCATE, "%08x buffer %u bytes usage %u cpu 0x%x bind 0x%x", short_ptr(r), d.ByteWidth,
+                    d.Usage, d.CPUAccessFlags, d.BindFlags);
     } else {
         _snprintf_s(out, size, _TRUNCATE, "%08x dim %d", short_ptr(r), static_cast<int>(dim));
     }
@@ -235,13 +240,283 @@ void log_after(ID3D11DeviceContext* ctx, uint64_t hash) {
          static_cast<unsigned long long>(hash), vp, rt, t[0], t[1], t[2], t[3], t[4], t[5]);
 }
 
+// ---- Upscaler in place of the TAA pass (upscaler=1) ----
+// Unreal 4 TAA (FPostProcessTemporalAAPS, 4.18): t1 scene depth, t2 scene
+// colour, t4 velocity, render target 0 the output; cb1 the view uniform
+// buffer, whose rows 114-117 hold ClipToPrevClip, 118 the jitter (clip
+// space, this frame's in xy), 121 the view rect origin, 122 its size.
+constexpr int kRowFirst = 114, kRowLast = 140, kRows = kRowLast - kRowFirst + 1;
+constexpr int kRowJitter = 118, kRowViewSize = 122, kRowCameraCut = 140;  // 140.y: a camera cut (FF7R, as Luma reads it)
+
+// The view uniform buffers come from a pool (of all uniform buffers of that
+// size, far larger than one per frame) and are written with
+// Map(WRITE_DISCARD): the rows needed on the CPU (the jitter) are copied at
+// Unmap from every buffer of the view buffer's size, learned at the first
+// TAA pass, into a ring the TAA pass looks its buffer up in.
+struct ViewWrite {
+    ID3D11Resource* buf;  // compared only, never dereferenced
+    uint64_t written;     // g_frame + 1 of the Unmap, 0 never
+    float rows[kRows][4];
+};
+constexpr int kViewWrites = 128;
+ViewWrite g_views[kViewWrites];
+int g_view_next = 0;
+UINT g_view_bytes = 0;  // the view buffer's size, 0 until the first TAA pass
+struct PendingMap {
+    ID3D11Resource* buf;
+    void* data;
+};
+PendingMap g_pending[4];  // mapped view-sized buffers not unmapped yet
+
+// This frame's latest write of buffer r, or null.
+const ViewWrite* view_of(const void* r) {
+    for (int i = 1; i <= kViewWrites; ++i) {
+        const ViewWrite& v = g_views[(g_view_next - i + kViewWrites) % kViewWrites];
+        if (v.buf == r) return v.written == g_frame + 1 ? &v : nullptr;
+    }
+    return nullptr;
+}
+
+// Motion vectors for DLSS: Unreal's velocity (clip space, this frame minus
+// the last, encoded around 0.5) where an object wrote it, else the camera's
+// motion from depth and ClipToPrevClip; written in pixels, from this pixel
+// to where it was.
+constexpr char kMotionCs[] = R"(
+Texture2D<float> Depth : register(t0);
+Texture2D<float2> Velocity : register(t1);
+RWTexture2D<float2> Motion : register(u0);
+cbuffer View : register(b1) { float4 V[127]; };
+[numthreads(8, 8, 1)]
+void main(uint2 id : SV_DispatchThreadID) {
+    float4 size = V[122];
+    if (id.x >= (uint)size.x || id.y >= (uint)size.y) return;
+    uint2 p = id + (uint2)V[121].xy;
+    float2 uv = (id + 0.5) * size.zw;
+    float2 ndc = float2(uv.x * 2 - 1, 1 - uv.y * 2);
+    float2 enc = Velocity[p];
+    float2 vel;
+    if (dot(enc, enc) > 0) {
+        vel = (enc - 0.499992) * 4.008016;
+    } else {
+        float4 prev = ndc.x * V[114] + ndc.y * V[115] + Depth[p] * V[116] + V[117];
+        vel = ndc - prev.xy / prev.w;
+    }
+    Motion[p] = float2(-vel.x, vel.y) * 0.5 * size.xy;
+}
+)";
+
+struct Upscale {
+    bool tried, ok;                  // pipeline made (once per device)
+    ID3D11ComputeShader* cs;
+    ID3DDeviceContextState* state;   // an empty state the work runs in, the game's swapped out
+    ID3D11Texture2D* motion;
+    ID3D11UnorderedAccessView* motion_uav;
+    ID3D11Texture2D* out;
+    UINT w, h;
+    DXGI_FORMAT fmt;
+    bool dirty;                      // the game's TAA wrote the history since the last upscale
+    int why_logged;
+    int replaced, skipped, no_jitter, cuts;  // per 600 frames
+};
+Upscale g_up;
+
+template <class T>
+void release(T*& p) {
+    if (p) p->Release();
+    p = nullptr;
+}
+
+void upscale_release() {
+    release(g_up.cs);
+    release(g_up.state);
+    release(g_up.motion_uav);
+    release(g_up.motion);
+    release(g_up.out);
+    ngx::release();
+    g_up = {};
+    for (ViewWrite& v : g_views) v = {};
+    for (PendingMap& p : g_pending) p = {};
+    g_view_next = 0;
+    g_view_bytes = 0;
+}
+
+// The compute shader and the context state, once per device.
+bool upscale_pipeline(ID3D11Device* dev) {
+    if (g_up.tried) return g_up.ok;
+    g_up.tried = true;
+    // The system compiler only: a game folder may carry an older one.
+    HMODULE dc = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto compile = dc ? reinterpret_cast<pD3DCompile>(GetProcAddress(dc, "D3DCompile")) : nullptr;
+    ID3DBlob* code = nullptr;
+    ID3DBlob* errors = nullptr;
+    if (!compile || FAILED(compile(kMotionCs, sizeof kMotionCs - 1, "tessera_motion", nullptr, nullptr, "main",
+                                   "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors))) {
+        logf("upscaler: motion vector shader not compiled%s%s", errors ? ": " : "",
+             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+        release(errors);
+        return false;
+    }
+    release(errors);
+    HRESULT hr = dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_up.cs);
+    code->Release();
+    ID3D11Device1* dev1 = nullptr;
+    if (SUCCEEDED(hr)) hr = dev->QueryInterface(IID_PPV_ARGS(&dev1));
+    if (SUCCEEDED(hr)) {
+        const D3D_FEATURE_LEVEL fl = dev->GetFeatureLevel();
+        hr = dev1->CreateDeviceContextState(0, &fl, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device1), nullptr,
+                                            &g_up.state);
+        dev1->Release();
+    }
+    if (FAILED(hr)) {
+        logf("upscaler: pipeline not made (0x%08lx)", hr);
+        return false;
+    }
+    g_up.ok = ngx::init(dev);
+    if (!g_up.ok) g_view_bytes = 0;  // no more view buffer copies at Map/Unmap
+    return g_up.ok;
+}
+
+// Motion and output textures for this size and format.
+bool upscale_targets(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT fmt) {
+    if (g_up.out && g_up.w == w && g_up.h == h && g_up.fmt == fmt) return true;
+    release(g_up.motion_uav);
+    release(g_up.motion);
+    release(g_up.out);
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = w, d.Height = h, d.MipLevels = 1, d.ArraySize = 1, d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    d.Format = DXGI_FORMAT_R16G16_FLOAT;
+    bool ok = SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &g_up.motion)) &&
+              SUCCEEDED(dev->CreateUnorderedAccessView(g_up.motion, nullptr, &g_up.motion_uav));
+    d.Format = fmt;
+    ok = ok && SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &g_up.out));  // DLSS writes it as a UAV itself
+    g_up.w = w, g_up.h = h, g_up.fmt = fmt;
+    if (!ok) {
+        // Not retried every frame: the upscaler stays off for this device.
+        logf("upscaler: %ux%u targets not made; the game's TAA stays", w, h);
+        g_up.ok = false;
+        g_view_bytes = 0;
+    }
+    return ok;
+}
+
+bool tex_desc(ID3D11View* v, D3D11_TEXTURE2D_DESC* d, ID3D11Resource** r) {
+    *r = nullptr;
+    if (!v) return false;
+    v->GetResource(r);
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    if (*r) (*r)->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return false;
+    static_cast<ID3D11Texture2D*>(*r)->GetDesc(d);
+    return true;
+}
+
+// At the TAA draw: the upscaler writes the pass's output instead. False
+// leaves the draw to the game (inputs not as expected, no jitter this frame,
+// DLSS unavailable).
+bool upscale_taa(ID3D11DeviceContext* ctx) {
+    if (g_up.tried && !g_up.ok) return false;  // DLSS or the pipeline is unavailable on this device
+    ID3D11ShaderResourceView* srv[5] = {};
+    ctx->PSGetShaderResources(0, 5, srv);
+    ID3D11RenderTargetView* rtv = nullptr;
+    ctx->OMGetRenderTargets(1, &rtv, nullptr);
+    ID3D11Buffer* view = nullptr;
+    ctx->PSGetConstantBuffers(1, 1, &view);
+    ID3D11Resource *depth = nullptr, *color = nullptr, *velocity = nullptr, *target = nullptr;
+    D3D11_TEXTURE2D_DESC dd = {}, cd = {}, vd = {}, td = {};
+    bool ok = tex_desc(srv[1], &dd, &depth) && tex_desc(srv[2], &cd, &color) && tex_desc(srv[4], &vd, &velocity) &&
+              tex_desc(rtv, &td, &target) && view;
+    // Unreal 4's formats: depth R32G8X24/R24G8, colour and output FP16, velocity R16G16_UNORM.
+    // The output is copied whole: one mip, one slice, no MSAA, a single render target.
+    ID3D11RenderTargetView* rtv1[2] = {};
+    ctx->OMGetRenderTargets(2, rtv1, nullptr);
+    const bool one_rt = !rtv1[1];
+    for (ID3D11RenderTargetView* v : rtv1)
+        if (v) v->Release();
+    ok = ok && one_rt && td.MipLevels == 1 && td.ArraySize == 1 && td.SampleDesc.Count == 1;
+    ok = ok && (dd.Format == DXGI_FORMAT_R32G8X24_TYPELESS || dd.Format == DXGI_FORMAT_R24G8_TYPELESS) &&
+         cd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+         vd.Format == DXGI_FORMAT_R16G16_UNORM && cd.Width == td.Width && cd.Height == td.Height &&
+         dd.Width == cd.Width && dd.Height == cd.Height && vd.Width == cd.Width && vd.Height == cd.Height;
+    static bool s_shape_logged = false;
+    if (!ok && !s_shape_logged) {
+        s_shape_logged = true;
+        logf("upscaler: the TAA pass's inputs are not the expected ones; the game's TAA stays");
+    }
+    const bool shape_ok = ok;
+    if (ok && !g_view_bytes) {
+        D3D11_BUFFER_DESC bd;
+        view->GetDesc(&bd);
+        if (bd.ByteWidth >= (kRowLast + 1) * 16) g_view_bytes = bd.ByteWidth;  // the rows copied must lie inside it
+    }
+    const ViewWrite* vb = ok ? view_of(view) : nullptr;
+    if (ok && !vb) ++g_up.no_jitter;
+    ok = ok && vb;
+    const char* why = !ok ? (shape_ok ? "jitter" : "inputs") : nullptr;
+    ID3D11Device* dev = nullptr;
+    if (ok) ctx->GetDevice(&dev);
+    ok = ok && dev && upscale_pipeline(dev) && upscale_targets(dev, td.Width, td.Height, td.Format);
+    if (!ok && !why) why = "pipeline";
+    const float* vs = vb ? vb->rows[kRowViewSize - kRowFirst] : nullptr;
+    const UINT rw = vs ? static_cast<UINT>(vs[0]) : 0, rh = vs ? static_cast<UINT>(vs[1]) : 0;
+    ok = ok && rw && rh && rw <= td.Width && rh <= td.Height && ngx::prepare(ctx, rw, rh, rw, rh);
+    if (!ok && !why) why = rw && rh && rw <= td.Width && rh <= td.Height ? "feature" : "view size";
+    ID3D11DeviceContext1* ctx1 = nullptr;
+    if (ok) ok = SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&ctx1)));
+    if (ok) {
+        // The game's whole pipeline state is swapped out and back: nothing of it changes.
+        ID3DDeviceContextState* game = nullptr;
+        ctx1->SwapDeviceContextState(g_up.state, &game);
+        ID3D11ShaderResourceView* in[2] = {srv[1], srv[4]};
+        ctx->CSSetShader(g_up.cs, nullptr, 0);
+        ctx->CSSetShaderResources(0, 2, in);
+        ctx->CSSetConstantBuffers(1, 1, &view);
+        ctx->CSSetUnorderedAccessViews(0, 1, &g_up.motion_uav, nullptr);
+        ctx->Dispatch((rw + 7) / 8, (rh + 7) / 8, 1);
+        ID3D11UnorderedAccessView* no_uav = nullptr;
+        ID3D11ShaderResourceView* no_srv[2] = {};
+        ctx->CSSetUnorderedAccessViews(0, 1, &no_uav, nullptr);
+        ctx->CSSetShaderResources(0, 2, no_srv);
+        const float* j = vb->rows[kRowJitter - kRowFirst];
+        ngx::Inputs in_ngx = {color, depth, g_up.motion, g_up.out, rw, rh,
+                              j[0] * static_cast<float>(rw) * 0.5f, j[1] * static_cast<float>(rh) * -0.5f,
+                              // history reset after a frame of the game's own TAA, and at camera cuts
+                              g_up.dirty || vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f};
+        ok = ngx::evaluate(ctx, in_ngx);
+        if (!ok) why = "evaluate";
+        if (ok && vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f) ++g_up.cuts;
+        if (ok) ctx->CopyResource(target, g_up.out);
+        ctx1->SwapDeviceContextState(game, nullptr);
+        if (game) game->Release();
+        ctx1->Release();
+    }
+    // A TAA pass with other inputs is another pass: our history stays valid across it.
+    if (ok || shape_ok) g_up.dirty = !ok;
+    if (why && g_up.why_logged < 20) {
+        ++g_up.why_logged;
+        logf("upscaler: frame %llu left to the game (%s; view %ux%u; depth %u %ux%u, colour %u %ux%u, velocity %u %ux%u, target %u %ux%u, cb1 %s)",
+             static_cast<unsigned long long>(g_frame), why, rw, rh, dd.Format, dd.Width, dd.Height, cd.Format, cd.Width,
+             cd.Height, vd.Format, vd.Width, vd.Height, td.Format, td.Width, td.Height, view ? "bound" : "none");
+    }
+    for (ID3D11ShaderResourceView* s : srv)
+        if (s) s->Release();
+    for (ID3D11Resource* r : {depth, color, velocity, target})
+        if (r) r->Release();
+    if (rtv) rtv->Release();
+    if (view) view->Release();
+    if (dev) dev->Release();
+    return ok;
+}
+
 int g_calls_other = 0;  // draws through the hooks from another context
 
-void on_draw(ID3D11DeviceContext* ctx) {
-    if (!g_active) return;
+// True when the draw was replaced and must not reach the game's device.
+bool on_draw(ID3D11DeviceContext* ctx) {
+    if (!g_active) return false;
     if (ctx != g_imm) {
         ++g_calls_other;
-        return;
+        return false;
     }
     ++g_draw_index;
     const uint64_t h = ps_hash(g_bound_ps);
@@ -249,15 +524,23 @@ void on_draw(ID3D11DeviceContext* ctx) {
         ++g_taa_draws;
         if (!g_first_taa) {
             g_first_taa = g_frame + 1;  // 0 means none yet: counted from the next frame
-            logf("taa probe: first TAA draw at frame %llu", static_cast<unsigned long long>(g_frame));
+            logf("taa: first TAA draw at frame %llu", static_cast<unsigned long long>(g_frame));
         }
         if (g_capture) {
             log_taa(ctx, h);
             g_after = true;
         }
+        if (config().upscaler) {
+            if (upscale_taa(ctx)) {
+                ++g_up.replaced;
+                return true;
+            }
+            ++g_up.skipped;
+        }
     } else if (g_capture && g_after) {
         log_after(ctx, h);
     }
+    return false;
 }
 
 template <class F>
@@ -272,6 +555,8 @@ void STDMETHODCALLTYPE hk_DrawIndexedInstanced(ID3D11DeviceContext*, UINT, UINT,
 void STDMETHODCALLTYPE hk_DrawInstanced(ID3D11DeviceContext*, UINT, UINT, UINT, UINT);
 void STDMETHODCALLTYPE hk_DrawIndexedIndirect(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
 void STDMETHODCALLTYPE hk_DrawIndirect(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
+HRESULT STDMETHODCALLTYPE hk_Map(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*);
+void STDMETHODCALLTYPE hk_Unmap(ID3D11DeviceContext*, ID3D11Resource*, UINT);
 
 VtHook g_h_ps = {kPsSetShader, reinterpret_cast<void*>(&hk_PsSetShader), 0, {}, {}, nullptr, nullptr, false};
 VtHook g_h_draw_indexed = {kDrawIndexed, reinterpret_cast<void*>(&hk_DrawIndexed), 0, {}, {}, nullptr, nullptr, false};
@@ -280,9 +565,12 @@ VtHook g_h_draw_indexed_inst = {kDrawIndexedInstanced, reinterpret_cast<void*>(&
 VtHook g_h_draw_inst = {kDrawInstanced, reinterpret_cast<void*>(&hk_DrawInstanced), 0, {}, {}, nullptr, nullptr, false};
 VtHook g_h_draw_indexed_ind = {kDrawIndexedIndirect, reinterpret_cast<void*>(&hk_DrawIndexedIndirect), 0, {}, {}, nullptr, nullptr, false};
 VtHook g_h_draw_ind = {kDrawIndirect, reinterpret_cast<void*>(&hk_DrawIndirect), 0, {}, {}, nullptr, nullptr, false};
+VtHook g_h_map = {kMap, reinterpret_cast<void*>(&hk_Map), 0, {}, {}, nullptr, nullptr, false};
+VtHook g_h_unmap = {kUnmap, reinterpret_cast<void*>(&hk_Unmap), 0, {}, {}, nullptr, nullptr, false};
 
 int g_ps_sets = 0, g_repatches = 0;  // per frame: PSSetShader calls, draw hooks put back there
 bool g_repatch_failed = false;       // this frame: another hook holds the slots, stop trying
+bool g_remap_failed = false;         // the same for Map/Unmap
 
 void STDMETHODCALLTYPE hk_PsSetShader(ID3D11DeviceContext* c, ID3D11PixelShader* ps, ID3D11ClassInstance* const* ci,
                                       UINT n) {
@@ -301,34 +589,76 @@ void STDMETHODCALLTYPE hk_PsSetShader(ID3D11DeviceContext* c, ID3D11PixelShader*
             ok = vt_rehook(*h, c) && ok;
         g_repatch_failed = !ok;
     }
+    // Map/Unmap apart: another tool holding them must not stop the draw hooks coming back.
+    if (!g_remap_failed && (vt[kMap] != g_h_map.fn || vt[kUnmap] != g_h_unmap.fn)) {
+        const bool map_ok = vt_rehook(g_h_map, c);
+        const bool unmap_ok = vt_rehook(g_h_unmap, c);
+        g_remap_failed = !(map_ok && unmap_ok);
+    }
 }
 void STDMETHODCALLTYPE hk_DrawIndexed(ID3D11DeviceContext* c, UINT a, UINT b, INT d) {
-    on_draw(c);
+    if (on_draw(c)) return;
     orig<decltype(&hk_DrawIndexed)>(g_h_draw_indexed, c)(c, a, b, d);
 }
 void STDMETHODCALLTYPE hk_Draw(ID3D11DeviceContext* c, UINT a, UINT b) {
-    on_draw(c);
+    if (on_draw(c)) return;
     orig<decltype(&hk_Draw)>(g_h_draw, c)(c, a, b);
 }
 void STDMETHODCALLTYPE hk_DrawIndexedInstanced(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, INT e, UINT f) {
-    on_draw(c);
+    if (on_draw(c)) return;
     orig<decltype(&hk_DrawIndexedInstanced)>(g_h_draw_indexed_inst, c)(c, a, b, d, e, f);
 }
 void STDMETHODCALLTYPE hk_DrawInstanced(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, UINT e) {
-    on_draw(c);
+    if (on_draw(c)) return;
     orig<decltype(&hk_DrawInstanced)>(g_h_draw_inst, c)(c, a, b, d, e);
 }
 void STDMETHODCALLTYPE hk_DrawIndexedIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) {
-    on_draw(c);
+    if (on_draw(c)) return;
     orig<decltype(&hk_DrawIndexedIndirect)>(g_h_draw_indexed_ind, c)(c, b, o);
 }
 void STDMETHODCALLTYPE hk_DrawIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) {
-    on_draw(c);
+    if (on_draw(c)) return;
     orig<decltype(&hk_DrawIndirect)>(g_h_draw_ind, c)(c, b, o);
+}
+HRESULT STDMETHODCALLTYPE hk_Map(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type, UINT flags,
+                                 D3D11_MAPPED_SUBRESOURCE* out) {
+    const HRESULT hr = orig<decltype(&hk_Map)>(g_h_map, c)(c, r, sub, type, flags, out);
+    if (c == g_imm && g_view_bytes && type == D3D11_MAP_WRITE_DISCARD && out && SUCCEEDED(hr)) {
+        D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+        r->GetType(&dim);
+        D3D11_BUFFER_DESC bd = {};
+        if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) static_cast<ID3D11Buffer*>(r)->GetDesc(&bd);
+        if (bd.ByteWidth == g_view_bytes) {
+            // A second Map of the same buffer replaces its entry (its Unmap may have bypassed the hook).
+            PendingMap* slot = nullptr;
+            for (PendingMap& p : g_pending)
+                if (p.buf == r || (!p.buf && !slot)) {
+                    slot = &p;
+                    if (p.buf == r) break;
+                }
+            if (slot) *slot = {r, out->pData};
+        }
+    }
+    return hr;
+}
+void STDMETHODCALLTYPE hk_Unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub) {
+    if (c == g_imm && g_view_bytes)
+        for (PendingMap& p : g_pending)
+            if (p.buf == r) {
+                // The rows the CPU needs, read back from the mapping before the game lets it go.
+                ViewWrite& v = g_views[g_view_next];
+                g_view_next = (g_view_next + 1) % kViewWrites;
+                v.buf = r;
+                v.written = g_frame + 1;
+                memcpy(v.rows, static_cast<const char*>(p.data) + kRowFirst * 16, sizeof v.rows);
+                p = {};
+                break;
+            }
+    orig<decltype(&hk_Unmap)>(g_h_unmap, c)(c, r, sub);
 }
 
 VtHook* const kHooks[] = {&g_h_ps, &g_h_draw_indexed, &g_h_draw, &g_h_draw_indexed_inst, &g_h_draw_inst,
-                          &g_h_draw_indexed_ind, &g_h_draw_ind};
+                          &g_h_draw_indexed_ind, &g_h_draw_ind, &g_h_map, &g_h_unmap};
 
 // The chain's immediate context (no reference kept: the device holds it).
 ID3D11DeviceContext* chain_context(IDXGISwapChain* chain) {
@@ -343,6 +673,7 @@ ID3D11DeviceContext* chain_context(IDXGISwapChain* chain) {
 
 // Hooks ctx; a context of an earlier device (gone or not) is dropped.
 bool setup(ID3D11DeviceContext* ctx) {
+    upscale_release();
     if (g_staging) {
         g_staging->Release();
         g_staging = nullptr;
@@ -355,7 +686,7 @@ bool setup(ID3D11DeviceContext* ctx) {
 }
 
 void parse_hashes() {
-    const char* s = config().taa_probe_ps;
+    const char* s = config().taa_ps;
     while (*s && g_ntaa < kMaxTaa) {
         char* end = nullptr;
         const unsigned long long v = _strtoui64(s, &end, 16);
@@ -370,7 +701,7 @@ void parse_hashes() {
 }  // namespace
 
 void taa_on_pixel_shader(ID3D11PixelShader* ps, uint64_t hash) {
-    if (!config().taa_probe || !ps) return;
+    if (!(config().taa_probe || config().upscaler) || !ps) return;
     static std::atomic<PsEntry*> s_table{nullptr};
     PsEntry* t = s_table.load(std::memory_order_acquire);
     if (!t) {
@@ -398,15 +729,15 @@ void taa_on_pixel_shader(ID3D11PixelShader* ps, uint64_t hash) {
 }
 
 void taa_present(IDXGISwapChain* chain) {
-    if (!config().taa_probe || g_failed) return;
+    if (!(config().taa_probe || config().upscaler) || g_failed) return;
     g_presented = false;
     ID3D11DeviceContext* const ctx = chain_context(chain);
     if (!g_active) {
         parse_hashes();
         g_failed = g_ntaa == 0 || !ctx || !setup(ctx);
         g_active = !g_failed;
-        logf("taa probe: %s (%d shader hashes)", g_active ? "on (diagnostics)" : "off, no hashes, device or hooks",
-             g_ntaa);
+        logf("taa: %s (%d shader hashes%s%s)", g_active ? "hooks on" : "off, no hashes, device or hooks", g_ntaa,
+             config().taa_probe ? ", probe" : "", config().upscaler ? ", upscaler" : "");
         g_presented = g_active;
         return;
     }
@@ -415,6 +746,15 @@ void taa_present(IDXGISwapChain* chain) {
         // Presents now come from another device (the game made a new one).
         logf("taa probe: presents from another device, hooking its context");
         setup(ctx);
+    }
+    if (config().upscaler && !g_up.tried) {
+        // The shader compile and the DLSS start (hundreds of ms) at a Present, not in a TAA draw.
+        ID3D11Device* dev = nullptr;
+        ctx->GetDevice(&dev);
+        if (dev) {
+            upscale_pipeline(dev);
+            dev->Release();
+        }
     }
     if (g_capture) {
         logf("taa probe: frame %llu ended, %d draws, %d TAA draws", static_cast<unsigned long long>(g_frame),
@@ -434,14 +774,20 @@ void taa_present(IDXGISwapChain* chain) {
              vt == g_h_draw.vt[0] ? "hooked one" : "another", vt[kDraw] == g_h_draw.fn ? "ours" : "not ours",
              base ? base + 1 : name);
     }
+    if (config().upscaler && g_frame % 600 == 0 && (g_up.replaced || g_up.skipped)) {
+        logf("upscaler: last 600 frames, %d TAA passes upscaled, %d left to the game (%d without this frame's jitter), %d camera cuts",
+             g_up.replaced, g_up.skipped, g_up.no_jitter, g_up.cuts);
+        g_up.replaced = g_up.skipped = g_up.no_jitter = g_up.cuts = 0;
+    }
     g_calls_other = g_ps_sets = g_repatches = 0;
-    g_repatch_failed = false;
+    g_repatch_failed = g_remap_failed = false;
+    for (PendingMap& p : g_pending) p = {};  // a Map left open past Present is not trusted
     ++g_frame;
     g_capture = false;
     if (g_first_taa)
         if (g_frame >= g_first_taa + 300) {
             const uint64_t d = g_frame - g_first_taa - 300;
-            g_capture = d % kEvery < 2 && d / kEvery < kPairs;
+            g_capture = config().taa_probe && d % kEvery < 2 && d / kEvery < kPairs;
         }
     g_after = false;
     g_lines = 0;
