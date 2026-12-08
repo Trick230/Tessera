@@ -399,14 +399,20 @@ pub fn find_cvars(exe: &Path, names: &[&str]) -> std::io::Result<ScanResult> {
 /// U1 streaming profile: the values players use for UE4 games on 6-8 GB cards
 /// (FF7R community fix); a 10 GB card or more (9 GB of budget) gets the larger pool. Below 6 GB, or
 /// with the size unknown, the pool is left to the game. `vram_mb`: the DXGI
-/// budget the game had, or the card's size.
-pub fn streaming_profile(vram_mb: u32) -> Vec<(&'static str, f64)> {
+/// budget the game had, or the card's size. `dxvk`: the game runs on the app's DXVK, which
+/// holds ~0.6 GB more VRAM than D3D11 (FF7R, 8 GB card: 5.9 vs 5.3 GB), so a 6-8 GB card gets a
+/// pool that much smaller to keep the same headroom.
+pub fn streaming_profile(vram_mb: u32, dxvk: bool) -> Vec<(&'static str, f64)> {
     // Not r.Streaming.AmortizeCPUToGPUCopy=1: it makes the 3-per-frame cap real, and in FF7R
     // sharp mips then arrive late enough to see (texture pop-in, 2026-12-07). Without it the
     // cap is ignored, as in the community fix.
     let mut v = vec![("r.Streaming.MaxNumTexturesToStreamPerFrame", 3.0)];
     if vram_mb >= 6144 {
-        v.push(("r.Streaming.PoolSize", if vram_mb >= 9216 { 5700.0 } else { 2850.0 }));
+        v.push(("r.Streaming.PoolSize", match (vram_mb >= 9216, dxvk) {
+            (true, _) => 5700.0,
+            (false, false) => 2850.0,
+            (false, true) => 2300.0,
+        }));
     }
     v
 }
@@ -637,9 +643,13 @@ mod tests {
         );
         assert_eq!(skipped, ["r.D (NoName)"]);
         assert!(ini_lines(id, &wanted[3..], &slots[3..]).0.is_empty());
-        assert_eq!(streaming_profile(8192).len(), 2);
-        assert_eq!(streaming_profile(0).len(), 1);
-        assert!(streaming_profile(8192).iter().all(|v| v.0 != "r.Streaming.AmortizeCPUToGPUCopy"));
+        assert_eq!(streaming_profile(8192, false).len(), 2);
+        assert_eq!(streaming_profile(0, false).len(), 1);
+        assert!(streaming_profile(8192, false).iter().all(|v| v.0 != "r.Streaming.AmortizeCPUToGPUCopy"));
+        let pool = |mb, dxvk| streaming_profile(mb, dxvk).iter().find(|v| v.0 == "r.Streaming.PoolSize").map(|v| v.1);
+        assert_eq!(pool(8192, false), Some(2850.0));
+        assert_eq!(pool(8192, true), Some(2300.0));
+        assert_eq!(pool(12288, true), Some(5700.0));
     }
 
     /// Real executable, when installed (TESSERA_UE_EXE=<path>).
