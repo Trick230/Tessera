@@ -45,20 +45,40 @@ fn next_name(proxy: &str) -> String {
 struct Marker {
     proxy: String,
     chained: Option<String>,
+    /// DXVK and the Vulkan layer were installed by the app ([`install_dxvk`]).
+    dxvk: bool,
+    /// dxvk.conf was written by the app (removed with DXVK).
+    dxvk_conf: bool,
+}
+
+impl Marker {
+    fn write(&self, dir: &Path) -> io::Result<()> {
+        let mut text = format!("proxy={}\nchained={}\n", self.proxy, self.chained.as_deref().unwrap_or(""));
+        if self.dxvk {
+            text.push_str("dxvk=1\n");
+        }
+        if self.dxvk_conf {
+            text.push_str("dxvk_conf=1\n");
+        }
+        fs::write(dir.join(MARKER), text)
+    }
 }
 
 fn read_marker(dir: &Path) -> Option<Marker> {
     let text = fs::read_to_string(dir.join(MARKER)).ok()?;
     let mut proxy = None;
     let mut chained = None;
+    let (mut dxvk, mut dxvk_conf) = (false, false);
     for line in text.lines() {
         match line.split_once('=') {
             Some(("proxy", v)) => proxy = Some(v.trim().to_string()),
             Some(("chained", v)) if !v.trim().is_empty() => chained = Some(v.trim().to_string()),
+            Some(("dxvk", v)) => dxvk = v.trim() == "1",
+            Some(("dxvk_conf", v)) => dxvk_conf = v.trim() == "1",
             _ => {}
         }
     }
-    Some(Marker { proxy: proxy?, chained })
+    Some(Marker { proxy: proxy?, chained, dxvk, dxvk_conf })
 }
 
 pub fn state(dir: &Path, proxy: &str) -> InstallState {
@@ -79,9 +99,11 @@ pub fn install(dir: &Path, payload: &Path, proxy: &str) -> io::Result<InstallSta
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("layer not found: {}", payload.display())));
     }
     let target = dir.join(proxy);
-    let mut chained = read_marker(dir).and_then(|m| m.chained);
+    let prev = read_marker(dir);
+    let mut chained = prev.as_ref().and_then(|m| m.chained.clone());
+    let (dxvk, dxvk_conf) = prev.as_ref().map_or((false, false), |m| (m.dxvk, m.dxvk_conf));
 
-    if read_marker(dir).is_none() && target.exists() {
+    if prev.is_none() && target.exists() {
         let next = next_name(proxy);
         if dir.join(&next).exists() {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{next} already exists; not overwriting it")));
@@ -97,10 +119,140 @@ pub fn install(dir: &Path, payload: &Path, proxy: &str) -> io::Result<InstallSta
         return Err(e);
     }
 
-    let next = chained.clone().unwrap_or_default();
+    // With DXVK installed the layer loads it next (a reinstall or update keeps that).
+    let next = if dxvk { DXVK_D3D11.to_string() } else { chained.clone().unwrap_or_default() };
     write_ini(dir, &next)?;
-    fs::write(dir.join(MARKER), format!("proxy={proxy}\nchained={next}\n"))?;
+    Marker { proxy: proxy.to_string(), chained: chained.clone(), dxvk, dxvk_conf }.write(dir)?;
     Ok(InstallState::Installed { proxy: proxy.to_string(), chained })
+}
+
+/// DXVK's d3d11.dll in a game folder, under the name the layer chains it as.
+pub const DXVK_D3D11: &str = "dxvk_d3d11.dll";
+/// Tessera's Vulkan layer and its manifest, beside the D3D11 layer: it enables
+/// itself for the game's process and paces DXVK's presents.
+pub const VKLAYER: &str = "tessera_vklayer.dll";
+pub const VKLAYER_JSON: &str = "tessera_vklayer.json";
+pub const DXVK_CONF: &str = "dxvk.conf";
+/// The settings the pacing was measured with: asynchronous shader compilation
+/// (no compile stalls), V-Sync (the Vulkan layer snaps to the refresh) and one
+/// frame queued.
+const DXVK_CONF_TEXT: &str = "# Written by Tessera; removed with DXVK from the app.\n\
+dxvk.enableAsync = True\n\
+dxgi.syncInterval = 1\n\
+dxgi.maxFrameLatency = 1\n";
+
+/// The files [`install_dxvk`] copies: the bundled DXVK of the game's
+/// architecture and the Vulkan layer of the same architecture.
+pub struct DxvkFiles {
+    pub d3d11: std::path::PathBuf,
+    pub dxgi: std::path::PathBuf,
+    pub vklayer: std::path::PathBuf,
+    pub vklayer_json: std::path::PathBuf,
+}
+
+/// DXVK and the Vulkan layer are installed in `dir` by the app.
+pub fn dxvk_installed(dir: &Path) -> bool {
+    read_marker(dir).is_some_and(|m| m.dxvk)
+}
+
+/// Why DXVK cannot go into this game folder (None: it can).
+pub fn dxvk_blocked(dir: &Path) -> Option<&'static str> {
+    let Some(m) = read_marker(dir) else { return Some("Install Tessera in this game first.") };
+    if m.dxvk {
+        return None;
+    }
+    if !m.proxy.eq_ignore_ascii_case(PROXY_D3D11) {
+        return Some("Only for games Tessera runs in as d3d11.dll.");
+    }
+    if m.chained.is_some() {
+        return Some("Another d3d11.dll (ReShade, a mod) is chained here: remove it first.");
+    }
+    if dir.join(PROXY_DXGI).exists() {
+        return Some("The game folder already has a dxgi.dll (ReShade, a mod or another DXVK).");
+    }
+    None
+}
+
+/// Copies DXVK (as [`DXVK_D3D11`] + dxgi.dll) and the Vulkan layer beside the
+/// D3D11 layer, chains DXVK after it and writes dxvk.conf when the folder has
+/// none. Again over an installed DXVK: copies the files anew (an app update).
+pub fn install_dxvk(dir: &Path, files: &DxvkFiles) -> io::Result<()> {
+    if let Some(why) = dxvk_blocked(dir) {
+        return Err(io::Error::other(why));
+    }
+    for f in [&files.d3d11, &files.dxgi, &files.vklayer, &files.vklayer_json] {
+        if !f.is_file() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("not found: {}", f.display())));
+        }
+    }
+    let mut m = read_marker(dir).ok_or_else(|| io::Error::other("Tessera is not installed here"))?;
+    let copy = |from: &Path, name: &str| -> io::Result<()> {
+        let tmp = dir.join(format!("{name}.tessera-tmp"));
+        fs::copy(from, &tmp).and_then(|_| fs::rename(&tmp, dir.join(name))).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+    };
+    // Recorded first: a copy that fails half way is still removed by uninstall.
+    // dxvk.conf only the first time (an update keeps the player's edits).
+    let write_conf = !m.dxvk && !dir.join(DXVK_CONF).exists();
+    m.dxvk = true;
+    m.dxvk_conf |= write_conf;
+    m.write(dir)?;
+    copy(&files.vklayer, VKLAYER)?;
+    copy(&files.vklayer_json, VKLAYER_JSON)?;
+    copy(&files.d3d11, DXVK_D3D11)?;
+    if write_conf {
+        fs::write(dir.join(DXVK_CONF), DXVK_CONF_TEXT)?;
+    }
+    // DXVK's dxgi.dll last, then the chain: until both are there the game
+    // keeps running on the system's D3D11 and DXGI.
+    copy(&files.dxgi, PROXY_DXGI)?;
+    write_ini(dir, DXVK_D3D11)
+}
+
+/// Removes what [`install_dxvk`] put in `dir`; the D3D11 layer stays and
+/// loads the system's d3d11.dll again.
+pub fn uninstall_dxvk(dir: &Path) -> io::Result<()> {
+    let Some(mut m) = read_marker(dir) else { return Ok(()) };
+    if !m.dxvk {
+        return Ok(());
+    }
+    // The chain first, then DXVK's dxgi.dll: a file that cannot go leaves the
+    // game on the system's D3D11, not pointing at a missing DLL.
+    write_ini(dir, m.chained.as_deref().unwrap_or(""))?;
+    remove_dxvk_files(dir, &m)?;
+    m.dxvk = false;
+    m.dxvk_conf = false;
+    m.write(dir)
+}
+
+fn remove_dxvk_files(dir: &Path, m: &Marker) -> io::Result<()> {
+    let mut names = vec![PROXY_DXGI, DXVK_D3D11, VKLAYER, VKLAYER_JSON];
+    if m.dxvk_conf {
+        names.push(DXVK_CONF);
+    }
+    for name in names {
+        match fs::remove_file(dir.join(name)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The installed DXVK or Vulkan layer differs from the app's (the app was updated).
+pub fn dxvk_outdated(dir: &Path, files: &DxvkFiles) -> bool {
+    dxvk_installed(dir)
+        && [(&files.d3d11, DXVK_D3D11), (&files.dxgi, PROXY_DXGI), (&files.vklayer, VKLAYER), (&files.vklayer_json, VKLAYER_JSON)]
+            .iter()
+            .any(|(src, name)| !same_file(src, &dir.join(name)))
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) if x.len() == y.len() => matches!((fs::read(a), fs::read(b)), (Ok(x), Ok(y)) if x == y),
+        _ => false,
+    }
 }
 
 /// Writes `next=` into tessera.ini and keeps the other settings (the
@@ -494,6 +646,9 @@ pub fn switch_proxy(dir: &Path, payload: &Path, proxy: &str) -> io::Result<Insta
     if m.proxy.eq_ignore_ascii_case(proxy) {
         return install(dir, payload, proxy);
     }
+    if m.dxvk {
+        return Err(io::Error::other("DXVK is installed here: remove it first"));
+    }
     if !payload.is_file() {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("layer not found: {}", payload.display())));
     }
@@ -535,6 +690,9 @@ pub fn uninstall(dir: &Path) -> io::Result<InstallState> {
     let Some(m) = read_marker(dir) else {
         return Err(io::Error::new(io::ErrorKind::NotFound, "Tessera is not installed here"));
     };
+    if m.dxvk {
+        remove_dxvk_files(dir, &m)?;
+    }
     let target = dir.join(&m.proxy);
     if target.exists() {
         fs::remove_file(&target)?;
@@ -553,6 +711,92 @@ pub fn uninstall(dir: &Path) -> io::Result<InstallState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dxvk_files(t: &Path) -> DxvkFiles {
+        let f = |name: &str, body: &[u8]| {
+            let p = t.join(name);
+            fs::write(&p, body).unwrap();
+            p
+        };
+        DxvkFiles {
+            d3d11: f("src_d3d11.dll", b"dxvk d3d11"),
+            dxgi: f("src_dxgi.dll", b"dxvk dxgi"),
+            vklayer: f("src_vklayer.dll", b"vk layer"),
+            vklayer_json: f("src_vklayer.json", b"{}"),
+        }
+    }
+
+    #[test]
+    fn dxvk_install_update_and_removal() {
+        let t = tempfile::tempdir().unwrap();
+        let payload = t.path().join("payload.dll");
+        fs::write(&payload, b"ours").unwrap();
+        let game = t.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let files = dxvk_files(t.path());
+        assert!(dxvk_blocked(&game).is_some(), "needs the layer first");
+        install(&game, &payload, PROXY_D3D11).unwrap();
+        fs::write(game.join(INI), format!("{}fps_limit=80\n", fs::read_to_string(game.join(INI)).unwrap())).unwrap();
+
+        install_dxvk(&game, &files).unwrap();
+        assert!(dxvk_installed(&game) && !dxvk_outdated(&game, &files));
+        assert_eq!(fs::read(game.join(DXVK_D3D11)).unwrap(), b"dxvk d3d11");
+        assert_eq!(fs::read(game.join(PROXY_DXGI)).unwrap(), b"dxvk dxgi");
+        assert!(game.join(VKLAYER).is_file() && game.join(VKLAYER_JSON).is_file());
+        assert!(fs::read_to_string(game.join(DXVK_CONF)).unwrap().contains("dxvk.enableAsync = True"));
+        let ini = fs::read_to_string(game.join(INI)).unwrap();
+        assert!(ini.contains("next=dxvk_d3d11.dll") && ini.contains("fps_limit=80"));
+
+        // An app update: the layer reinstall keeps DXVK chained; new files are seen as outdated.
+        install(&game, &payload, PROXY_D3D11).unwrap();
+        assert!(fs::read_to_string(game.join(INI)).unwrap().contains("next=dxvk_d3d11.dll"));
+        fs::write(&files.vklayer, b"vk layer 2").unwrap();
+        assert!(dxvk_outdated(&game, &files));
+        fs::write(game.join(DXVK_CONF), b"edited").unwrap();
+        install_dxvk(&game, &files).unwrap();
+        assert!(!dxvk_outdated(&game, &files));
+        assert_eq!(fs::read(game.join(DXVK_CONF)).unwrap(), b"edited", "an update keeps the player's dxvk.conf");
+        assert!(switch_proxy(&game, &payload, PROXY_DXGI).is_err(), "dxgi.dll is DXVK's");
+
+        uninstall_dxvk(&game).unwrap();
+        assert!(!dxvk_installed(&game));
+        for name in [DXVK_D3D11, PROXY_DXGI, VKLAYER, VKLAYER_JSON, DXVK_CONF] {
+            assert!(!game.join(name).exists(), "{name} left behind");
+        }
+        let ini = fs::read_to_string(game.join(INI)).unwrap();
+        assert!(ini.contains("next=\n") || ini.lines().any(|l| l.trim() == "next="));
+        assert!(game.join(PROXY_D3D11).is_file());
+    }
+
+    #[test]
+    fn dxvk_keeps_a_foreign_conf_and_uninstall_takes_everything() {
+        let t = tempfile::tempdir().unwrap();
+        let payload = t.path().join("payload.dll");
+        fs::write(&payload, b"ours").unwrap();
+        let game = t.path().join("game");
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join(DXVK_CONF), b"mine").unwrap();
+        install(&game, &payload, PROXY_D3D11).unwrap();
+        install_dxvk(&game, &dxvk_files(t.path())).unwrap();
+        assert_eq!(fs::read(game.join(DXVK_CONF)).unwrap(), b"mine");
+        uninstall(&game).unwrap();
+        let left: Vec<String> = fs::read_dir(&game).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(left, vec![DXVK_CONF.to_string()]);
+    }
+
+    #[test]
+    fn dxvk_refuses_a_foreign_dxgi_or_chain() {
+        let t = tempfile::tempdir().unwrap();
+        let payload = t.path().join("payload.dll");
+        fs::write(&payload, b"ours").unwrap();
+        let game = t.path().join("game");
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join(PROXY_DXGI), b"reshade").unwrap();
+        install(&game, &payload, PROXY_D3D11).unwrap();
+        assert!(install_dxvk(&game, &dxvk_files(t.path())).is_err());
+        assert_eq!(fs::read(game.join(PROXY_DXGI)).unwrap(), b"reshade");
+        assert!(!dxvk_installed(&game));
+    }
 
     #[test]
     fn install_and_uninstall_clean_folder() {

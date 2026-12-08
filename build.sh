@@ -58,4 +58,7 @@ cp "$x86/src/dll/tessera_dxgi.dll" "$out/tessera_dxgi_x86.dll"
 cp "$x86/src/dll/tessera_vulkan.dll" "$out/tessera_vulkan_x86.dll"
 cp "$x86/src/dll/tessera_vklayer.dll" "$out/tessera_vklayer_x86.dll"
 cp "$x86/src/warm/tessera_warm.exe" "$out/tessera_warm_x86.exe"
+# The bundled DXVK for the app's per-game option, with its license.
+for a in x64 x32; do mkdir -p "$out/dxvk/$a"; cp "$tc/dxvk/$a/d3d11.dll" "$tc/dxvk/$a/dxgi.dll" "$out/dxvk/$a/"; done
+cp third_party/dxvk/LICENSE third_party/dxvk/README.md "$out/dxvk/"
 echo "built: $out/tessera.exe + x64 and x86 D3D11 payloads"

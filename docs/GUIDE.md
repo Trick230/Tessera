@@ -19,7 +19,7 @@ and status are in [PLAN.md](PLAN.md).
 Everything the build needs lives in `.toolchain/<host>/` inside the repository folder (not committed),
 so the folder builds on another PC with nothing installed: pinned LLVM (clang-cl, lld-link, llvm-ml),
 CMake, Ninja, Rust (`RUSTUP_HOME`/`CARGO_HOME` in the folder) and the MSVC CRT and Windows SDK fetched
-by [xwin](https://github.com/Jake-Shadle/xwin); on Windows also DXC and WARP from NuGet, for the tests only.
+by [xwin](https://github.com/Jake-Shadle/xwin); on Windows also DXC and WARP from NuGet, for the tests only; and the DXVK the app bundles (dxvk-gplasync, pinned with its SHA-256).
 Each host gets its own toolchain and build folders
 (`build/<host>/`), so one copy of the repository can move between machines; a build tree configured in
 another folder is reconfigured on the next build. C++ Release builds use ThinLTO (CPU texture encoder:
@@ -78,6 +78,22 @@ Always on unless set to 0: `process` (timer resolution, EcoQoS off) and `workset
 Other values: `fps_limit`, `limiter_mode`, `max_frame_latency`, `vram_budget_mb`, `mip_ram_mb`, `next`
 (the chained DLL). The app turns the `ue_*` keys into `cvar.*` lines: one value slot per variable, found
 offline in the executable and checked by the layer before each write.
+
+### DXVK (app switch)
+
+For a game Tessera runs in as `d3d11.dll`, the **DXVK** switch in the settings card puts the bundled
+DXVK (dxvk-gplasync, `third_party/dxvk`) in the game folder and Tessera's Vulkan layer beside it:
+`dxvk_d3d11.dll` (chained after the layer, `next=dxvk_d3d11.dll`), `dxgi.dll`, `tessera_vklayer.dll`
++ `tessera_vklayer.json`, and a `dxvk.conf` (`dxvk.enableAsync = True`, `dxgi.syncInterval = 1`,
+`dxgi.maxFrameLatency = 1`, the settings the pacing was measured with) only when the folder has none.
+The x86 build is used for 32-bit games. The switch is off by default and refused while the game runs,
+while another DLL is chained (ReShade, a mod) or when the folder already has a `dxgi.dll`. Its help warns
+when the last session used more than 85% of the game's VRAM budget: DXVK needs more VRAM than D3D11
+(FF7R: 97-99%). The layer points DXVK at that `dxvk.conf` (`DXVK_CONFIG_FILE`, so a launcher that starts the
+game from another working directory changes nothing) and turns DXVK's log files off (`DXVK_LOG_PATH=none`),
+unless either variable is already set. Turning it off, or uninstalling Tessera, removes those files (and `dxvk.conf` only if the
+app wrote it); an app update refreshes them and keeps an edited `dxvk.conf`. The layer under DXVK is described under
+[Frame limiter](#frame-limiter) (`layer_margin_us`, `vk_present_thread`).
 
 ## Frame limiter
 

@@ -303,11 +303,12 @@ fn stage_helper_with(exe: &Path, base: &Path, warm_exe: &Path, dxvk: bool) -> io
 }
 
 /// DXVK's DLLs in a game folder, with the name each loads under: its d3d11.dll
-/// (or the one our layer chains as d3d11.next.dll) and its dxgi.dll.
+/// (or the one our layer chains: dxvk_d3d11.dll from the app, d3d11.next.dll)
+/// and its dxgi.dll.
 pub fn dxvk_dlls(dir: &Path) -> Vec<(PathBuf, &'static str)> {
     // Every DXVK DLL reads this environment variable; ours and the system's do not.
     let is_dxvk = |p: &Path| fs::read(p).is_ok_and(|b| b.windows(14).any(|w| w == b"DXVK_LOG_LEVEL"));
-    let Some(d3d11) = ["d3d11.next.dll", "d3d11.dll"].into_iter().map(|n| dir.join(n)).find(|p| is_dxvk(p)) else {
+    let Some(d3d11) = [crate::install::DXVK_D3D11, "d3d11.next.dll", "d3d11.dll"].into_iter().map(|n| dir.join(n)).find(|p| is_dxvk(p)) else {
         return Vec::new();
     };
     let mut out = vec![(d3d11, "d3d11.dll")];

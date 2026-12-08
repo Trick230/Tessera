@@ -14,6 +14,8 @@ $root = Split-Path $PSScriptRoot -Parent
 
 $llvm = "23.1.6"; $cmakeV = "4.5.1"; $ninjaV = "1.13.2"; $xwinV = "0.10.0"; $rustupV = "1.29.3"; $xzV = "5.8.4"
 $dxcV = "1.10.2611.19"; $warpV = "1.0.23"
+# DXVK gplasync (zlib license, third_party/dxvk): bundled with the app for its per-game DXVK option.
+$dxvkV = "3.1.1-1"
 # MSVC CRT and Windows SDK versions xwin fetches (otherwise the newest in the manifest).
 $crtV = "14.44.17.14"; $sdkV = "10.0.26100"
 # PROCESSOR_ARCHITEW6432 is set when an x64 PowerShell runs emulated on ARM64.
@@ -41,6 +43,8 @@ $files = @{
                "df55c8830e00dbda9b43331bc9fded0c48f9429f5ca1a5349d8b5aac4bb22a9d")
     warp   = @("https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.warp/$warpV/microsoft.direct3d.warp.$warpV.nupkg",
                "700769c2beeea43561f0a0e4337532fbd712be37db8a005ab72f17823f34f3f5")
+    dxvk   = @("https://gitlab.com/Ph42oN/dxvk-gplasync/-/raw/main/releases/dxvk-gplasync-v$dxvkV.tar.gz",
+               "11b888a49e9f8724a950d19bfef2f5866f91f86a9fb1b31ce0160411271af115")
     rustup = @("https://static.rust-lang.org/rustup/archive/$rustupV/$triple/rustup-init.exe",
                $(if ($arm) { "407e0d72f81d26a01f9d032b8317908cbb2917ba22765474b682b41390792ad9" } else { "38027d51d69a5d05493627a0634dbea52d6cd793c8f072d2373d3f4163eec7db" }))
 }
@@ -133,6 +137,21 @@ if (-not (Test-Path "$tc\warp\x64\d3d10warp.dll")) {
     New-Item -ItemType Directory -Force "$tc\warp\x86" | Out-Null
     Move-Item "$tmp\build\native\bin\win32\d3d10warp.dll" "$tc\warp\x86" -Force
     Move-Item "$tmp\LICENSE.TXT" "$tc\warp" -Force
+    Remove-Item $tmp -Recurse -Force
+}
+
+# DXVK: d3d11.dll and dxgi.dll of each architecture (x64, x32), with the version in a file.
+if ((Get-Content "$tc\dxvk\VERSION" -ErrorAction SilentlyContinue) -ne $dxvkV) {
+    $tmp = Join-Path $dl "dxvk-out"
+    Remove-Item $tmp, "$tc\dxvk" -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    & $nuget -xzf (Get-Pinned dxvk) -C $tmp
+    if ($LASTEXITCODE) { throw "DXVK extract failed" }
+    foreach ($a in "x64", "x32") {
+        New-Item -ItemType Directory -Force "$tc\dxvk\$a" | Out-Null
+        Move-Item "$tmp\dxvk-gplasync-v$dxvkV\$a\d3d11.dll", "$tmp\dxvk-gplasync-v$dxvkV\$a\dxgi.dll" "$tc\dxvk\$a" -Force
+    }
+    Set-Content "$tc\dxvk\VERSION" $dxvkV -Encoding ascii
     Remove-Item $tmp -Recurse -Force
 }
 
