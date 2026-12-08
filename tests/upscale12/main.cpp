@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Q3 bridge test: FSR 3.1 or XeSS through upscale12.cpp on this machine's GPU,
 // on synthetic inputs (a static gradient with a moving jitter), without a game.
-//   upscale12_test.exe 2|3      (2 FSR, 3 XeSS; the DLLs come from Tessera's download cache)
+//   upscale12_test.exe 2|3 [inplace]   (2 FSR, 3 XeSS; the DLLs come from Tessera's download cache;
+//   inplace: the output is the bridge's own texture, as the layer reads it, with no copy)
 // Exit 0: the output is the input's size x1.5 and its mean colour matches the
 // input's; 2: the backend is not available here (skipped); 1: failure.
 #include <windows.h>
@@ -10,12 +11,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "log.h"
 #include "upscale12.h"
 
 namespace {
-constexpr UINT kRw = 640, kRh = 360, kOw = 960, kOh = 540;
+constexpr UINT kRw = 1288, kRh = 724, kOw = 1920, kOh = 1080;  // FF7 Remake at 67%
 
 void print_line(const char* line, int n) { fwrite(line, 1, static_cast<size_t>(n), stdout); }
 
@@ -48,6 +50,7 @@ ID3D11Texture2D* tex(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT f, UINT bind
 
 int main(int argc, char** argv) {
     const int backend = argc > 1 ? atoi(argv[1]) : 2;
+    const bool inplace = argc > 2 && strcmp(argv[2], "inplace") == 0;
     tessera::log_sink(&print_line);
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
@@ -57,7 +60,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     // Inputs as Unreal 4 hands them to its TAA: FP16 colour, R32G8X24 depth (reversed Z), FP16 motion.
-    static uint16_t color[kRw * kRh * 4];
+    static uint16_t color[kRw * kRh * 4];  // static: too large for the stack
     double in_mean = 0;
     for (UINT y = 0; y < kRh; ++y)
         for (UINT x = 0; x < kRw; ++x) {
@@ -110,8 +113,18 @@ int main(int argc, char** argv) {
     int ok_frames = 0;
     LARGE_INTEGER t0, t1, fq;
     QueryPerformanceFrequency(&fq);
+    constexpr int kFrames = 200;
+    if (inplace) {
+        ID3D11Texture2D* shared = tessera::up12::shared_output(kOw, kOh, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        if (!shared) {
+            printf("FAIL shared output\n");
+            return 1;
+        }
+        o->Release();
+        o = shared;
+        o->AddRef();
+    }
     QueryPerformanceCounter(&t0);
-    constexpr int kFrames = 64;
     // Frames paced as a swap chain paces them: at most 3 in flight (an event query per frame).
     ID3D11Query* done[3] = {};
     D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
@@ -130,7 +143,7 @@ int main(int argc, char** argv) {
     // Read back after the last frame.
     D3D11_TEXTURE2D_DESC od;
     o->GetDesc(&od);
-    od.BindFlags = 0, od.Usage = D3D11_USAGE_STAGING, od.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    od.BindFlags = 0, od.Usage = D3D11_USAGE_STAGING, od.CPUAccessFlags = D3D11_CPU_ACCESS_READ, od.MiscFlags = 0;
     ID3D11Texture2D* st = nullptr;
     dev->CreateTexture2D(&od, nullptr, &st);
     ctx->CopyResource(st, o);
@@ -153,8 +166,8 @@ int main(int argc, char** argv) {
     ctx->Unmap(st, 0);
     out_mean /= kOw * kOh;
     const double ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(fq.QuadPart);
-    printf("backend %d: %d/%d frames, input mean %.4f, output mean %.4f, %d bad pixels, %.1f ms for %d frames (CPU+GPU)\n",
-           backend, ok_frames, kFrames, in_mean, out_mean, bad, ms, kFrames);
+    printf("backend %d%s: %d/%d frames, input mean %.4f, output mean %.4f, %d bad pixels, %.1f ms for %d frames (CPU+GPU)\n",
+           backend, inplace ? " (in place)" : "", ok_frames, kFrames, in_mean, out_mean, bad, ms, kFrames);
     tessera::up12::release();
     const bool pass = ok_frames == kFrames && bad == 0 && fabs(out_mean - in_mean) < 0.05 * in_mean;
     printf("%s Q3 bridge, backend %d\n", pass ? "PASS" : "FAIL", backend);

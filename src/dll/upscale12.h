@@ -7,7 +7,11 @@
 // cache and are loaded only when a game's setting asks for them.
 #pragma once
 
+#include <dxgiformat.h>
+
 #include "ngx.h"
+
+struct ID3D11Texture2D;
 
 namespace tessera::up12 {
 constexpr int kFsr = 2, kXess = 3;  // the `upscaler` values this backend serves
@@ -19,6 +23,9 @@ bool prepare(ID3D11DeviceContext* ctx, unsigned max_render_w, unsigned max_rende
 // Records the upscale: D3D11 copies, the D3D12 work, the D3D11 queue's wait, the output copy.
 // Changes the compute stage's shader, t0 and u0 (the caller keeps the game's state safe).
 bool evaluate(ID3D11DeviceContext* ctx, const ngx::Inputs& in);
+// The output texture the upscaler writes, for a caller that reads it in place (no copy); it stays
+// valid while the caller passes it as Inputs::output with this size. Null when the bridge is off.
+ID3D11Texture2D* shared_output(unsigned w, unsigned h, DXGI_FORMAT fmt);
 // The backend's DLLs are in the download cache (a file check, no load): without them it cannot run.
 bool files_present(int backend);
 // The device is going away: waits (bounded) for our queue, then releases everything.
