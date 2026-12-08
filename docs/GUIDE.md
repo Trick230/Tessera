@@ -71,7 +71,7 @@ have a switch in the app. Everything below is **off by default**, except the two
 | `d3d11_prefer_11_1=1` | Requests D3D11 feature level 11_1 (some GPUs only report tiled tier 2 there), with the game's own request as fallback. |
 | `d3d11_call_diagnostics=1` | Records game calls to `Map`, `GetData`, `Flush[1]` and `UpdateSubresource[1]` taking at least 1 ms. |
 | `gpu_pass_profile=1` | Diagnostics: GPU time of each pass of the D3D11 immediate context (a timestamp per render target, compute shader or copy run); a frame whose GPU time jumps is logged with the passes that grew, their target size and format, and call count. Adds GPU timestamps and per-draw work: off for play. |
-| `ue_streaming=1` | Unreal texture streaming profile: pool from the VRAM budget, `MaxNumTexturesToStreamPerFrame=3` as in the common community fix (the engine applies that cap only with `r.Streaming.AmortizeCPUToGPUCopy=1`, which is left off: it makes sharp textures arrive late enough to see). Set by the app when it installs the layer in a 64-bit Unreal game. |
+| `ue_streaming=1` | Unreal texture streaming profile: pool from the VRAM budget (2850 MB on 6-8 GB cards, 2300 MB there when the app's DXVK is on, since DXVK holds ~0.6 GB more; 5700 MB from 9 GB), `MaxNumTexturesToStreamPerFrame=3` as in the common community fix (the engine applies that cap only with `r.Streaming.AmortizeCPUToGPUCopy=1`, which is left off: it makes sharp textures arrive late enough to see). Set by the app when it installs the layer in a 64-bit Unreal game. |
 | `ue_drs_off`, `ue_rt_grow`, `ue_pool_vram`, `ue_shaders_on_load`, `ue_load_limits` | Unreal test variants under measurement. |
 
 Always on unless set to 0: `process` (timer resolution, EcoQoS off) and `workset` (working-set meter).

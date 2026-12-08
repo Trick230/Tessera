@@ -575,7 +575,7 @@ fn ue_wanted(dir: &Path, vram_mb: u32) -> Vec<(&'static str, f64)> {
     if s.ue_streaming {
         // The cap the user set for this game counts as its memory.
         let vram_mb = if s.vram_budget_mb > 0 { vram_mb.min(s.vram_budget_mb) } else { vram_mb };
-        wanted = crate::uecvars::streaming_profile(vram_mb);
+        wanted = crate::uecvars::streaming_profile(vram_mb, dxvk_installed(dir));
     }
     let text = fs::read_to_string(dir.join(INI)).unwrap_or_default();
     for (key, vars) in crate::uecvars::VARIANTS {
