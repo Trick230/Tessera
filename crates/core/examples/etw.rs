@@ -8,6 +8,8 @@
 //! `cargo run --release -p tessera-core --example etw -- <trace.etl> <presentmon.csv> [slow ms=25]`
 //! ETW_ROLES=<tid>=name,... labels threads; ETW_FULL=<tid> keeps system frames in
 //! that thread's chains; ETW_DEBUG=1 counts events by provider and opcode.
+//! ETW_CHAINS=<n> prints n stack chains per thread (default 3).
+//! ETW_THREADS=<n> lists n threads per slow frame (default 5).
 //! Windows only (the trace is read with the system's ETW consumer API).
 
 #[cfg(not(windows))]
@@ -576,7 +578,7 @@ mod win {
             println!("\n== slow frame {} at +{:.2} s: {:.1} ms", i + 1, (f.start - s.frames[0].start) as f64 / freq, f.ms);
             let mut threads: Vec<_> = w.iter().filter(|(_, t)| t.samples >= 3 || ms(t.wait_ticks) >= 10.0).collect();
             threads.sort_by(|a, b| b.1.samples.cmp(&a.1.samples));
-            for (tid, t) in threads.iter().take(5) {
+            for (tid, t) in threads.iter().take(std::env::var("ETW_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(5)) {
                 let mut mods: Vec<_> = t.leaf_modules.iter().collect();
                 mods.sort_by(|a, b| b.1.cmp(a.1));
                 let mods: Vec<String> = mods.iter().take(4).map(|(m, n)| format!("{} {n}", module_name(s, **m))).collect();
@@ -613,7 +615,7 @@ mod win {
                 }
                 let mut chains: Vec<_> = chains.into_iter().collect();
                 chains.sort_by(|a, b| b.1.cmp(&a.1));
-                for (chain, n) in chains.iter().take(3) {
+                for (chain, n) in chains.iter().take(std::env::var("ETW_CHAINS").ok().and_then(|v| v.parse().ok()).unwrap_or(3)) {
                     if *n < 2 {
                         break;
                     }
