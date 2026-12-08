@@ -8,6 +8,7 @@
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cwchar>
@@ -393,6 +394,10 @@ bool session_handed_off() { return g_handed_off.load(std::memory_order_relaxed);
 bool session_take_frames() { return !g_host || g_host->hand_off(); }
 bool session_has_host() { return g_host != nullptr; }
 
+void session_layer_wait(int32_t margin_us) {
+    if (g_host) g_host->layer_wait(margin_us);
+}
+
 bool session_host_loaded() { return host_entry() != nullptr; }
 
 namespace {
@@ -682,8 +687,22 @@ bool host_hand_off() {
     return a == 1;
 }
 uint64_t host_frame_index() { return tessera::g_frame_index.fetch_add(1, std::memory_order_relaxed) + 1; }
+// Host, handed off: the Vulkan layer reports how long before its due point
+// on the refresh grid each present came. The game thread's cadence (12.5 ms at 80) and
+// the display's (n refreshes) differ slightly, so the phase drifts until frames
+// reach the layer just before their point, too late for the GPU to finish
+// before the blank. The grid moves a sixteenth of the error a frame (at most
+// 0.2 ms) towards kPhaseWaitUs of margin.
+constexpr int kPhaseWaitUs = 4000, kPhaseStepUs = 200;
+void host_layer_wait(int32_t margin_us) {
+    const int err = margin_us - kPhaseWaitUs;
+    const int step = std::clamp(err / 16, -kPhaseStepUs, kPhaseStepUs);
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    tessera::limiter::shift_grid(static_cast<int64_t>(step) * f.QuadPart / 1000000);
+}
 const tessera::HostApi g_host_api = {sizeof(tessera::HostApi), tessera::kHostApiVersion, host_push, tessera::log_raw,
-                                     host_hand_off, host_frame_index};
+                                     host_hand_off, host_frame_index, host_layer_wait};
 }  // namespace
 
 extern "C" const tessera::HostApi* TesseraHost() { return tessera::session_init() ? &g_host_api : nullptr; }

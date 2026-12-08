@@ -84,6 +84,8 @@ struct VblankClock {
 void set_vblank_lead(int lead_us);
 // Waits until the QPC time `deadline` (high-resolution timer, then a spin).
 void hold_until(int64_t deadline);
+// Moves the present grid by `qpc` ticks at the next paced frame (any thread).
+void shift_grid(int64_t qpc);
 
 // Scan line sync (a clock with `tearing`): without V-Sync a present flips at
 // once, wherever the scan out is, and the tear sits there. With the cap

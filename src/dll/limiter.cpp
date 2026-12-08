@@ -166,6 +166,7 @@ constexpr int kMinSamples = 8;  // before this, no start-of-frame wait
 constexpr int kHeavyRun = 3;    // consecutive long frames that count as a new load
 
 SRWLOCK g_lock = SRWLOCK_INIT;
+std::atomic<int64_t> g_shift{0};  // shift_grid, applied by the next paced frame
 std::atomic<bool> g_reset{false};  // applied by the next paced frame
 std::atomic<const void*> g_primary{nullptr};  // written under g_lock, read anywhere
 std::atomic<int> g_vblank_lead{0};  // microseconds, the starting lead
@@ -547,6 +548,8 @@ uint32_t before_present(const void* chain, int rate, int mode, const GpuFence* g
     const int64_t now = qpc();
     uint32_t waited = 0;
     if (select(chain, rate, mode, now)) {
+        // shift_grid: moved by another thread (the Vulkan layer's feedback, host.h).
+        if (const int64_t s = g_shift.exchange(0, std::memory_order_relaxed); s && g_target) g_target += s;
         int64_t release = now;
         if (mode == kFrameStart) {
             // Cadence is held at the start of the frame; present when done.
@@ -806,6 +809,7 @@ Stats stats() {
 
 void set_vblank_lead(int lead_us) { g_vblank_lead.store(lead_us, std::memory_order_relaxed); }
 void hold_until(int64_t deadline) { wait_until(deadline, false); }
+void shift_grid(int64_t qpc) { g_shift.fetch_add(qpc, std::memory_order_relaxed); }
 
 void set_tearline(int tearline_us) { g_tearline.store(tearline_us, std::memory_order_relaxed); }
 

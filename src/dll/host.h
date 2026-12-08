@@ -23,8 +23,11 @@ struct HostApi {
     // (its next layer is DXVK), and then it steps aside.
     bool (*hand_off)();
     uint64_t (*frame_index)();  // the next traced frame index of the session (one sequence)
+    // Under DXVK: how long before its due point on the refresh grid a present
+    // reached the Vulkan layer (negative: late); the host keeps the margin.
+    void (*layer_wait)(int32_t margin_us);
 };
-constexpr uint32_t kHostApiVersion = 2;
+constexpr uint32_t kHostApiVersion = 3;
 
 // Host: the satellite took over pacing (limiter, OSD, frame records).
 bool session_handed_off();
@@ -33,6 +36,8 @@ bool session_handed_off();
 bool session_take_frames();
 // Satellite: a host took this process (it paces the game thread; host.h).
 bool session_has_host();
+// Satellite: a present reached the snap `margin_us` before its point (to the host).
+void session_layer_wait(int32_t margin_us);
 // Host: the chained next layer (next= in tessera.ini) is DXVK.
 bool next_is_dxvk();
 // DllMain of the vulkan-1.dll proxy: a Tessera host is loaded in this process
