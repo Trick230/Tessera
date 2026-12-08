@@ -618,7 +618,6 @@ namespace {
 int64_t g_snap_last = 0;                // the last release point (g_ring_lock held by the caller)
 int64_t g_snap_expect = 0;              // the blank the last released frame is due on
 std::atomic<int64_t> g_snap_per{0};     // the refresh period at the last snap
-std::atomic<bool> g_snap_late{false};   // a frame showed a refresh late
 }  // namespace
 
 uint32_t pace_snap_any(const void* chain, const VkPacing* vk) {
@@ -654,13 +653,6 @@ uint32_t pace_snap_any(const void* chain, const VkPacing* vk) {
         if (due > t) t = due;
     }
     if (t > now) limiter::hold_until(t);
-    // The frame before showed a refresh late (the GPU finished after its
-    // blank): this one goes a refresh later too, so that one stays its n
-    // refreshes (4 + 3 instead of 4 + 2: one step, not two).
-    if (g_snap_late.exchange(false, std::memory_order_relaxed)) {
-        t += per;
-        limiter::hold_until(t);
-    }
     g_snap_last = t;
     g_snap_expect = tearing ? t : t - off;  // V-Sync: the blank its lead is before
     g_snap_per.store(per, std::memory_order_relaxed);
@@ -675,10 +667,11 @@ int64_t pace_snap_expected() { return g_snap_expect; }
 uint32_t pace_snap_shown(int64_t shown, int64_t expected, int64_t* blank) {
     const int64_t per = g_snap_per.load(std::memory_order_relaxed);
     if (per <= 0) return 0;
-    // Later than its blank by over half a refresh (and not a stall: those
-    // restart from their own present): the next frame keeps it on screen.
     const int64_t late = shown - expected;
-    if (expected && late > per / 2 && late < 3 * per) g_snap_late.store(true, std::memory_order_relaxed);
+    // (Present wait completes before the blank on NVIDIA's driver, FF7R under
+    // DXVK: 99% of frames "shown" before the blank they were due on, none a
+    // refresh after. So a frame the GPU finished late cannot be told from
+    // here, and nothing holds the next one for it.)
     // The flip happened at a blank, the waiter wakes a varying moment after it
     // (up to about half a refresh): a frame's blank is the one it was due on,
     // or as many refreshes after as it came late, and the time between two
