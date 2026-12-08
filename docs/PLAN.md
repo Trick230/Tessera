@@ -217,6 +217,33 @@ Measure cache reuse per shader stage and pipeline on the tested GPU and driver. 
   copy, no shaders, never a wait), D3D11/D3D12/Vulkan, Shift+F12 toggle. Built 2026-12-05; smoke checks
   the box in the presented image on all three APIs; not yet tried in a game.
 
+### Upscalers (Q) — added 2026-12-08 at the author's request
+
+DLSS 4, FSR 3.1 and current XeSS in every game that can take them, chosen per game **in the app before
+launch** (no in-game menu, no ReShade, no add-on framework). Opt-in per game: it changes the image by
+design, the one exception to "invisible". Never in anti-cheat games (the app only reads files there).
+
+- **Q1 Games that ship an upscaler:** the app swaps the game's own DLLs for the bundled current ones
+  (`nvngx_dlss.dll`; FSR 3.1's `amd_fidelityfx_dx12.dll`/`amd_fidelityfx_vk.dll`; `libxess.dll`,
+  `libxess_dx11.dll`), keeping the originals beside them (`*.tessera-orig`) and restoring them on
+  uninstall. FSR 2.x/3.0 are linked into the executable and cannot be swapped (shown, not touched).
+  DLSS preset (K, M, …) and scaling from the game's NVIDIA driver profile (DRS
+  `NGX_DLSS_SR_OVERRIDE*`), written by the app like the frame limit already is. Bundled DLLs are
+  pinned downloads in `tools/toolchain.*` (DLSS and XeSS SDK licenses allow redistribution).
+- **Q2 Games with TAA only:** the layer replaces the engine's TAA resolve with the chosen upscaler.
+  Per engine, never per game: the TAA pass is recognised by its shader interface (bindings, constant
+  layout), not by hashes; its inputs (scene colour, depth, velocity, jitter from the view constants)
+  feed the upscaler, which writes the TAA output and the TAA draw is skipped. Unreal 4/5 first (FF7
+  Remake): the render resolution comes from a cvar the U1 machinery already writes (`r.ScreenPercentage`);
+  from UE 4.19 the upsampling TAA path (`r.TemporalAA.Upsampling`) gives the full-size output, while
+  4.18 (FF7 Remake) runs TAA at render size and upscales in a later pass, which the layer then reduces
+  to a copy of the upscaler's output. Other engines later, each with its own rule.
+- **Q3 Backends:** NGX (D3D11, D3D12, Vulkan; under DXVK the Vulkan path on DXVK's own device through
+  its interop interfaces, since NGX D3D11 does not accept DXVK's device on Windows), XeSS SDK
+  (D3D11/12/Vulkan), FidelityFX FSR 3.1 (D3D12/Vulkan; D3D11 through FSR 2's D3D11 backend). Loaded
+  at runtime only when the game's setting asks for them. Wrapper code is reused from OptiScaler
+  (GPL-3.0, compatible) where it fits; Luma (no licence file) is studied, not copied. FSR 4: later.
+
 ### Infrastructure and coexistence (C)
 
 - **C1** Proxy DLL, API detection, clean install/uninstall.
@@ -250,6 +277,7 @@ garbage collection, game logic spikes, DRM, the CPU side of traversal.
 | 5. Fine quality | M6 (DXBC), M9 | Extra savings with no FLIP difference |
 | 6. D3D12 | M1/M2/P/S → M3/M4 committed → C8 → M6 (DXIL) → M7; S3 startup capture | FF7 Remake: VRAM going down, zero PSO stutters |
 | 7. Expansion | D3, D4, M9 in D3D12, virtual heaps, AMD (S4) | Works with popular mods/overlays |
+| Q. Upscalers | Q1 (DLL swap + DLSS preset), then Q2 Unreal + Q3 DLSS in D3D11/DXVK, XeSS, FSR 3.1 | Q1: a DLSS game runs the bundled DLSS with the preset set in the app. Q2: FF7 Remake with DLSS on D3D11 and on DXVK, no TAA, no ReShade |
 
 Test games: a VRAM-heavy D3D11 game (phases 0–5) — FF7 Remake forced to D3D11 with `-dx11` so far;
 FF7 Remake (D3D12) in phase 6.
