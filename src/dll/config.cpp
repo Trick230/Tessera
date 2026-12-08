@@ -95,6 +95,9 @@ BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
     c.limiter_game_sleep = get(L"limiter_game_sleep", 0) != 0;
     c.console_clock = get(L"console_clock", 0) != 0;
     c.limiter_vblank_lead_us = clamp_int(get(L"limiter_vblank_lead_us", 2000), 300, 8000);
+    c.vk_present_thread = get(L"vk_present_thread", 1) != 0;
+    // 8 ms only from the layer's own thread: a wait inside DXVK's present held its submits back.
+    c.layer_margin_us = clamp_int(get(L"layer_margin_us", c.vk_present_thread ? 8000 : 4000), 1000, 12000);
     // Signed: GetPrivateProfileInt is not documented for negative values.
     wchar_t tear[16];
     GetPrivateProfileStringW(L"tessera", L"limiter_tearline_us", L"0", tear, 16, ini);
@@ -134,10 +137,10 @@ void config_log() {
     logf("config: process %d priority %d residency %d fps_limit %d.%03d%s limiter_mode %d limiter_gpu %d limiter_reflex %d limiter_vblank %d (lead %d us, tear line %d us) rtss_osd %d limiter_game_sleep %d console_clock %d max_frame_latency %d frame_trace %d osd %d (key 0x%x mods %d corner %d) "
          "vram_budget_mb %d "
          "flip_model %d workset %d mip_residency %d mip_ram_mb %d mip_force_evict %d rt_recycle %d ue_cvars %d "
-         "present_cpu_sets %d core_partition %d texture_dedup %d stream_io %d mip_prediction %d mip_streaming %d mip_feedback %d texture_quality %d",
+         "present_cpu_sets %d core_partition %d texture_dedup %d stream_io %d mip_prediction %d mip_streaming %d mip_feedback %d texture_quality %d layer_margin_us %d vk_present_thread %d",
          c.process, c.priority, c.residency, c.fps_limit_mhz / 1000, c.fps_limit_mhz % 1000, c.fps_auto ? " (auto)" : "", c.limiter_mode, c.limiter_gpu, c.limiter_reflex, c.limiter_vblank, c.limiter_vblank_lead_us, c.limiter_tearline_us, c.rtss_osd, c.limiter_game_sleep, c.console_clock, c.max_frame_latency, c.frame_trace, c.osd, c.osd_key, c.osd_mods, c.osd_corner, c.vram_budget_mb,
          c.flip_model, c.workset, c.mip_residency, c.mip_ram_mb, c.mip_force_evict, c.rt_recycle, c.ue_cvars,
-         c.present_cpu_sets, c.core_partition, c.texture_dedup, c.stream_io, c.mip_prediction, c.mip_streaming, c.mip_feedback, c.texture_quality);
+         c.present_cpu_sets, c.core_partition, c.texture_dedup, c.stream_io, c.mip_prediction, c.mip_streaming, c.mip_feedback, c.texture_quality, c.layer_margin_us, c.vk_present_thread ? 1 : 0);
 }
 
 const Config& config() { return g_config; }

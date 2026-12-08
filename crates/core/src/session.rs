@@ -29,6 +29,7 @@ pub const REC_STREAM_IO: u16 = 15;
 pub const REC_MIP_SHADER_CREATE: u16 = 16;
 pub const REC_FRAME_GPU: u16 = 17;
 pub const REC_DISPLAY: u16 = 18;
+pub const REC_HOST_PRESENT: u16 = 19;
 /// `flags` of REC_FRAME (D5): V-Sync interval in the low bits when known.
 pub const FRAME_SYNC_MASK: u32 = 0xFF;
 pub const FRAME_SYNC_KNOWN: u32 = 0x100;

@@ -620,15 +620,12 @@ int64_t g_snap_expect = 0;              // the blank the last released frame is 
 std::atomic<int64_t> g_snap_per{0};     // the refresh period at the last snap
 }  // namespace
 
-uint32_t pace_snap_any(const void* chain, const VkPacing* vk) {
+int64_t pace_snap_plan(const void* chain, const VkPacing* vk, int64_t now) {
     track_display(chain, nullptr, nullptr);
     const int rate = cap_mhz();
     if (rate <= 0 || !config().limiter_vblank || !pacing_main_chain(chain)) return 0;
     int64_t vt = 0, per = 0;
     if (!vb_sample(nullptr, &vt, &per) || per <= 0) return 0;
-    LARGE_INTEGER q;
-    QueryPerformanceCounter(&q);
-    const int64_t now = q.QuadPart;
     const int64_t interval = g_qpc_freq * 1000 / rate;  // rate in mHz
     const int64_t n = std::max<int64_t>(1, (interval + per / 2) / per);
     const bool tearing = vk && vk->tearing && g_window_covers.load(std::memory_order_relaxed);
@@ -652,13 +649,33 @@ uint32_t pace_snap_any(const void* chain, const VkPacing* vk) {
         session_layer_wait(static_cast<int32_t>(std::clamp<int64_t>((due - now) * 1000000 / g_qpc_freq, -50000, 50000)));
         if (due > t) t = due;
     }
-    if (t > now) limiter::hold_until(t);
     g_snap_last = t;
     g_snap_expect = tearing ? t : t - off;  // V-Sync: the blank its lead is before
     g_snap_per.store(per, std::memory_order_relaxed);
+    return t;
+}
+
+uint32_t pace_snap_wait(int64_t t, int64_t arrived) {
+    if (!t) return 0;
+    LARGE_INTEGER q;
     QueryPerformanceCounter(&q);
-    const uint32_t waited = static_cast<uint32_t>((q.QuadPart - now) * 1000000 / g_qpc_freq);
-    osd_present(chain, waited);
+    if (t > q.QuadPart) {
+        limiter::hold_until(t);
+        QueryPerformanceCounter(&q);
+    }
+    return static_cast<uint32_t>((q.QuadPart - arrived) * 1000000 / g_qpc_freq);
+}
+
+void pace_snap_osd(const void* chain, int64_t t, uint32_t waited) {
+    if (t) osd_present(chain, waited);
+}
+
+uint32_t pace_snap_any(const void* chain, const VkPacing* vk) {
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    const int64_t t = pace_snap_plan(chain, vk, q.QuadPart);
+    const uint32_t waited = pace_snap_wait(t, q.QuadPart);
+    pace_snap_osd(chain, t, waited);
     return waited;
 }
 
