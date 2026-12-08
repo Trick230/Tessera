@@ -429,7 +429,10 @@ void release(T*& p) {
     p = nullptr;
 }
 
+void gpu_release();
+
 void upscale_release() {
+    gpu_release();
     release(g_up.cs);
     release(g_up.motion_uav);
     release(g_up.motion);
@@ -590,8 +593,14 @@ bool upscale_up_targets(ID3D11Device* dev, UINT low_w, UINT low_h, UINT out_w, U
     release(g_up.tone);
     constexpr UINT kUavSrv = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
     constexpr DXGI_FORMAT kHalf = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    // FSR and XeSS: the bridge's output texture is read in place (one output-size copy less per frame).
+    if (ID3D11Texture2D* shared = config().upscaler != 1 ? up12::shared_output(out_w, out_h, kHalf) : nullptr) {
+        shared->AddRef();
+        g_up.full = shared;
+        if (FAILED(dev->CreateShaderResourceView(shared, nullptr, &g_up.full_srv))) release(g_up.full);
+    }
     const bool ok =
-        make_tex(dev, out_w, out_h, kHalf, kUavSrv, &g_up.full, nullptr, &g_up.full_srv, nullptr) &&
+        (g_up.full || make_tex(dev, out_w, out_h, kHalf, kUavSrv, &g_up.full, nullptr, &g_up.full_srv, nullptr)) &&
         make_tex(dev, low_w, low_h, kHalf, kUavSrv, &g_up.low, &g_up.low_uav, &g_up.low_srv, nullptr) &&
         make_tex(dev, out_w, out_h, kHalf, kUavSrv, &g_up.post, &g_up.post_uav, &g_up.post_srv, nullptr);
     g_up.full_w = out_w, g_up.full_h = out_h, g_up.low_w = low_w, g_up.low_h = low_h;
@@ -647,6 +656,91 @@ bool tex_desc(ID3D11View* v, D3D11_TEXTURE2D_DESC* d, ID3D11Resource** r) {
     if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return false;
     static_cast<ID3D11Texture2D*>(*r)->GetDesc(d);
     return true;
+}
+
+// GPU time of the upscaling path's own work: timestamps around it, read back
+// a few frames later without waiting (a result not ready by then is dropped),
+// averaged in the 600-frame log line. Measures what the replacement costs.
+enum GpuMark { kMarkUp, kMarkUpDone, kMarkDown, kMarkTone, kMarkToneDone, kMarks };
+struct GpuTimes {
+    static constexpr int kFrames = 4;
+    bool tried, ok;
+    ID3D11Query* disjoint[kFrames];
+    ID3D11Query* ts[kFrames][kMarks];
+    bool open[kFrames], pending[kFrames];
+    unsigned marked[kFrames];  // marks written in that frame (bits)
+    double ms[3];              // upscale (motion vectors + upscaler), scale-down copy, full-size tone mapping
+    int n[3], dropped;
+};
+GpuTimes g_gt;
+
+void gpu_mark(ID3D11DeviceContext* ctx, int mark) {
+    if (!g_gt.tried) {
+        g_gt.tried = true;
+        ID3D11Device* dev = nullptr;
+        ctx->GetDevice(&dev);
+        D3D11_QUERY_DESC dj = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, ts = {D3D11_QUERY_TIMESTAMP, 0};
+        bool ok = dev != nullptr;
+        for (int f = 0; ok && f < GpuTimes::kFrames; ++f) {
+            ok = SUCCEEDED(dev->CreateQuery(&dj, &g_gt.disjoint[f]));
+            for (int m = 0; ok && m < kMarks; ++m) ok = SUCCEEDED(dev->CreateQuery(&ts, &g_gt.ts[f][m]));
+        }
+        if (dev) dev->Release();
+        g_gt.ok = ok;
+    }
+    if (!g_gt.ok) return;
+    const int f = static_cast<int>(g_frame % GpuTimes::kFrames);
+    if (!g_gt.open[f]) {
+        ctx->Begin(g_gt.disjoint[f]);
+        g_gt.open[f] = true;
+        g_gt.marked[f] = 0;
+    }
+    ctx->End(g_gt.ts[f][mark]);
+    g_gt.marked[f] |= 1u << mark;
+}
+
+// At Present: closes this frame's interval and reads the oldest one, if the GPU is done with it.
+void gpu_frame_end(ID3D11DeviceContext* ctx) {
+    if (!g_gt.ok) return;
+    const int f = static_cast<int>(g_frame % GpuTimes::kFrames);
+    if (g_gt.open[f]) {
+        ctx->End(g_gt.disjoint[f]);
+        g_gt.open[f] = false;
+        g_gt.pending[f] = true;
+    }
+    const int r = static_cast<int>((g_frame + 1) % GpuTimes::kFrames);  // reused next frame
+    if (!g_gt.pending[r]) return;
+    g_gt.pending[r] = false;
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj = {};
+    if (ctx->GetData(g_gt.disjoint[r], &dj, sizeof dj, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || dj.Disjoint ||
+        !dj.Frequency) {
+        ++g_gt.dropped;
+        return;
+    }
+    uint64_t t[kMarks] = {};
+    for (int m = 0; m < kMarks; ++m)
+        if ((g_gt.marked[r] & (1u << m)) &&
+            ctx->GetData(g_gt.ts[r][m], &t[m], sizeof t[m], D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+            ++g_gt.dropped;
+            return;
+        }
+    auto add = [&](int i, int a, int b) {
+        if ((g_gt.marked[r] & (1u << a)) && (g_gt.marked[r] & (1u << b)) && t[b] >= t[a]) {
+            g_gt.ms[i] += static_cast<double>(t[b] - t[a]) * 1000.0 / static_cast<double>(dj.Frequency);
+            ++g_gt.n[i];
+        }
+    };
+    add(0, kMarkUp, kMarkUpDone);
+    add(1, kMarkUpDone, kMarkDown);
+    add(2, kMarkTone, kMarkToneDone);
+}
+
+void gpu_release() {
+    for (int f = 0; f < GpuTimes::kFrames; ++f) {
+        release(g_gt.disjoint[f]);
+        for (ID3D11Query*& q : g_gt.ts[f]) release(q);
+    }
+    g_gt = {};
 }
 
 // At the TAA draw: the upscaler writes the pass's output instead. False
@@ -714,6 +808,7 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
         CsState cs;
         cs_save(ctx, cs);
         ID3D11ShaderResourceView* in[2] = {srv[1], srv[4]};
+        gpu_mark(ctx, kMarkUp);
         ctx->CSSetShader(g_up.cs, nullptr, 0);
         ctx->CSSetShaderResources(0, 2, in);
         ctx->CSSetConstantBuffers(1, 1, &view);
@@ -731,6 +826,7 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
                               g_up.dirty || vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f,
                               srv[1]};
         ok = config().upscaler == 1 ? ngx::evaluate(ctx, in_ngx) : up12::evaluate(ctx, in_ngx);
+        gpu_mark(ctx, kMarkUpDone);
         if (!ok) why = "evaluate";
         if (ok && vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f) ++g_up.cuts;
         if (ok && up) {
@@ -746,6 +842,7 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
             ctx->CSSetUnorderedAccessViews(0, 1, &no_uav, nullptr);
             ctx->CSSetShaderResources(0, 1, no_srv);
             ctx->CopyResource(target, g_up.low);
+            gpu_mark(ctx, kMarkDown);
             g_up.taa_target = target;
             g_up.taa_color = color;
             g_up.up_frame = g_frame + 1;
@@ -853,6 +950,7 @@ bool tone_begin(ID3D11DeviceContext* ctx) {
                  sr == g_up.taa_target ? "the TAA target" : sr == g_up.taa_color ? "the TAA pass's INPUT" : "another texture",
                  sd.Width, sd.Height, static_cast<unsigned>(sd.Format), config().upscaler_debug);
         }
+        gpu_mark(ctx, kMarkTone);
         // The scene colour at output size: DLSS's image plus the render-size passes' changes.
         CsState cs;
         cs_save(ctx, cs);
@@ -931,6 +1029,7 @@ bool tone_begin(ID3D11DeviceContext* ctx) {
 }
 
 void tone_end(ID3D11DeviceContext* ctx) {
+    gpu_mark(ctx, kMarkToneDone);
     Saved& s = g_saved;
     ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, s.rtv, s.dsv);
     ctx->RSSetViewports(s.nvp, s.vp);
@@ -1461,6 +1560,7 @@ void taa_present(IDXGISwapChain* chain) {
         }
     }
     g_up.after_tone_draws = 0;
+    if (config().upscaler) gpu_frame_end(g_imm);
     if (config().upscaler && g_frame % 600 == 0 && (g_up.replaced || g_up.skipped)) {
         logf("upscaler: last 600 frames, %d TAA passes upscaled, %d left to the game (%d without this frame's jitter), %d camera cuts; %d full-size tone mappings, %d device mappings (%d not); shown without them: %d tone, %d device mapping",
              g_up.replaced, g_up.skipped, g_up.no_jitter, g_up.cuts, g_up.tones, g_up.devicemaps, g_up.no_devicemap,
@@ -1468,6 +1568,13 @@ void taa_present(IDXGISwapChain* chain) {
         g_up.replaced = g_up.skipped = g_up.no_jitter = g_up.cuts = 0;
         g_up.tones = g_up.devicemaps = g_up.no_devicemap = 0;
         g_up.miss_tone = g_up.miss_dm = 0;
+        if (g_gt.n[0]) {
+            auto avg = [](int i) { return g_gt.n[i] ? g_gt.ms[i] / g_gt.n[i] : 0.0; };
+            logf("upscaler: GPU ms per frame: upscale %.3f (%d), scale-down copy %.3f, full-size tone mapping %.3f (%d); %d frames not read",
+                 avg(0), g_gt.n[0], avg(1), avg(2), g_gt.n[2], g_gt.dropped);
+        }
+        for (int i = 0; i < 3; ++i) g_gt.ms[i] = 0, g_gt.n[i] = 0;
+        g_gt.dropped = 0;
     }
     g_calls_other = g_ps_sets = g_repatches = 0;
     for (int& n : g_repatch_by) n = 0;

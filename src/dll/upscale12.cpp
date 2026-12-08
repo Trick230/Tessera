@@ -432,6 +432,10 @@ uint32_t ffx_format(DXGI_FORMAT f) {
 }
 }  // namespace
 
+ID3D11Texture2D* shared_output(unsigned w, unsigned h, DXGI_FORMAT fmt) {
+    return g_ok && make_shared(g_out, w, h, fmt, true) ? g_out.t11 : nullptr;
+}
+
 bool files_present(int backend) {
     wchar_t dir[MAX_PATH];
     return (backend == kFsr || backend == kXess) && cache_dir(dir, MAX_PATH) && files_present_in(dir, backend);
@@ -634,7 +638,7 @@ bool evaluate(ID3D11DeviceContext* ctx, const ngx::Inputs& in) {
 
     // D3D11: after the upscaler (a GPU wait), its output into the caller's texture.
     ctx4->Wait(g_fence11, finished);
-    if (ok) ctx->CopyResource(in.output, g_out.t11);
+    if (ok && in.output != g_out.t11) ctx->CopyResource(in.output, g_out.t11);  // none when the caller reads ours
     ctx4->Release();
     // An upscaler that keeps failing costs the copies and the sync every frame for nothing: it stops.
     g_run_failures = ok ? 0 : g_run_failures + 1;
@@ -681,6 +685,7 @@ bool init(ID3D11Device*, int) {
 bool prepare(ID3D11DeviceContext*, unsigned, unsigned, unsigned, unsigned) { return false; }
 bool evaluate(ID3D11DeviceContext*, const ngx::Inputs&) { return false; }
 bool files_present(int) { return false; }
+ID3D11Texture2D* shared_output(unsigned, unsigned, DXGI_FORMAT) { return nullptr; }
 void release() {}
 #endif
 }  // namespace tessera::up12
