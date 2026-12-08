@@ -332,3 +332,98 @@ int create_burst_probe(int count) {
     }
     return 0;
 }
+
+// Driver probe (--query-spin): how long a query's result takes when the
+// immediate context polls GetData (flags 0) right after End, the way UE4's
+// D3D11 RHI waits for one, with a frame's worth of GPU work queued before it.
+// "plain" polls only; "flush" calls Flush once after the first S_FALSE.
+// Through the layer over DXVK, "plain" gets the layer's dxvk_query_flush:
+// set it to 0 for the baseline.
+// "burst": while 4 threads create resources with initial data (as a level's
+// streaming does), whose uploads DXVK submits on its own: 15 rounds, then
+// the time the creations took (the flush must not slow them).
+int query_spin_probe() {
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev,
+                                 nullptr, &ctx)))
+        return std::puts("FAIL query-spin: device"), 1;
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = td.Height = 2048;
+    td.MipLevels = td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> a, b;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &a)) || FAILED(dev->CreateTexture2D(&td, nullptr, &b)) ||
+        FAILED(dev->CreateRenderTargetView(a.Get(), nullptr, &rtv)))
+        return std::puts("FAIL query-spin: textures"), 1;
+    g_burst_data.assign(512 * 512, 0x5a);
+    for (const bool burst : {false, true})
+    for (const D3D11_QUERY type : {D3D11_QUERY_EVENT, D3D11_QUERY_OCCLUSION}) {
+        for (const bool flush : {false, true}) {
+            double total = 0, worst = 0;
+            int polls = 0;
+            BurstArgs args[4];
+            HANDLE threads[4] = {};
+            if (burst)
+                for (int k = 0; k < 4; ++k) {
+                    args[k] = {dev.Get(), 2000 * k, 2000 * (k + 1), 0};
+                    threads[k] = CreateThread(nullptr, 0, burst_main, &args[k], 0, nullptr);
+                }
+            int rounds = 0, slow = 0;
+            const double burst_start = now_ms();
+            for (; rounds < (burst ? 15 : 20); ++rounds) {
+                // Idle GPU first, as after a loading screen.
+                if (!burst) {
+                    ComPtr<ID3D11Query> idle;
+                    D3D11_QUERY_DESC id = {D3D11_QUERY_EVENT, 0};
+                    dev->CreateQuery(&id, &idle);
+                    ctx->End(idle.Get());
+                    ctx->Flush();
+                    while (ctx->GetData(idle.Get(), nullptr, 0, 0) == S_FALSE) Sleep(0);
+                    Sleep(5);
+                }
+                ComPtr<ID3D11Query> q;
+                D3D11_QUERY_DESC qd = {type, 0};
+                dev->CreateQuery(&qd, &q);
+                if (type != D3D11_QUERY_EVENT) ctx->Begin(q.Get());
+                const float c[4] = {0.1f, 0.2f, 0.3f, 1};
+                for (int i = 0; i < 40; ++i) {  // ~a frame of copies and clears
+                    ctx->ClearRenderTargetView(rtv.Get(), c);
+                    ctx->CopyResource(b.Get(), a.Get());
+                    ctx->CopyResource(a.Get(), b.Get());
+                }
+                ctx->End(q.Get());
+                const double t = now_ms();
+                bool flushed = false;
+                uint64_t data = 0;
+                for (;;) {
+                    ++polls;
+                    const HRESULT hr = ctx->GetData(q.Get(), &data, type == D3D11_QUERY_EVENT ? sizeof(BOOL) : sizeof data, 0);
+                    if (hr != S_FALSE) break;
+                    if (flush && !flushed) ctx->Flush(), flushed = true;
+                    if (now_ms() - t > 2000) {
+                        if (burst) WaitForMultipleObjects(4, threads, TRUE, INFINITE);  // they write args
+                        return std::puts("FAIL query-spin: no result in 2 s"), 1;
+                    }
+                }
+                const double dt = now_ms() - t;
+                total += dt;
+                if (dt > worst) worst = dt;
+                if (dt > 16.7) ++slow;
+            }
+            double burst_ms = 0;
+            if (burst) {
+                WaitForMultipleObjects(4, threads, TRUE, INFINITE);
+                for (HANDLE h : threads) CloseHandle(h);
+                burst_ms = now_ms() - burst_start;
+            }
+            std::printf("query-spin%s %s %s: %d rounds, mean %.2f ms, worst %.2f ms, %d over 16.7 ms, %d polls/round, burst %.0f ms\n",
+                        burst ? " burst" : "", type == D3D11_QUERY_EVENT ? "event" : "occlusion",
+                        flush ? "flush" : "plain", rounds, total / rounds, worst, slow, polls / rounds, burst_ms);
+        }
+    }
+    return 0;
+}
