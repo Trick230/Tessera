@@ -350,6 +350,8 @@ struct Found {
     root_signatures: HashMap<u64, Vec<u8>>,
     glsl: HashMap<u128, Vec<u8>>,
     spirv: HashMap<u128, Vec<u8>>,
+    /// Q2: Unreal's TAA and tone mapping pixel shaders in a global shader map, by type name.
+    ue_post: Vec<(u64, UePass)>,
     stats: ScanStats,
     oodle: Option<Oodle>,
 }
@@ -413,6 +415,9 @@ impl Found {
             let end = at + size;
             if inflate(&data[at..end], &mut decoded) == Some(Some(size)) {
                 self.stats.zlib += self.search(&decoded, MAX_DEPTH);
+                if let Some(pass) = ue_post_pass(data, at - 4, &decoded) {
+                    self.ue_post.push(pass);
+                }
                 end_of_stream = end;
             }
         }
@@ -427,6 +432,7 @@ impl Found {
         self.root_signatures.extend(o.root_signatures);
         self.glsl.extend(o.glsl);
         self.spirv.extend(o.spirv);
+        self.ue_post.extend(o.ue_post);
         self
     }
 
@@ -1159,6 +1165,84 @@ fn scan_paths(dir: &Path, paths: &[PathBuf], key: Option<&PakKey>,
     found
 }
 
+/// Q2: the Unreal 4 post-processing passes the layer replaces or repeats when it upscales.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UePass {
+    /// FPostProcessTemporalAAPS*: TAA, replaced by the upscaler.
+    Taa,
+    /// FPostProcessTonemapPS*: tone mapping, repeated at output size.
+    Tonemap,
+}
+
+/// A DXBC container's program type (0 pixel, 1 vertex, ...), from its SHEX/SHDR part.
+fn dxbc_program(code: &[u8]) -> Option<u32> {
+    let word = |at: usize| Some(u32::from_le_bytes(code.get(at..at.checked_add(4)?)?.try_into().ok()?));
+    if code.get(..4)? != b"DXBC" { return None; }
+    let parts = word(28)? as usize;
+    for i in 0..parts.min(32) {
+        let at = word(32 + i * 4)? as usize;
+        let tag = code.get(at..at.checked_add(4)?)?;
+        if tag == b"SHEX" || tag == b"SHDR" {
+            return Some(word(at.checked_add(8)?)? >> 16);
+        }
+    }
+    None
+}
+
+/// In a global shader map (Unreal 4), a zlib-compressed shader at `size_at`
+/// (its u32 compressed size) follows its type's name: an FString ("F...",
+/// NUL-terminated) within the 800 bytes before it. The nearest one that is
+/// not a uniform buffer's name ("...Parameters") names the type.
+fn ue_post_pass(data: &[u8], size_at: usize, code: &[u8]) -> Option<(u64, UePass)> {
+    // The bytecode follows a short header (84 bytes for FF7R's TAA shaders).
+    let start = memchr::memmem::find(&code[..code.len().min(1024)], b"DXBC")?;
+    let code = &code[start..];
+    if dxbc_program(code)? != 0 { return None; }
+    let lo = size_at.saturating_sub(800);
+    let mut p = size_at;
+    while p > lo + 4 {
+        p -= 1;
+        if data[p] != b'F' { continue; }
+        let len = u32_at(data, p - 4) as usize;
+        let Some(name) = data.get(p..p + len) else { continue };
+        if !(3..200).contains(&len) || name[len - 1] != 0 || !name[..len - 1].iter().all(u8::is_ascii_graphic)
+            || name[..len - 1].ends_with(b"Parameters") {
+            continue;
+        }
+        let pass = if name.starts_with(b"FPostProcessTemporalAAPS") {
+            UePass::Taa
+        } else if name.starts_with(b"FPostProcessTonemapPS") {
+            UePass::Tonemap
+        } else {
+            return None;
+        };
+        let hash = u64::from_le_bytes(code[4..12].try_into().ok()?);
+        return Some((hash, pass));
+    }
+    None
+}
+
+/// The scan's Unreal TAA and tone mapping pixel shader hashes (sorted, unique), each
+/// list empty when the game has none or was not scanned.
+pub fn ue_post_hashes(exe: &Path) -> (Vec<u64>, Vec<u64>) {
+    let (mut taa, mut tone) = (Vec::new(), Vec::new());
+    let Some(path) = scan_base(exe).map(|b| crate::warm::with_suffix(&b, ".uepost")) else { return (taa, tone) };
+    for line in fs::read_to_string(path).unwrap_or_default().lines() {
+        let Some((kind, hash)) = line.split_once(' ') else { continue };
+        let Ok(hash) = u64::from_str_radix(hash.trim(), 16) else { continue };
+        match kind {
+            "taa" => taa.push(hash),
+            "tonemap" => tone.push(hash),
+            _ => {}
+        }
+    }
+    for v in [&mut taa, &mut tone] {
+        v.sort_unstable();
+        v.dedup();
+    }
+    (taa, tone)
+}
+
 /// `<data>\shaders\<exe>-<key>.scan`: the scan store's base path (.tshd/.tshi).
 pub fn scan_base(exe: &Path) -> Option<PathBuf> {
     scan_base_for(exe, ShaderApi::All)
@@ -1413,6 +1497,20 @@ pub fn scan_game_for(exe: &Path, root: &Path, api: ShaderApi) -> io::Result<Scan
     let export_temp = with_suffix(&base, ".zip.tmp");
     write_export(fs::File::create(&export_temp)?, &found)?;
     let stats = found.stats;
+    if api.includes(ShaderApi::D3d11) {
+        // Q2: TAA and tone mapping hashes for the layer's upscaler (src/dll/taa.cpp).
+        let post = with_suffix(&store, ".uepost");
+        if found.ue_post.is_empty() {
+            let _ = fs::remove_file(&post);
+        } else {
+            let mut text = String::new();
+            for (hash, pass) in &found.ue_post {
+                let kind = match pass { UePass::Taa => "taa", UePass::Tonemap => "tonemap" };
+                text.push_str(&format!("{kind} {hash:016x}\n"));
+            }
+            fs::write(&post, text)?;
+        }
+    }
     if api == ShaderApi::D3d12 {
         // What tessera_warm builds into pipelines without a recording: vertex,
         // pixel, geometry, hull, domain, mesh, amplification and compute
@@ -1459,6 +1557,60 @@ pub fn scan_game_for(exe: &Path, root: &Path, api: ShaderApi) -> io::Result<Scan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A DXBC container with one SHEX part of the given program type.
+    fn dxbc(program: u32, checksum: u64) -> Vec<u8> {
+        let mut c = b"DXBC".to_vec();
+        c.extend_from_slice(&checksum.to_le_bytes());
+        c.extend_from_slice(&[0; 8]);
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&52u32.to_le_bytes());
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&36u32.to_le_bytes());
+        c.extend_from_slice(b"SHEX");
+        c.extend_from_slice(&8u32.to_le_bytes());
+        c.extend_from_slice(&((program << 16) | 0x50).to_le_bytes());
+        c.extend_from_slice(&0u32.to_le_bytes());
+        c
+    }
+
+    /// A global shader map's layout around one shader: type name, a uniform buffer name, the code size.
+    fn ue_map(name: &str) -> (Vec<u8>, usize) {
+        let mut d = vec![0u8; 16];
+        for s in [name, "FViewUniformShaderParameters"] {
+            d.extend_from_slice(&(s.len() as u32 + 1).to_le_bytes());
+            d.extend_from_slice(s.as_bytes());
+            d.push(0);
+            d.extend_from_slice(&[7; 24]);
+        }
+        let at = d.len();
+        d.extend_from_slice(&100u32.to_le_bytes());
+        (d, at)
+    }
+
+    #[test]
+    fn ue_post_passes_by_type_name() {
+        let (d, at) = ue_map("FPostProcessTemporalAAPS0");
+        assert_eq!(ue_post_pass(&d, at, &dxbc(0, 0x5725_647e_1411_117d)), Some((0x5725_647e_1411_117d, UePass::Taa)));
+        let (d, at) = ue_map("FPostProcessTonemapPS020");
+        assert_eq!(ue_post_pass(&d, at, &dxbc(0, 7)), Some((7, UePass::Tonemap)));
+        // A vertex shader, or another type, is not taken.
+        assert_eq!(ue_post_pass(&d, at, &dxbc(1, 7)), None);
+        let (d, at) = ue_map("FPostProcessBloomBlurPS30");
+        assert_eq!(ue_post_pass(&d, at, &dxbc(0, 7)), None);
+    }
+
+    /// A real Unreal 4 global shader map (TESSERA_UE_GLOBAL=<file>): its TAA and tone mapping shaders.
+    #[test]
+    fn ue_post_passes_when_given() {
+        let Ok(p) = std::env::var("TESSERA_UE_GLOBAL") else { return };
+        let mut found = Found::default();
+        found.search_unreal_package(&fs::read(p).unwrap());
+        for (hash, pass) in &found.ue_post {
+            eprintln!("{pass:?} {hash:016x}");
+        }
+        assert!(found.ue_post.iter().any(|p| p.1 == UePass::Taa));
+    }
 
     fn exported(dir: &Path) -> (Found, HashMap<String, Vec<u8>>) {
         exported_for(dir, ShaderApi::All)

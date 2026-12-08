@@ -282,7 +282,7 @@ garbage collection, game logic spikes, DRM, the CPU side of traversal.
 Test games: a VRAM-heavy D3D11 game (phases 0–5) — FF7 Remake forced to D3D11 with `-dx11` so far;
 FF7 Remake (D3D12) in phase 6.
 
-### Status (2026-12-06)
+### Status (2026-12-08)
 
 Phases 0-5 were built side by side in D3D11 (the author asked to start the optimizations before the
 phase 0 gate was formally closed), with pipeline recording for D3D12 and Vulkan added after. Everything
@@ -410,6 +410,19 @@ below is on `master`. How to turn each preview on: [GUIDE.md](GUIDE.md).
   comparison had no frame over 33.3 ms in any run).
 - Phase 5: 98 pixel shaders instrumented but only 5 mip samples, all before the test route; the 12,262
   textures created in the route were all `DEFAULT` and already BC (no dedup or recompression input).
+
+**Upscalers (Q, 2026-12-08):** Q1 done (app swaps a game's DLSS/XeSS/FSR DLLs, DLSS preset in the
+driver profile). Q2 in FF7R (Unreal 4.18, D3D11): DLSS replaces the TAA pass. Step C (DLAA) checked
+by the author in play: no grain, no blinks once all view buffers were tracked and the history resets
+only after a fallback frame or a camera cut. Step A (render scale below 100%): DLSS writes the output
+size, the post chain runs at render size on a scaled-down copy, the tone mapping is repeated at output
+size on DLSS's image plus the chain's changes, the device mapping reads it; title screen log at 67%:
+599/600 frames upscaled, tone mapped and device mapped at full size. Feature made for the largest
+render size (dynamic resolution keeps it), texture LOD bias log2(scale) on the game's samplers, DLSS
+preset, and the app writes the TAA/tone mapping hashes from the shader scan by type name. Open: the
+author's play test of step A; a check that NGX leaves the compute stage's other slots as it found them;
+FSR and XeSS backends (Q3; the app already offers the choice, the layer keeps the game's TAA); the same
+on DXVK.
 
 **What is left (in order):**
 0. Shaders, towards a first session without compilation stutter: measure how many of a game's D3D12

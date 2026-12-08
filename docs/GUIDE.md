@@ -71,9 +71,13 @@ have a switch in the app. Everything below is **off by default**, except the two
 | `d3d11_prefer_11_1=1` | Requests D3D11 feature level 11_1 (some GPUs only report tiled tier 2 there), with the game's own request as fallback. |
 | `d3d11_call_diagnostics=1` | Records game calls to `Map`, `GetData`, `Flush[1]` and `UpdateSubresource[1]` taking at least 1 ms. |
 | `gpu_pass_profile=1` | Diagnostics: GPU time of each pass of the D3D11 immediate context (a timestamp per render target, compute shader or copy run); a frame whose GPU time jumps is logged with the passes that grew, their target size and format, and call count. Adds GPU timestamps and per-draw work: off for play. |
-| `taa_ps=<hex,...>` | The store hashes of the engine's TAA pixel shaders (for FF7R's Unreal 4.18: `FPostProcessTemporalAAPS0`/`PS1`). Read by `upscaler` and `taa_probe`. |
-| `upscaler=1` | DLSS in place of the game's TAA pass (Unreal 4, D3D11; NVIDIA driver with DLSS). The layer loads the driver's NGX runtime, reads the jitter from the view uniform buffer as the game writes it, builds motion vectors from Unreal's velocity and depth, and writes the TAA pass's output with DLSS at the same size (DLAA). A TAA pass whose inputs are not the expected ones, or a frame without jitter, stays the game's; the log counts both every 600 frames. The NGX runtime picks the DLSS model DLL (the upscaler cache is on its search path; the driver may use its own newer copy). Default 0. |
+| `taa_ps=<hex,...>` | The store hashes of the engine's TAA pixel shaders (`FPostProcessTemporalAAPS*`), up to 15. With an upscaler chosen in the app, it writes this from the shader scan, where each Unreal 4 global shader is matched by its type name; otherwise lines written by hand stay. Read by `upscaler` and `taa_probe`. |
+| `upscaler=1` | DLSS in place of the game's TAA pass (Unreal 4, D3D11; NVIDIA driver with DLSS). The layer loads the driver's NGX runtime, reads the jitter from the view uniform buffer as the game writes it, builds motion vectors from Unreal's velocity and depth, and runs DLSS on the TAA pass's inputs. At full render size the output is the TAA pass's (DLAA). Below it (`upscaler_scale`), DLSS writes the output size, a scaled-down copy feeds the game's post chain at render size, the tone mapping pass (`upscaler_tonemap_ps`) is repeated at output size on DLSS's image plus the post chain's changes, and the device mapping pass reads that image. The DLSS feature is made for the largest render size, so dynamic resolution does not remake it. A TAA pass whose inputs are not the expected ones, or a frame without jitter, stays the game's; the log counts both every 600 frames. `2` (FSR) and `3` (XeSS) are kept by the app but not in the layer yet: the game's TAA stays. Default 0. |
+| `upscaler_scale=<25-100>` | The render scale in percent the app sets with `r.ScreenPercentage` (Native 100, Quality 67, Balanced 58, Performance 50). Below 100 the layer gives the game's mipmapped texture samplers a LOD bias of log2(scale/100) (-0.58 at 67), so textures keep the output's detail. Default 100. |
+| `upscaler_preset=<0-26>` | The DLSS model for every quality mode: 10 = J, 11 = K, 12 = L, 13 = M; 0 lets the runtime choose. Default 0. |
+| `upscaler_tonemap_ps=<hex,...>` | The tone mapping pixel shader hashes (`FPostProcessTonemapPS*`, up to 15) repeated at output size when upscaling; written by the app from the shader scan. |
 | `taa_probe=1` | Diagnostics for upscaler work: from 300 frames after the first `taa_ps` draw, a pair of frames every 1800 (10 pairs) logs that draw's textures, render targets, viewport and constant buffers (read back with a CPU wait), then every later draw of the frame with its shader hash, viewport, target and inputs. Off for play. |
+| `taa_probe_dump=<hex,...>` | With `taa_probe=1`: pixel shader hashes of passes after the TAA whose constant buffers are logged in full. |
 | `ue_streaming=1` | Unreal texture streaming profile: pool from the VRAM budget (2850 MB on 6-8 GB cards, 2300 MB there when the app's DXVK is on, since DXVK holds ~0.6 GB more; 5700 MB from 9 GB, 5150 MB there with DXVK below 13 GB), `MaxNumTexturesToStreamPerFrame=3` as in the common community fix (the engine applies that cap only with `r.Streaming.AmortizeCPUToGPUCopy=1`, which is left off: it makes sharp textures arrive late enough to see). Set by the app when it installs the layer in a 64-bit Unreal game. |
 | `ue_drs_off`, `ue_rt_grow`, `ue_pool_vram`, `ue_shaders_on_load`, `ue_load_limits` | Unreal test variants under measurement. |
 
@@ -119,6 +123,12 @@ and checks each against a pinned SHA-256; a DLL already as new is left alone. Ea
 it as `<name>.tessera-orig`, and files added beside it are listed in `tessera-upscalers.txt`; switching
 off puts the folder back exactly. Not offered in anti-cheat games. FSR 2.x and 3.0 are compiled into the
 executable and cannot be swapped.
+
+**Upscaler in place of TAA** (64-bit Unreal Engine games on the D3D11 layer) writes `upscaler`,
+`upscaler_scale` and `upscaler_preset` with its three rows (upscaler; mode Native, Quality, Balanced or
+Performance; DLSS preset), and with DLSS also `r.ScreenPercentage` and the TAA and tone mapping shader
+lists from the game's shader scan. Without a scan it writes no render scale, so the game is never left
+blurred at a lower resolution with its own TAA. FSR and XeSS can be chosen but are not in the layer yet.
 
 **DLSS preset (NVIDIA driver)** writes the game's driver profile (`NGX_DLSS_SR_OVERRIDE` and its render
 preset: Latest, J, K, L or M), like the NVIDIA app's DLSS override; nothing enters the game and it

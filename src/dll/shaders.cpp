@@ -184,8 +184,11 @@ HRESULT STDMETHODCALLTYPE hk_create(ID3D11Device* self, const void* code, SIZE_T
     const HRESULT hr = create(self, code, n, link, out);
     if (SUCCEEDED(hr) && code && n && depth.outer()) {
         const TesseraRecord record = after_create(Stage, code, n, t0, ret);
+        if constexpr (Stage == TESSERA_STAGE_VS) {
+            if (out && *out) taa_on_shader(*out, record.bytes);
+        }
         if constexpr (Stage == TESSERA_STAGE_PS) {
-            if (out && *out) taa_on_pixel_shader(*out, record.bytes);
+            if (out && *out) taa_on_shader(*out, record.bytes);
             if (out && *out)
                 feedback_on_shader(self, create, *out, code, n, record.bytes, link != nullptr,
                                    (record.flags & TESSERA_FLAG_FOREIGN) != 0);

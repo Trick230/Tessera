@@ -25,10 +25,10 @@ namespace tessera {
 namespace {
 // ID3D11DeviceContext vtable slots (SDK declaration order).
 constexpr int kPsSetShader = 9, kDrawIndexed = 12, kDraw = 13, kDrawIndexedInstanced = 20, kDrawInstanced = 21;
-constexpr int kMap = 14, kUnmap = 15, kDrawIndexedIndirect = 39, kDrawIndirect = 40;
+constexpr int kMap = 14, kUnmap = 15, kUpdateSubresource = 48, kDrawIndexedIndirect = 39, kDrawIndirect = 40;
 
 constexpr uint32_t kPsCap = 1u << 16;  // pixel shader objects remembered (open addressing)
-constexpr int kMaxTaa = 8;             // hashes from taa_ps
+constexpr int kMaxTaa = 16;            // hashes per list (taa_ps, upscaler_tonemap_ps: up to 15 in 256 chars)
 constexpr int kAfterLines = 160;       // draws logged after the TAA draw per sampled frame
 // Frames sampled, counted from the first TAA draw: a pair (to see the jitter step) every
 // kEvery frames, the first pairs on the title screen and later ones in play.
@@ -69,6 +69,13 @@ uint64_t ps_hash(uintptr_t p) {
     return 0;
 }
 
+uint64_t g_dump[kMaxTaa];  // taa_probe_dump: passes after the TAA logged in full
+int g_ndump = 0;
+bool is_dump(uint64_t h) {
+    for (int i = 0; i < g_ndump; ++i)
+        if (g_dump[i] == h) return true;
+    return false;
+}
 bool is_taa(uint64_t h) {
     for (int i = 0; i < g_ntaa; ++i)
         if (g_taa[i] == h) return true;
@@ -165,11 +172,11 @@ void log_viewport(ID3D11DeviceContext* ctx, char* out, size_t size) {
                 ns ? sc[0].right : 0L, ns ? sc[0].bottom : 0L);
 }
 
-void log_taa(ID3D11DeviceContext* ctx, uint64_t hash) {
+void log_taa(ID3D11DeviceContext* ctx, uint64_t hash, const char* what = "TAA") {
     char a[160], b[160];
     log_viewport(ctx, a, sizeof a);
-    logf("taa probe: frame %llu (+%llu) TAA draw %d ps %016llx %s", static_cast<unsigned long long>(g_frame),
-         static_cast<unsigned long long>(g_frame - g_first_taa), g_draw_index, static_cast<unsigned long long>(hash), a);
+    logf("taa probe: frame %llu (+%llu) %s draw %d ps %016llx %s", static_cast<unsigned long long>(g_frame),
+         static_cast<unsigned long long>(g_frame - g_first_taa), what, g_draw_index, static_cast<unsigned long long>(hash), a);
     ID3D11RenderTargetView* rtv[8] = {};
     ID3D11DepthStencilView* dsv = nullptr;
     ctx->OMGetRenderTargets(8, rtv, &dsv);
@@ -213,10 +220,27 @@ void log_taa(ID3D11DeviceContext* ctx, uint64_t hash) {
     }
     // cb0: the pass's own parameters; cb1: the view uniform buffer.
     int rows = read_cb(ctx, cb[0]);
-    log_rows("cb0", 0, 32, rows);
+    log_rows("cb0", 0, 40, rows);
     rows = read_cb(ctx, cb[1]);
     log_rows("cb1", 100, 140, rows);
     for (ID3D11Buffer* c : cb)
+        if (c) c->Release();
+    // The vertex shader feeding the pass (its own constants, e.g. a full-screen rectangle's scale and bias).
+    ID3D11VertexShader* vs = nullptr;
+    ctx->VSGetShader(&vs, nullptr, nullptr);
+    ID3D11Buffer* vcb[4] = {};
+    ctx->VSGetConstantBuffers(0, 4, vcb);
+    logf("taa probe:   vs %08x %016llx", short_ptr(vs), static_cast<unsigned long long>(ps_hash(reinterpret_cast<uintptr_t>(vs))));
+    for (int i = 0; i < 4; ++i) {
+        if (!vcb[i]) continue;
+        describe_resource(vcb[i], b, sizeof b);
+        logf("taa probe:   vs cb%d %s", i, b);
+        char name[16];
+        _snprintf_s(name, sizeof name, _TRUNCATE, "vs cb%d", i);
+        if (i != 1) log_rows(name, 0, 8, read_cb(ctx, vcb[i]));
+    }
+    if (vs) vs->Release();
+    for (ID3D11Buffer* c : vcb)
         if (c) c->Release();
 }
 
@@ -305,10 +329,44 @@ void main(uint2 id : SV_DispatchThreadID) {
 }
 )";
 
+// Upscaling (render size below the output): DLSS writes the output-size
+// image; this shader scales it down into the game's TAA target, so the
+// passes the game runs at render size (motion blur, bloom) keep their input.
+constexpr char kDownCs[] = R"(
+Texture2D<float4> Full : register(t0);
+SamplerState Linear : register(s0);
+RWTexture2D<float4> Low : register(u0);
+cbuffer P : register(b0) { float4 S; float4 T; };  // S: render size, low texture size
+[numthreads(8, 8, 1)]
+void main(uint2 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)S.z || id.y >= (uint)S.w) return;
+    Low[id] = Full.SampleLevel(Linear, min((id + 0.5) / S.xy, 1.0), 0);
+}
+)";
+
+// Before the full-size tone mapping pass: the output-size image plus what the
+// game's render-size passes between TAA and tone mapping (motion blur) changed
+// in their copy of it. Where they changed nothing the full detail stays.
+constexpr char kResidualCs[] = R"(
+Texture2D<float4> Full : register(t0);
+Texture2D<float4> Post : register(t1);
+Texture2D<float4> Low : register(t2);
+SamplerState Linear : register(s0);
+RWTexture2D<float4> Out : register(u0);
+cbuffer P : register(b0) { float4 S; float4 T; };  // S: output size, render size; T.xy: 1 / low texture size
+[numthreads(8, 8, 1)]
+void main(uint2 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)S.x || id.y >= (uint)S.y) return;
+    float2 p = clamp((id + 0.5) / S.xy * S.zw, 0.5, S.zw - 0.5);
+    float3 d = Post.SampleLevel(Linear, p * T.xy, 0).rgb - Low.SampleLevel(Linear, p * T.xy, 0).rgb;
+    float4 f = Full[id];
+    Out[id] = float4(max(f.rgb + d, 0), f.a);
+}
+)";
+
 struct Upscale {
     bool tried, ok;                  // pipeline made (once per device)
     ID3D11ComputeShader* cs;
-    ID3DDeviceContextState* state;   // an empty state the work runs in, the game's swapped out
     ID3D11Texture2D* motion;
     ID3D11UnorderedAccessView* motion_uav;
     ID3D11Texture2D* out;
@@ -317,8 +375,44 @@ struct Upscale {
     bool dirty;                      // the game's TAA wrote the history since the last upscale
     int why_logged;
     int replaced, skipped, no_jitter, cuts;  // per 600 frames
+    // Upscaling: full-size tone mapping and device mapping (Unreal 4 post chain).
+    bool up_ok;                      // shaders, partial constant updates, a tone mapping hash
+    ID3D11ComputeShader* down_cs;
+    ID3D11ComputeShader* resid_cs;
+    ID3D11SamplerState* linear;
+    ID3D11Buffer* params;            // the two compute shaders' sizes
+    ID3D11Texture2D* full;           // DLSS output, output size
+    ID3D11ShaderResourceView* full_srv;
+    ID3D11Texture2D* low;            // its render-size copy, the game's TAA target size
+    ID3D11UnorderedAccessView* low_uav;
+    ID3D11ShaderResourceView* low_srv;
+    ID3D11Texture2D* post;           // full + the render-size passes' changes
+    ID3D11UnorderedAccessView* post_uav;
+    ID3D11ShaderResourceView* post_srv;
+    ID3D11Texture2D* tone;           // the tone mapping pass's output, output size
+    ID3D11RenderTargetView* tone_rtv;
+    ID3D11ShaderResourceView* tone_srv;
+    UINT full_w, full_h, low_w, low_h;
+    DXGI_FORMAT tone_fmt;
+    ID3D11Buffer* view_copy;         // the view uniform buffer with the output size as the view size
+    ID3D11Buffer* rect;              // full-screen rectangle (DrawRectangleParameters) at output size
+    UINT rect_w, rect_h;
+    ID3D11Buffer* dm_copy;           // the device mapping pass's constants, reading the full-size image
+    UINT dm_bytes;
+    // Per frame (g_frame + 1 when set).
+    uint64_t up_frame, tone_frame;
+    UINT rw, rh;                     // this frame's render size
+    const void* tone_target;         // the game's tone mapping target (compared only)
+    int tones, devicemaps, no_devicemap;  // per 600 frames
 };
 Upscale g_up;
+UINT g_out_w = 0, g_out_h = 0;  // the swap chain's size, from the last Present
+
+// The device mapping pass's constants as the game last wrote them (UpdateSubresource).
+const void* g_dm_src = nullptr;  // the buffer (compared only)
+UINT g_dm_src_bytes = 0;         // its size (at most sizeof g_dm_data)
+uint64_t g_dm_written = 0;
+alignas(16) unsigned char g_dm_data[4096];
 
 template <class T>
 void release(T*& p) {
@@ -328,16 +422,87 @@ void release(T*& p) {
 
 void upscale_release() {
     release(g_up.cs);
-    release(g_up.state);
     release(g_up.motion_uav);
     release(g_up.motion);
     release(g_up.out);
+    release(g_up.down_cs);
+    release(g_up.resid_cs);
+    release(g_up.linear);
+    release(g_up.params);
+    release(g_up.full_srv);
+    release(g_up.full);
+    release(g_up.low_uav);
+    release(g_up.low_srv);
+    release(g_up.low);
+    release(g_up.post_uav);
+    release(g_up.post_srv);
+    release(g_up.post);
+    release(g_up.tone_rtv);
+    release(g_up.tone_srv);
+    release(g_up.tone);
+    release(g_up.view_copy);
+    release(g_up.rect);
+    release(g_up.dm_copy);
+    g_dm_src = nullptr;
+    g_dm_written = 0;
     ngx::release();
     g_up = {};
     for (ViewWrite& v : g_views) v = {};
     for (PendingMap& p : g_pending) p = {};
     g_view_next = 0;
     g_view_bytes = 0;
+}
+
+uint64_t g_tone[kMaxTaa];  // upscaler_tonemap_ps: the engine's tone mapping pixel shaders
+int g_ntone = 0;
+bool is_tone(uint64_t h) {
+    for (int i = 0; i < g_ntone; ++i)
+        if (g_tone[i] == h) return true;
+    return false;
+}
+
+ID3D11ComputeShader* compile_cs(ID3D11Device* dev, pD3DCompile compile, const char* src, size_t n, const char* name) {
+    ID3DBlob* code = nullptr;
+    ID3DBlob* errors = nullptr;
+    ID3D11ComputeShader* cs = nullptr;
+    if (FAILED(compile(src, n, name, nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code,
+                       &errors))) {
+        logf("upscaler: %s not compiled%s%s", name, errors ? ": " : "",
+             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+    } else if (FAILED(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &cs))) {
+        cs = nullptr;
+    }
+    release(errors);
+    release(code);
+    return cs;
+}
+
+// The upscaling path's shaders and buffers; without them the render size
+// stays the output size's (DLAA at whatever size the game renders).
+void upscale_pipeline_up(ID3D11Device* dev, pD3DCompile compile) {
+    D3D11_FEATURE_DATA_D3D11_OPTIONS o = {};
+    const bool partial = SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &o, sizeof o)) &&
+                         o.ConstantBufferPartialUpdate;
+    if (!g_ntone || !partial) {
+        if (g_ntone) logf("upscaler: no partial constant buffer updates; no full-size post processing");
+        return;
+    }
+    g_up.down_cs = compile_cs(dev, compile, kDownCs, sizeof kDownCs - 1, "tessera_down");
+    g_up.resid_cs = compile_cs(dev, compile, kResidualCs, sizeof kResidualCs - 1, "tessera_residual");
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = 32;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_BUFFER_DESC rd = bd;
+    rd.ByteWidth = 64;
+    g_up.up_ok = g_up.down_cs && g_up.resid_cs && SUCCEEDED(dev->CreateSamplerState(&sd, &g_up.linear)) &&
+                 SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &g_up.params)) &&
+                 SUCCEEDED(dev->CreateBuffer(&rd, nullptr, &g_up.rect));
+    if (!g_up.up_ok) logf("upscaler: full-size post processing not set up");
 }
 
 // The compute shader and the context state, once per device.
@@ -347,30 +512,11 @@ bool upscale_pipeline(ID3D11Device* dev) {
     // The system compiler only: a game folder may carry an older one.
     HMODULE dc = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     auto compile = dc ? reinterpret_cast<pD3DCompile>(GetProcAddress(dc, "D3DCompile")) : nullptr;
-    ID3DBlob* code = nullptr;
-    ID3DBlob* errors = nullptr;
-    if (!compile || FAILED(compile(kMotionCs, sizeof kMotionCs - 1, "tessera_motion", nullptr, nullptr, "main",
-                                   "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors))) {
-        logf("upscaler: motion vector shader not compiled%s%s", errors ? ": " : "",
-             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
-        release(errors);
+    if (!compile || !(g_up.cs = compile_cs(dev, compile, kMotionCs, sizeof kMotionCs - 1, "tessera_motion"))) {
+        logf("upscaler: no motion vector shader");
         return false;
     }
-    release(errors);
-    HRESULT hr = dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_up.cs);
-    code->Release();
-    ID3D11Device1* dev1 = nullptr;
-    if (SUCCEEDED(hr)) hr = dev->QueryInterface(IID_PPV_ARGS(&dev1));
-    if (SUCCEEDED(hr)) {
-        const D3D_FEATURE_LEVEL fl = dev->GetFeatureLevel();
-        hr = dev1->CreateDeviceContextState(0, &fl, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device1), nullptr,
-                                            &g_up.state);
-        dev1->Release();
-    }
-    if (FAILED(hr)) {
-        logf("upscaler: pipeline not made (0x%08lx)", hr);
-        return false;
-    }
+    upscale_pipeline_up(dev, compile);
     g_up.ok = ngx::init(dev);
     if (!g_up.ok) g_view_bytes = 0;  // no more view buffer copies at Map/Unmap
     return g_up.ok;
@@ -399,6 +545,85 @@ bool upscale_targets(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT fmt) {
         g_view_bytes = 0;
     }
     return ok;
+}
+
+// A texture with the views asked for (null view pointers are not made).
+bool make_tex(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT fmt, UINT bind, ID3D11Texture2D** t,
+              ID3D11UnorderedAccessView** uav, ID3D11ShaderResourceView** srv, ID3D11RenderTargetView** rtv) {
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = w, d.Height = h, d.MipLevels = 1, d.ArraySize = 1, d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = bind;
+    d.Format = fmt;
+    return SUCCEEDED(dev->CreateTexture2D(&d, nullptr, t)) &&
+           (!uav || SUCCEEDED(dev->CreateUnorderedAccessView(*t, nullptr, uav))) &&
+           (!srv || SUCCEEDED(dev->CreateShaderResourceView(*t, nullptr, srv))) &&
+           (!rtv || SUCCEEDED(dev->CreateRenderTargetView(*t, nullptr, rtv)));
+}
+
+// The upscaling path's output-size and render-size textures.
+bool upscale_up_targets(ID3D11Device* dev, UINT low_w, UINT low_h, UINT out_w, UINT out_h) {
+    if (g_up.full && g_up.full_w == out_w && g_up.full_h == out_h && g_up.low_w == low_w && g_up.low_h == low_h)
+        return true;
+    release(g_up.full_srv);
+    release(g_up.full);
+    release(g_up.low_uav);
+    release(g_up.low_srv);
+    release(g_up.low);
+    release(g_up.post_uav);
+    release(g_up.post_srv);
+    release(g_up.post);
+    release(g_up.tone_rtv);
+    release(g_up.tone_srv);
+    release(g_up.tone);
+    constexpr UINT kUavSrv = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    constexpr DXGI_FORMAT kHalf = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const bool ok =
+        make_tex(dev, out_w, out_h, kHalf, kUavSrv, &g_up.full, nullptr, &g_up.full_srv, nullptr) &&
+        make_tex(dev, low_w, low_h, kHalf, kUavSrv, &g_up.low, &g_up.low_uav, &g_up.low_srv, nullptr) &&
+        make_tex(dev, out_w, out_h, kHalf, kUavSrv, &g_up.post, &g_up.post_uav, &g_up.post_srv, nullptr);
+    g_up.full_w = out_w, g_up.full_h = out_h, g_up.low_w = low_w, g_up.low_h = low_h;
+    if (!ok) {
+        logf("upscaler: %ux%u upscaling targets not made; no full-size post processing", out_w, out_h);
+        g_up.up_ok = false;
+    }
+    return ok;
+}
+
+void set_params(ID3D11DeviceContext* ctx, float a, float b, float c, float d, float e, float f) {
+    const float p[8] = {a, b, c, d, e, f, 0, 0};
+    ctx->UpdateSubresource(g_up.params, 0, nullptr, p, 0, 0);
+}
+
+// The compute stage's bindings the work changes, put back as the game had them.
+struct CsState {
+    ID3D11ComputeShader* cs;
+    ID3D11ShaderResourceView* srv[4];
+    ID3D11UnorderedAccessView* uav[2];
+    ID3D11SamplerState* smp;
+    ID3D11Buffer* cb[2];
+};
+void cs_save(ID3D11DeviceContext* ctx, CsState& s) {
+    s = {};
+    ctx->CSGetShader(&s.cs, nullptr, nullptr);
+    ctx->CSGetShaderResources(0, 4, s.srv);
+    ctx->CSGetUnorderedAccessViews(0, 2, s.uav);
+    ctx->CSGetSamplers(0, 1, &s.smp);
+    ctx->CSGetConstantBuffers(0, 2, s.cb);
+}
+void cs_restore(ID3D11DeviceContext* ctx, CsState& s) {
+    ctx->CSSetShader(s.cs, nullptr, 0);
+    ctx->CSSetShaderResources(0, 4, s.srv);
+    ctx->CSSetUnorderedAccessViews(0, 2, s.uav, nullptr);  // UAV counters are not kept (Unreal 4 passes use none here)
+    ctx->CSSetSamplers(0, 1, &s.smp);
+    ctx->CSSetConstantBuffers(0, 2, s.cb);
+    if (s.cs) s.cs->Release();
+    for (IUnknown* u : {static_cast<IUnknown*>(s.srv[0]), static_cast<IUnknown*>(s.srv[1]),
+                        static_cast<IUnknown*>(s.srv[2]), static_cast<IUnknown*>(s.srv[3]),
+                        static_cast<IUnknown*>(s.uav[0]), static_cast<IUnknown*>(s.uav[1]),
+                        static_cast<IUnknown*>(s.smp), static_cast<IUnknown*>(s.cb[0]), static_cast<IUnknown*>(s.cb[1])})
+        if (u) u->Release();
+    s = {};
 }
 
 bool tex_desc(ID3D11View* v, D3D11_TEXTURE2D_DESC* d, ID3D11Resource** r) {
@@ -460,14 +685,21 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
     if (!ok && !why) why = "pipeline";
     const float* vs = vb ? vb->rows[kRowViewSize - kRowFirst] : nullptr;
     const UINT rw = vs ? static_cast<UINT>(vs[0]) : 0, rh = vs ? static_cast<UINT>(vs[1]) : 0;
-    ok = ok && rw && rh && rw <= td.Width && rh <= td.Height && ngx::prepare(ctx, rw, rh, rw, rh);
+    // Render size below the swap chain's: DLSS writes the output size, the post chain follows (upscale_tone).
+    const bool up = ok && g_up.up_ok && rw && rh && g_out_w > rw && g_out_h > rh && rw <= td.Width &&
+                    rh <= td.Height && td.Width <= g_out_w && td.Height <= g_out_h && upscale_up_targets(dev, td.Width, td.Height, g_out_w, g_out_h);
+    const UINT ow = up ? g_out_w : rw, oh = up ? g_out_h : rh;
+    // Upscaling: the feature is made once for the largest render size (the targets' size), the render
+    // size of each frame passed as a sub-rectangle, so dynamic resolution does not remake it.
+    ok = ok && rw && rh && rw <= td.Width && rh <= td.Height &&
+         ngx::prepare(ctx, up ? td.Width : rw, up ? td.Height : rh, ow, oh);
     if (!ok && !why) why = rw && rh && rw <= td.Width && rh <= td.Height ? "feature" : "view size";
     ID3D11DeviceContext1* ctx1 = nullptr;
     if (ok) ok = SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&ctx1)));
     if (ok) {
-        // The game's whole pipeline state is swapped out and back: nothing of it changes.
-        ID3DDeviceContextState* game = nullptr;
-        ctx1->SwapDeviceContextState(g_up.state, &game);
+        // The compute stage is all the work uses (DLSS runs as CUDA kernels): saved and put back.
+        CsState cs;
+        cs_save(ctx, cs);
         ID3D11ShaderResourceView* in[2] = {srv[1], srv[4]};
         ctx->CSSetShader(g_up.cs, nullptr, 0);
         ctx->CSSetShaderResources(0, 2, in);
@@ -479,16 +711,33 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
         ctx->CSSetUnorderedAccessViews(0, 1, &no_uav, nullptr);
         ctx->CSSetShaderResources(0, 2, no_srv);
         const float* j = vb->rows[kRowJitter - kRowFirst];
-        ngx::Inputs in_ngx = {color, depth, g_up.motion, g_up.out, rw, rh,
+        ngx::Inputs in_ngx = {color, depth, g_up.motion, up ? static_cast<ID3D11Resource*>(g_up.full) : g_up.out,
+                              rw, rh,
                               j[0] * static_cast<float>(rw) * 0.5f, j[1] * static_cast<float>(rh) * -0.5f,
                               // history reset after a frame of the game's own TAA, and at camera cuts
                               g_up.dirty || vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f};
         ok = ngx::evaluate(ctx, in_ngx);
         if (!ok) why = "evaluate";
         if (ok && vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f) ++g_up.cuts;
-        if (ok) ctx->CopyResource(target, g_up.out);
-        ctx1->SwapDeviceContextState(game, nullptr);
-        if (game) game->Release();
+        if (ok && up) {
+            // The render-size copy the game's later passes read, in its TAA target.
+            set_params(ctx, static_cast<float>(rw), static_cast<float>(rh), static_cast<float>(td.Width),
+                       static_cast<float>(td.Height), 0, 0);
+            ctx->CSSetShader(g_up.down_cs, nullptr, 0);
+            ctx->CSSetShaderResources(0, 1, &g_up.full_srv);
+            ctx->CSSetSamplers(0, 1, &g_up.linear);
+            ctx->CSSetConstantBuffers(0, 1, &g_up.params);
+            ctx->CSSetUnorderedAccessViews(0, 1, &g_up.low_uav, nullptr);
+            ctx->Dispatch((td.Width + 7) / 8, (td.Height + 7) / 8, 1);
+            ctx->CSSetUnorderedAccessViews(0, 1, &no_uav, nullptr);
+            ctx->CSSetShaderResources(0, 1, no_srv);
+            ctx->CopyResource(target, g_up.low);
+            g_up.up_frame = g_frame + 1;
+            g_up.rw = rw, g_up.rh = rh;
+        } else if (ok) {
+            ctx->CopyResource(target, g_up.out);
+        }
+        cs_restore(ctx, cs);
         ctx1->Release();
     }
     // A TAA pass with other inputs is another pass: our history stays valid across it.
@@ -509,7 +758,271 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
     return ok;
 }
 
+// Bindings the full-size passes change, saved to be put back as they were.
+struct Saved {
+    ID3D11RenderTargetView* rtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    ID3D11DepthStencilView* dsv;
+    D3D11_VIEWPORT vp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    UINT nvp;
+    D3D11_RECT sc[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    UINT nsc;
+    ID3D11Buffer* vs_cb2;
+    ID3D11ShaderResourceView* ps_t0;
+    ID3D11ShaderResourceView* ps_t1;
+    ID3D11Buffer* ps_cb0;
+    ID3D11Buffer* ps_cb1;
+};
+Saved g_saved;
+
+// The game's tone mapping pass, just drawn at render size: prepares the same
+// pass at output size into our target; draw() then repeats the game's call.
+// Unreal 4's full-screen pass: the vertex shader's cb2 is the rectangle
+// (DrawRectangleParameters), the pixel shader's t0 the scene colour, cb1 the
+// view buffer (its view size places the bloom lookups).
+bool tone_begin(ID3D11DeviceContext* ctx) {
+    if (g_up.up_frame != g_frame + 1 || !g_up.up_ok) return false;
+    ID3D11ShaderResourceView* scene = nullptr;
+    ctx->PSGetShaderResources(0, 1, &scene);
+    ID3D11RenderTargetView* rtv[2] = {};
+    ctx->OMGetRenderTargets(2, rtv, nullptr);
+    ID3D11Buffer* view = nullptr;
+    ctx->PSGetConstantBuffers(1, 1, &view);
+    ID3D11Resource *sr = nullptr, *tr = nullptr;
+    D3D11_TEXTURE2D_DESC sd = {}, td = {};
+    bool ok = tex_desc(scene, &sd, &sr) && tex_desc(rtv[0], &td, &tr) && !rtv[1] && view &&
+              sd.Width == g_up.low_w && sd.Height == g_up.low_h && td.Width == g_up.low_w &&
+              td.Height == g_up.low_h && td.MipLevels == 1 && td.ArraySize == 1 && td.SampleDesc.Count == 1;
+    ID3D11Device* dev = nullptr;
+    if (ok) ctx->GetDevice(&dev);
+    // The render target view's format: Unreal makes its targets typeless, a view needs a typed one.
+    D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+    if (ok) rtv[0]->GetDesc(&rd);
+    if (ok && (!g_up.tone || g_up.tone_fmt != rd.Format)) {
+        release(g_up.tone_rtv);
+        release(g_up.tone_srv);
+        release(g_up.tone);
+        g_up.tone_fmt = rd.Format;
+        ok = make_tex(dev, g_up.full_w, g_up.full_h, rd.Format, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                      &g_up.tone, nullptr, &g_up.tone_srv, &g_up.tone_rtv);
+        if (!ok) {
+            // Not tried again every frame: full-size post processing stays off for this device.
+            release(g_up.tone);
+            g_up.up_ok = false;
+            logf("upscaler: full-size tone mapping target not made (format %d)", static_cast<int>(rd.Format));
+        }
+    }
+    D3D11_BUFFER_DESC vd = {};
+    if (ok) view->GetDesc(&vd);
+    if (ok && (!g_up.view_copy || [&] {
+            D3D11_BUFFER_DESC cd;
+            g_up.view_copy->GetDesc(&cd);
+            return cd.ByteWidth != vd.ByteWidth;
+        }())) {
+        release(g_up.view_copy);
+        D3D11_BUFFER_DESC cd = {};
+        cd.ByteWidth = vd.ByteWidth;
+        cd.Usage = D3D11_USAGE_DEFAULT;
+        cd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        ok = vd.ByteWidth >= (kRowViewSize + 1) * 16 && SUCCEEDED(dev->CreateBuffer(&cd, nullptr, &g_up.view_copy));
+    }
+    ID3D11DeviceContext1* ctx1 = nullptr;
+    if (ok) ok = SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&ctx1)));
+    const float fw = static_cast<float>(g_up.full_w), fh = static_cast<float>(g_up.full_h);
+    if (ok) {
+        // The scene colour at output size: DLSS's image plus the render-size passes' changes.
+        CsState cs;
+        cs_save(ctx, cs);
+        set_params(ctx, fw, fh, static_cast<float>(g_up.rw), static_cast<float>(g_up.rh),
+                   1.0f / static_cast<float>(g_up.low_w), 1.0f / static_cast<float>(g_up.low_h));
+        ID3D11ShaderResourceView* in[3] = {g_up.full_srv, scene, g_up.low_srv};
+        ctx->CSSetShader(g_up.resid_cs, nullptr, 0);
+        ctx->CSSetShaderResources(0, 3, in);
+        ctx->CSSetSamplers(0, 1, &g_up.linear);
+        ctx->CSSetConstantBuffers(0, 1, &g_up.params);
+        ctx->CSSetUnorderedAccessViews(0, 1, &g_up.post_uav, nullptr);
+        ctx->Dispatch((g_up.full_w + 7) / 8, (g_up.full_h + 7) / 8, 1);
+        ID3D11UnorderedAccessView* no_uav = nullptr;
+        ID3D11ShaderResourceView* no_srv[3] = {};
+        ctx->CSSetUnorderedAccessViews(0, 1, &no_uav, nullptr);
+        ctx->CSSetShaderResources(0, 3, no_srv);
+        // The view buffer as the game wrote it, with the output size as the view size.
+        ctx->CopyResource(g_up.view_copy, view);
+        alignas(16) const float rows[8] = {0, 0, 0, 0, fw, fh, 1.0f / fw, 1.0f / fh};
+        const D3D11_BOX box = {(kRowViewSize - 1) * 16, 0, 0, (kRowViewSize + 1) * 16, 1, 1};
+        ctx1->UpdateSubresource1(g_up.view_copy, 0, &box, rows, 0, 0, 0);
+        if (g_up.rect_w != g_up.full_w || g_up.rect_h != g_up.full_h) {
+            alignas(16) const float r[16] = {fw, fh, 0, 0, fw, fh, 0, 0, 1.0f / fw, 1.0f / fh, 1.0f / fw, 1.0f / fh,
+                                             0, 0, 0, 0};
+            ctx->UpdateSubresource(g_up.rect, 0, nullptr, r, 0, 0);
+            g_up.rect_w = g_up.full_w, g_up.rect_h = g_up.full_h;
+        }
+        cs_restore(ctx, cs);
+        ctx1->Release();
+        // The game's bindings, then the full-size ones for the repeated draw.
+        Saved& s = g_saved;
+        s = {};
+        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, s.rtv, &s.dsv);
+        s.nvp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        ctx->RSGetViewports(&s.nvp, s.vp);
+        s.nsc = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        ctx->RSGetScissorRects(&s.nsc, s.sc);
+        ctx->VSGetConstantBuffers(2, 1, &s.vs_cb2);
+        ctx->PSGetShaderResources(0, 1, &s.ps_t0);
+        ctx->PSGetConstantBuffers(1, 1, &s.ps_cb1);
+        const D3D11_VIEWPORT vp = {0, 0, fw, fh, 0, 1};
+        const D3D11_RECT sc = {0, 0, static_cast<LONG>(g_up.full_w), static_cast<LONG>(g_up.full_h)};
+        ctx->OMSetRenderTargets(1, &g_up.tone_rtv, nullptr);
+        ctx->RSSetViewports(1, &vp);
+        ctx->RSSetScissorRects(1, &sc);
+        ctx->VSSetConstantBuffers(2, 1, &g_up.rect);
+        ctx->PSSetShaderResources(0, 1, &g_up.post_srv);
+        ctx->PSSetConstantBuffers(1, 1, &g_up.view_copy);
+        g_up.tone_target = tr;
+    }
+    static int s_logged = 0;
+    if (!ok && s_logged < 5) {
+        ++s_logged;
+        logf("upscaler: full-size tone mapping not done (scene %ux%u fmt %u, target %ux%u fmt %u m%u a%u s%u, rt1 %d, view %d, low %ux%u, tone %d, view copy %d)",
+             sd.Width, sd.Height, sd.Format, td.Width, td.Height, td.Format, td.MipLevels, td.ArraySize,
+             td.SampleDesc.Count, rtv[1] != nullptr, view != nullptr, g_up.low_w, g_up.low_h, g_up.tone != nullptr,
+             g_up.view_copy != nullptr);
+    }
+    if (scene) scene->Release();
+    for (ID3D11RenderTargetView* v : rtv)
+        if (v) v->Release();
+    if (view) view->Release();
+    if (sr) sr->Release();
+    if (tr) tr->Release();
+    if (dev) dev->Release();
+    return ok;
+}
+
+void tone_end(ID3D11DeviceContext* ctx) {
+    Saved& s = g_saved;
+    ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, s.rtv, s.dsv);
+    ctx->RSSetViewports(s.nvp, s.vp);
+    ctx->RSSetScissorRects(s.nsc, s.sc);
+    ctx->VSSetConstantBuffers(2, 1, &s.vs_cb2);
+    ctx->PSSetShaderResources(0, 1, &s.ps_t0);
+    ctx->PSSetConstantBuffers(1, 1, &s.ps_cb1);
+    for (ID3D11RenderTargetView* v : s.rtv)
+        if (v) v->Release();
+    for (IUnknown* u : {static_cast<IUnknown*>(s.dsv), static_cast<IUnknown*>(s.vs_cb2),
+                        static_cast<IUnknown*>(s.ps_t0), static_cast<IUnknown*>(s.ps_cb1)})
+        if (u) u->Release();
+    s = {};
+    g_up.tone_frame = g_frame + 1;
+    ++g_up.tones;
+}
+
+// A draw after the full-size tone mapping reading the game's tone mapping
+// target as t1: the device mapping pass, which scales the render-size image
+// to the swap chain. It reads ours instead, with its constants' input size,
+// rectangle and texel size made the output's. Its constants are checked
+// against the render size first: another layout leaves the draw as it is.
+bool devicemap_begin(ID3D11DeviceContext* ctx) {
+    ID3D11ShaderResourceView* t1 = nullptr;
+    ctx->PSGetShaderResources(1, 1, &t1);
+    ID3D11Resource* r = nullptr;
+    if (t1) t1->GetResource(&r);
+    const bool match = r && r == g_up.tone_target;
+    if (r) r->Release();
+    if (t1) t1->Release();
+    if (!match) return false;
+    g_up.tone_frame = 0;  // once per frame
+    ID3D11Buffer* cb0 = nullptr;
+    ctx->PSGetConstantBuffers(0, 1, &cb0);
+    D3D11_BUFFER_DESC bd = {};
+    if (cb0) cb0->GetDesc(&bd);
+    bool ok = cb0 && bd.ByteWidth >= 32 * 16 && bd.ByteWidth <= sizeof g_dm_data;
+    if (ok && g_dm_src != cb0) {
+        // Watched from now on (its UpdateSubresource calls); this frame stays the game's.
+        g_dm_src = cb0;
+        g_dm_src_bytes = bd.ByteWidth;
+        g_dm_written = 0;
+        ok = false;
+    }
+    ok = ok && g_dm_written == g_frame + 1;  // written this frame, after the tone mapping
+    const float* f = reinterpret_cast<const float*>(g_dm_data);
+    const float rw = static_cast<float>(g_up.rw), rh = static_cast<float>(g_up.rh);
+    // Row 0: input texture size and texel size; 30: input rectangle; 31: its size and texel size.
+    ok = ok && f[0] == static_cast<float>(g_up.low_w) && f[1] == static_cast<float>(g_up.low_h) &&
+         f[30 * 4 + 0] == 0 && f[30 * 4 + 1] == 0 && f[30 * 4 + 2] == rw && f[30 * 4 + 3] == rh &&
+         f[31 * 4 + 0] == rw && f[31 * 4 + 1] == rh;
+    ID3D11Device* dev = nullptr;
+    if (ok && (!g_up.dm_copy || g_up.dm_bytes != bd.ByteWidth)) {
+        release(g_up.dm_copy);
+        ctx->GetDevice(&dev);
+        D3D11_BUFFER_DESC cd = {};
+        cd.ByteWidth = bd.ByteWidth;
+        cd.Usage = D3D11_USAGE_DEFAULT;
+        cd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        ok = dev && SUCCEEDED(dev->CreateBuffer(&cd, nullptr, &g_up.dm_copy));
+        g_up.dm_bytes = ok ? bd.ByteWidth : 0;
+    }
+    if (ok) {
+        alignas(16) static float patched[sizeof g_dm_data / 4];
+        memcpy(patched, g_dm_data, bd.ByteWidth);
+        const float fw = static_cast<float>(g_up.full_w), fh = static_cast<float>(g_up.full_h);
+        const float r0[4] = {fw, fh, 1.0f / fw, 1.0f / fh}, r30[4] = {0, 0, fw, fh};
+        memcpy(patched, r0, 16);
+        memcpy(patched + 30 * 4, r30, 16);
+        memcpy(patched + 31 * 4, r0, 16);
+        ctx->UpdateSubresource(g_up.dm_copy, 0, nullptr, patched, 0, 0);
+        Saved& s = g_saved;
+        s = {};
+        ctx->PSGetShaderResources(1, 1, &s.ps_t1);
+        ctx->PSGetConstantBuffers(0, 1, &s.ps_cb0);
+        ctx->PSSetShaderResources(1, 1, &g_up.tone_srv);
+        ctx->PSSetConstantBuffers(0, 1, &g_up.dm_copy);
+        ++g_up.devicemaps;
+    } else {
+        ++g_up.no_devicemap;
+    }
+    if (cb0) cb0->Release();
+    if (dev) dev->Release();
+    return ok;
+}
+
+void devicemap_end(ID3D11DeviceContext* ctx) {
+    Saved& s = g_saved;
+    ctx->PSSetShaderResources(1, 1, &s.ps_t1);
+    ctx->PSSetConstantBuffers(0, 1, &s.ps_cb0);
+    if (s.ps_t1) s.ps_t1->Release();
+    if (s.ps_cb0) s.ps_cb0->Release();
+    s = {};
+}
+
 int g_calls_other = 0;  // draws through the hooks from another context
+
+enum class DrawAction { kPass, kSkip, kTone, kDevicemap };
+
+// What the hook does with this draw: pass it on, skip it (replaced), or
+// repeat it at full size after it (tone mapping), or wrap it (device mapping).
+DrawAction on_draw_action(ID3D11DeviceContext* ctx) {
+    if (!g_active || ctx != g_imm || !config().upscaler) return DrawAction::kPass;
+    if (g_up.tone_frame == g_frame + 1) return DrawAction::kDevicemap;
+    if (g_up.up_frame == g_frame + 1 && g_up.tone_frame != g_frame + 1) {
+        const uint64_t h = ps_hash(g_bound_ps);
+        if (h && is_tone(h)) return DrawAction::kTone;
+    }
+    return DrawAction::kPass;
+}
+
+bool on_draw(ID3D11DeviceContext* ctx);
+
+template <class F>
+void run_draw(ID3D11DeviceContext* c, F&& draw) {
+    if (on_draw(c)) return;
+    const DrawAction a = on_draw_action(c);
+    const bool wrapped = a == DrawAction::kDevicemap && devicemap_begin(c);
+    draw();
+    if (wrapped) devicemap_end(c);
+    if (a == DrawAction::kTone && tone_begin(c)) {
+        draw();
+        tone_end(c);
+    }
+}
 
 // True when the draw was replaced and must not reach the game's device.
 bool on_draw(ID3D11DeviceContext* ctx) {
@@ -539,6 +1052,7 @@ bool on_draw(ID3D11DeviceContext* ctx) {
         }
     } else if (g_capture && g_after) {
         log_after(ctx, h);
+        if (h && is_dump(h)) log_taa(ctx, h, "pass");
     }
     return false;
 }
@@ -557,6 +1071,7 @@ void STDMETHODCALLTYPE hk_DrawIndexedIndirect(ID3D11DeviceContext*, ID3D11Buffer
 void STDMETHODCALLTYPE hk_DrawIndirect(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
 HRESULT STDMETHODCALLTYPE hk_Map(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*);
 void STDMETHODCALLTYPE hk_Unmap(ID3D11DeviceContext*, ID3D11Resource*, UINT);
+void STDMETHODCALLTYPE hk_Update(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
 
 VtHook g_h_ps = {kPsSetShader, reinterpret_cast<void*>(&hk_PsSetShader), 0, {}, {}, nullptr, nullptr, false};
 VtHook g_h_draw_indexed = {kDrawIndexed, reinterpret_cast<void*>(&hk_DrawIndexed), 0, {}, {}, nullptr, nullptr, false};
@@ -567,6 +1082,7 @@ VtHook g_h_draw_indexed_ind = {kDrawIndexedIndirect, reinterpret_cast<void*>(&hk
 VtHook g_h_draw_ind = {kDrawIndirect, reinterpret_cast<void*>(&hk_DrawIndirect), 0, {}, {}, nullptr, nullptr, false};
 VtHook g_h_map = {kMap, reinterpret_cast<void*>(&hk_Map), 0, {}, {}, nullptr, nullptr, false};
 VtHook g_h_unmap = {kUnmap, reinterpret_cast<void*>(&hk_Unmap), 0, {}, {}, nullptr, nullptr, false};
+VtHook g_h_update = {kUpdateSubresource, reinterpret_cast<void*>(&hk_Update), 0, {}, {}, nullptr, nullptr, false};
 
 int g_ps_sets = 0, g_repatches = 0;  // per frame: PSSetShader calls, draw hooks put back there
 bool g_repatch_failed = false;       // this frame: another hook holds the slots, stop trying
@@ -590,35 +1106,31 @@ void STDMETHODCALLTYPE hk_PsSetShader(ID3D11DeviceContext* c, ID3D11PixelShader*
         g_repatch_failed = !ok;
     }
     // Map/Unmap apart: another tool holding them must not stop the draw hooks coming back.
-    if (!g_remap_failed && (vt[kMap] != g_h_map.fn || vt[kUnmap] != g_h_unmap.fn)) {
+    if (!g_remap_failed && (vt[kMap] != g_h_map.fn || vt[kUnmap] != g_h_unmap.fn ||
+                            vt[kUpdateSubresource] != g_h_update.fn)) {
         const bool map_ok = vt_rehook(g_h_map, c);
         const bool unmap_ok = vt_rehook(g_h_unmap, c);
-        g_remap_failed = !(map_ok && unmap_ok);
+        const bool update_ok = vt_rehook(g_h_update, c);
+        g_remap_failed = !(map_ok && unmap_ok && update_ok);
     }
 }
 void STDMETHODCALLTYPE hk_DrawIndexed(ID3D11DeviceContext* c, UINT a, UINT b, INT d) {
-    if (on_draw(c)) return;
-    orig<decltype(&hk_DrawIndexed)>(g_h_draw_indexed, c)(c, a, b, d);
+    run_draw(c, [&] { orig<decltype(&hk_DrawIndexed)>(g_h_draw_indexed, c)(c, a, b, d); });
 }
 void STDMETHODCALLTYPE hk_Draw(ID3D11DeviceContext* c, UINT a, UINT b) {
-    if (on_draw(c)) return;
-    orig<decltype(&hk_Draw)>(g_h_draw, c)(c, a, b);
+    run_draw(c, [&] { orig<decltype(&hk_Draw)>(g_h_draw, c)(c, a, b); });
 }
 void STDMETHODCALLTYPE hk_DrawIndexedInstanced(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, INT e, UINT f) {
-    if (on_draw(c)) return;
-    orig<decltype(&hk_DrawIndexedInstanced)>(g_h_draw_indexed_inst, c)(c, a, b, d, e, f);
+    run_draw(c, [&] { orig<decltype(&hk_DrawIndexedInstanced)>(g_h_draw_indexed_inst, c)(c, a, b, d, e, f); });
 }
 void STDMETHODCALLTYPE hk_DrawInstanced(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, UINT e) {
-    if (on_draw(c)) return;
-    orig<decltype(&hk_DrawInstanced)>(g_h_draw_inst, c)(c, a, b, d, e);
+    run_draw(c, [&] { orig<decltype(&hk_DrawInstanced)>(g_h_draw_inst, c)(c, a, b, d, e); });
 }
 void STDMETHODCALLTYPE hk_DrawIndexedIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) {
-    if (on_draw(c)) return;
-    orig<decltype(&hk_DrawIndexedIndirect)>(g_h_draw_indexed_ind, c)(c, b, o);
+    run_draw(c, [&] { orig<decltype(&hk_DrawIndexedIndirect)>(g_h_draw_indexed_ind, c)(c, b, o); });
 }
 void STDMETHODCALLTYPE hk_DrawIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) {
-    if (on_draw(c)) return;
-    orig<decltype(&hk_DrawIndirect)>(g_h_draw_ind, c)(c, b, o);
+    run_draw(c, [&] { orig<decltype(&hk_DrawIndirect)>(g_h_draw_ind, c)(c, b, o); });
 }
 HRESULT STDMETHODCALLTYPE hk_Map(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type, UINT flags,
                                  D3D11_MAPPED_SUBRESOURCE* out) {
@@ -656,9 +1168,28 @@ void STDMETHODCALLTYPE hk_Unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT 
             }
     orig<decltype(&hk_Unmap)>(g_h_unmap, c)(c, r, sub);
 }
+void STDMETHODCALLTYPE hk_Update(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, const D3D11_BOX* box,
+                                 const void* data, UINT row, UINT depth) {
+    // The device mapping pass's constants, kept as the game writes them (whole-buffer updates only).
+    if (c == g_imm && r == g_dm_src && g_dm_src && sub == 0 && !box && data && g_up.tone_frame == g_frame + 1) {
+        // Its address could belong to a new buffer by now: the size must still match.
+        D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+        r->GetType(&dim);
+        D3D11_BUFFER_DESC bd = {};
+        if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) static_cast<ID3D11Buffer*>(r)->GetDesc(&bd);
+        if (bd.ByteWidth != g_dm_src_bytes) {
+            g_dm_src = nullptr;
+            g_dm_written = 0;
+        } else {
+            memcpy(g_dm_data, data, g_dm_src_bytes);
+            g_dm_written = g_frame + 1;
+        }
+    }
+    orig<decltype(&hk_Update)>(g_h_update, c)(c, r, sub, box, data, row, depth);
+}
 
 VtHook* const kHooks[] = {&g_h_ps, &g_h_draw_indexed, &g_h_draw, &g_h_draw_indexed_inst, &g_h_draw_inst,
-                          &g_h_draw_indexed_ind, &g_h_draw_ind, &g_h_map, &g_h_unmap};
+                          &g_h_draw_indexed_ind, &g_h_draw_ind, &g_h_map, &g_h_unmap, &g_h_update};
 
 // The chain's immediate context (no reference kept: the device holds it).
 ID3D11DeviceContext* chain_context(IDXGISwapChain* chain) {
@@ -685,22 +1216,29 @@ bool setup(ID3D11DeviceContext* ctx) {
     return ok;
 }
 
-void parse_hashes() {
-    const char* s = config().taa_ps;
-    while (*s && g_ntaa < kMaxTaa) {
+int parse_list(const char* s, uint64_t* out) {
+    int n = 0;
+    while (*s && n < kMaxTaa) {
         char* end = nullptr;
         const unsigned long long v = _strtoui64(s, &end, 16);
         if (end == s) {
             ++s;
             continue;
         }
-        if (v) g_taa[g_ntaa++] = v;
+        if (v) out[n++] = v;
         s = end;
     }
+    return n;
+}
+
+void parse_hashes() {
+    g_ntaa = parse_list(config().taa_ps, g_taa);
+    g_ndump = parse_list(config().taa_probe_dump, g_dump);
+    g_ntone = parse_list(config().upscaler_tonemap_ps, g_tone);
 }
 }  // namespace
 
-void taa_on_pixel_shader(ID3D11PixelShader* ps, uint64_t hash) {
+void taa_on_shader(const void* ps, uint64_t hash) {
     if (!(config().taa_probe || config().upscaler) || !ps) return;
     static std::atomic<PsEntry*> s_table{nullptr};
     PsEntry* t = s_table.load(std::memory_order_acquire);
@@ -747,6 +1285,10 @@ void taa_present(IDXGISwapChain* chain) {
         logf("taa probe: presents from another device, hooking its context");
         setup(ctx);
     }
+    if (config().upscaler) {
+        DXGI_SWAP_CHAIN_DESC sd;
+        if (SUCCEEDED(chain->GetDesc(&sd))) g_out_w = sd.BufferDesc.Width, g_out_h = sd.BufferDesc.Height;
+    }
     if (config().upscaler && !g_up.tried) {
         // The shader compile and the DLSS start (hundreds of ms) at a Present, not in a TAA draw.
         ID3D11Device* dev = nullptr;
@@ -775,9 +1317,10 @@ void taa_present(IDXGISwapChain* chain) {
              base ? base + 1 : name);
     }
     if (config().upscaler && g_frame % 600 == 0 && (g_up.replaced || g_up.skipped)) {
-        logf("upscaler: last 600 frames, %d TAA passes upscaled, %d left to the game (%d without this frame's jitter), %d camera cuts",
-             g_up.replaced, g_up.skipped, g_up.no_jitter, g_up.cuts);
+        logf("upscaler: last 600 frames, %d TAA passes upscaled, %d left to the game (%d without this frame's jitter), %d camera cuts; %d full-size tone mappings, %d device mappings (%d not)",
+             g_up.replaced, g_up.skipped, g_up.no_jitter, g_up.cuts, g_up.tones, g_up.devicemaps, g_up.no_devicemap);
         g_up.replaced = g_up.skipped = g_up.no_jitter = g_up.cuts = 0;
+        g_up.tones = g_up.devicemaps = g_up.no_devicemap = 0;
     }
     g_calls_other = g_ps_sets = g_repatches = 0;
     g_repatch_failed = g_remap_failed = false;
