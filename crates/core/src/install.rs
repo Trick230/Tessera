@@ -625,6 +625,8 @@ fn ue_wanted(dir: &Path, vram_mb: u32, upscaler_ready: bool) -> Vec<(&'static st
     // upscaler running, a lower scale would only blur the game.
     if s.upscaler == UPSCALER_DLSS && upscaler_ready && s.upscale_pct < 100 {
         wanted.push(("r.ScreenPercentage", s.upscale_pct as f64));
+        // DLSS wants ~8 x (output / render)^2 jitter phases (18 at 67%, 32 at 50%); Unreal's default is 8.
+        wanted.push(("r.TemporalAASamples", if s.upscale_pct > 50 { 16.0 } else { 32.0 }));
     }
     let text = fs::read_to_string(dir.join(INI)).unwrap_or_default();
     for (key, vars) in crate::uecvars::VARIANTS {

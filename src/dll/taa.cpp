@@ -353,14 +353,14 @@ Texture2D<float4> Post : register(t1);
 Texture2D<float4> Low : register(t2);
 SamplerState Linear : register(s0);
 RWTexture2D<float4> Out : register(u0);
-cbuffer P : register(b0) { float4 S; float4 T; };  // S: output size, render size; T.xy: 1 / low texture size
+cbuffer P : register(b0) { float4 S; float4 T; };  // S: output size, render size; T.xy: 1 / low texture size, T.z: 1 = no residual (diagnostics)
 [numthreads(8, 8, 1)]
 void main(uint2 id : SV_DispatchThreadID) {
     if (id.x >= (uint)S.x || id.y >= (uint)S.y) return;
     float2 p = clamp((id + 0.5) / S.xy * S.zw, 0.5, S.zw - 0.5);
     float3 d = Post.SampleLevel(Linear, p * T.xy, 0).rgb - Low.SampleLevel(Linear, p * T.xy, 0).rgb;
     float4 f = Full[id];
-    Out[id] = float4(max(f.rgb + d, 0), f.a);
+    Out[id] = float4(max(f.rgb + d * (1 - T.z), 0), f.a);
 }
 )";
 
@@ -403,6 +403,9 @@ struct Upscale {
     uint64_t up_frame, tone_frame;
     UINT rw, rh;                     // this frame's render size
     const void* tone_target;         // the game's tone mapping target (compared only)
+    const void* taa_target;          // the game's TAA target this frame (compared only)
+    const void* taa_color;           // the TAA pass's colour input this frame (compared only)
+    bool tone_logged;                // the first full-size tone mapping's inputs logged
     int tones, devicemaps, no_devicemap;  // per 600 frames
 };
 Upscale g_up;
@@ -590,8 +593,8 @@ bool upscale_up_targets(ID3D11Device* dev, UINT low_w, UINT low_h, UINT out_w, U
     return ok;
 }
 
-void set_params(ID3D11DeviceContext* ctx, float a, float b, float c, float d, float e, float f) {
-    const float p[8] = {a, b, c, d, e, f, 0, 0};
+void set_params(ID3D11DeviceContext* ctx, float a, float b, float c, float d, float e, float f, float g = 0) {
+    const float p[8] = {a, b, c, d, e, f, g, 0};
     ctx->UpdateSubresource(g_up.params, 0, nullptr, p, 0, 0);
 }
 
@@ -732,6 +735,8 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
             ctx->CSSetUnorderedAccessViews(0, 1, &no_uav, nullptr);
             ctx->CSSetShaderResources(0, 1, no_srv);
             ctx->CopyResource(target, g_up.low);
+            g_up.taa_target = target;
+            g_up.taa_color = color;
             g_up.up_frame = g_frame + 1;
             g_up.rw = rw, g_up.rh = rh;
         } else if (ok) {
@@ -829,11 +834,20 @@ bool tone_begin(ID3D11DeviceContext* ctx) {
     if (ok) ok = SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&ctx1)));
     const float fw = static_cast<float>(g_up.full_w), fh = static_cast<float>(g_up.full_h);
     if (ok) {
+        if (!g_up.tone_logged) {
+            // What the game's passes after TAA handed the tone mapping: its own copy of our image
+            // (motion blur's output, or the TAA target itself), never the TAA pass's raw input.
+            g_up.tone_logged = true;
+            logf("upscaler: tone mapping reads %s (%ux%u fmt %u), debug %d",
+                 sr == g_up.taa_target ? "the TAA target" : sr == g_up.taa_color ? "the TAA pass's INPUT" : "another texture",
+                 sd.Width, sd.Height, static_cast<unsigned>(sd.Format), config().upscaler_debug);
+        }
         // The scene colour at output size: DLSS's image plus the render-size passes' changes.
         CsState cs;
         cs_save(ctx, cs);
         set_params(ctx, fw, fh, static_cast<float>(g_up.rw), static_cast<float>(g_up.rh),
-                   1.0f / static_cast<float>(g_up.low_w), 1.0f / static_cast<float>(g_up.low_h));
+                   1.0f / static_cast<float>(g_up.low_w), 1.0f / static_cast<float>(g_up.low_h),
+                   config().upscaler_debug == 1 ? 1.0f : 0.0f);
         ID3D11ShaderResourceView* in[3] = {g_up.full_srv, scene, g_up.low_srv};
         ctx->CSSetShader(g_up.resid_cs, nullptr, 0);
         ctx->CSSetShaderResources(0, 3, in);

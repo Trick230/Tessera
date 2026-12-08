@@ -111,6 +111,7 @@ BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
     c.upscaler = get(L"upscaler", 0) == 1 ? 1 : 0;
     c.upscaler_scale = clamp_int(get(L"upscaler_scale", 100), 25, 100);
     c.upscaler_preset = clamp_int(get(L"upscaler_preset", 0), 0, 26);
+    c.upscaler_debug = clamp_int(get(L"upscaler_debug", 0), 0, 1);
     {
         wchar_t ps[256];
         GetPrivateProfileStringW(L"tessera", L"taa_ps", L"", ps, 256, ini);
