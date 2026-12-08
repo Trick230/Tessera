@@ -259,6 +259,51 @@ DWORD WINAPI burst_main(void* p) {
     a->ms = now_ms() - t;
     return 0;
 }
+
+// FF7R's 66.7 ms area-change frame (DXVK, 2026-12-08): 9434 dynamic buffers, 6562 of them
+// 512-byte constant buffers and most of the rest small vertex buffers with an SRV, all with
+// initial data. Creating them vs refilling already existing ones (Map WRITE_DISCARD + copy, what
+// recycling released buffers would cost instead).
+int dynamic_burst(ID3D11Device* dev, int count) {
+    ComPtr<ID3D11DeviceContext> ctx;
+    dev->GetImmediateContext(&ctx);
+    std::vector<ComPtr<ID3D11Buffer>> bufs;
+    bufs.reserve(count);
+    auto desc = [](int i) {
+        D3D11_BUFFER_DESC bd = {};
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        const bool vb = i % 3 == 2;  // ~1 in 3 is a vertex buffer read through an SRV
+        bd.ByteWidth = vb ? 4608 : 512;
+        bd.BindFlags = vb ? D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE : D3D11_BIND_CONSTANT_BUFFER;
+        if (vb) bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+        return bd;
+    };
+    D3D11_SUBRESOURCE_DATA init = {g_burst_data.data(), 0, 0};
+    double t = now_ms();
+    for (int i = 0; i < count; ++i) {
+        const D3D11_BUFFER_DESC bd = desc(i);
+        ComPtr<ID3D11Buffer> b;
+        if (FAILED(dev->CreateBuffer(&bd, &init, &b))) return std::printf("FAIL dynamic burst: create %d\n", i), 1;
+        bufs.push_back(b);
+    }
+    const double create_ms = now_ms() - t;
+    ctx->Flush();
+    t = now_ms();
+    for (int i = 0; i < count; ++i) {
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (FAILED(ctx->Map(bufs[i].Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return std::puts("FAIL dynamic burst: map"), 1;
+        std::memcpy(m.pData, g_burst_data.data(), desc(i).ByteWidth);
+        ctx->Unmap(bufs[i].Get(), 0);
+    }
+    const double refill_ms = now_ms() - t;
+    t = now_ms();
+    bufs.clear();
+    const double release_ms = now_ms() - t;
+    std::printf("dynamic burst: %d creates %.1f ms (%.2f us each), refill instead %.1f ms (%.2f us each), release %.1f ms\n",
+                count, create_ms, create_ms * 1000 / count, refill_ms, refill_ms * 1000 / count, release_ms);
+    return 0;
+}
 }  // namespace
 
 int create_burst_probe(int count) {
@@ -267,6 +312,8 @@ int create_burst_probe(int count) {
                                  nullptr, nullptr)))
         return std::puts("FAIL create-burst: device"), 1;
     g_burst_data.assign(512 * 512, 0x5a);  // >= the largest init (512^2 BC7 top mip, 60 KB buffer)
+    for (int round = 0; round < 3; ++round)
+        if (dynamic_burst(dev.Get(), 9434)) return 1;
     const double mb = count * (75.0 / 1024) + count / 8 * 0.33;
     for (int threads : {1, 4}) {
         BurstArgs a[4];
