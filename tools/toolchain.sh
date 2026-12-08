@@ -14,6 +14,8 @@ accept=0
 [ "${1:-}" = "--accept-license" ] && accept=1
 
 llvm=23.1.6; cmakeV=4.5.1; ninjaV=1.13.2; xwinV=0.10.0; rustupV=1.29.3
+# DXVK gplasync (zlib license, third_party/dxvk): bundled with the app for its per-game DXVK option.
+dxvkV=3.1.1-1; shaDxvk=11b888a49e9f8724a950d19bfef2f5866f91f86a9fb1b31ce0160411271af115
 # MSVC CRT and Windows SDK versions xwin fetches (otherwise the newest in the manifest).
 crtV=14.44.17.14; sdkV=10.0.26100
 # Pinned downloads (SHA-256 from the release digests).
@@ -92,6 +94,20 @@ if [ ! -d "$tc/xwin/sdk/include" ]; then
         if [ -L "$l" ] && [ "$(readlink -f "$l")" = "$(readlink -f "$(dirname "$l")")" ]; then rm "$l"; fi
     done
     rm -rf "$dl/xwin-cache"
+fi
+
+# DXVK: d3d11.dll and dxgi.dll of each architecture (x64, x32), with the version in a file.
+if [ "$(cat "$tc/dxvk/VERSION" 2>/dev/null)" != "$dxvkV" ]; then
+    f=$(fetch dxvk "https://gitlab.com/Ph42oN/dxvk-gplasync/-/raw/main/releases/dxvk-gplasync-v$dxvkV.tar.gz" $shaDxvk)
+    rm -rf "$dl/dxvk-out" "$tc/dxvk"
+    mkdir -p "$dl/dxvk-out"
+    tar -xzf "$f" -C "$dl/dxvk-out"
+    for a in x64 x32; do
+        mkdir -p "$tc/dxvk/$a"
+        mv "$dl/dxvk-out/dxvk-gplasync-v$dxvkV/$a/d3d11.dll" "$dl/dxvk-out/dxvk-gplasync-v$dxvkV/$a/dxgi.dll" "$tc/dxvk/$a/"
+    done
+    echo "$dxvkV" > "$tc/dxvk/VERSION"
+    rm -rf "$dl/dxvk-out"
 fi
 
 # Rust: rustup and cargo homes inside the folder. rust-toolchain.toml names the Windows host

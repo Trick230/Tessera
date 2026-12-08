@@ -349,7 +349,7 @@ fn trace_view(info: &mut SessionInfo, t: &session::FrameTrace) {
 /// seen in it (MB, 0 if unknown) and the cap its working set suggests (M11),
 /// for the budget cap choices, and the shaders
 /// it created and how many of those were new (not stored yet).
-fn session_info(exe: &Path) -> (SessionInfo, (u32, Option<u32>), Option<(u64, u64)>) {
+fn session_info(exe: &Path) -> (SessionInfo, (u32, Option<u32>, u32), Option<(u64, u64)>) {
     let s = |v: String| SharedString::from(v);
     let mut info = SessionInfo {
         safe_mode: session::safe_mode_active(exe),
@@ -358,7 +358,7 @@ fn session_info(exe: &Path) -> (SessionInfo, (u32, Option<u32>), Option<(u64, u6
     };
     let Some(path) = session::latest(exe) else {
         info.shaders = s(shader_text(exe, None));
-        return (info, (0, None), None);
+        return (info, (0, None, 0), None);
     };
     info.present = true;
     let sum = match session::summarize_file(&path) {
@@ -367,7 +367,7 @@ fn session_info(exe: &Path) -> (SessionInfo, (u32, Option<u32>), Option<(u64, u6
             info.when = s(session_when(&path));
             info.note = s(format!("Could not read {}: {e}", path.display()));
             info.shaders = s(shader_text(exe, None));
-            return (info, (0, None), None);
+            return (info, (0, None, 0), None);
         }
     };
     info.clean = sum.clean;
@@ -527,7 +527,7 @@ fn session_info(exe: &Path) -> (SessionInfo, (u32, Option<u32>), Option<(u64, u6
     }
     info.note = s(notes.join("; "));
     let run = (sum.shaders > 0).then_some((sum.shaders, sum.shaders_new));
-    (info, (sum.vram_budget_mb, session::suggested_vram_cap_mb(&sum)), run)
+    (info, (sum.vram_budget_mb, session::suggested_vram_cap_mb(&sum), sum.vram_peak_mb), run)
 }
 
 /// The Shaders tab: what the driver already compiled, how much of what the
@@ -810,7 +810,7 @@ static SETTINGS: Mutex<Option<SettingsLists>> = Mutex::new(None);
 fn game_settings(
     dir: &Path,
     ue_exe: Option<PathBuf>,
-    (budget_mb, suggest_mb): (u32, Option<u32>),
+    (budget_mb, suggest_mb, peak_mb): (u32, Option<u32>, u32),
     facts: advanced::Facts,
     d3d11: bool,
 ) -> (GameSettings, SettingsLists) {
@@ -853,6 +853,21 @@ fn game_settings(
     } else {
         "Makes the game free memory sooner. Play once to see how much it gets.".to_string()
     };
+    let dxvk = install::dxvk_installed(dir);
+    let blocked = install::dxvk_blocked(dir);
+    let mut dxvk_help = String::from(
+        "Runs the game's D3D11 on Vulkan with the bundled DXVK (asynchronous shader compilation), with Tessera \
+         pacing each frame to the display. Uses more VRAM than D3D11. Change it with the game closed.",
+    );
+    if let Some(why) = blocked.filter(|_| !dxvk) {
+        dxvk_help = format!("{dxvk_help} {why}");
+    } else if budget_mb > 0 && peak_mb * 100 > budget_mb * 85 {
+        dxvk_help = format!(
+            "{dxvk_help} Last session used {} of the {} this game gets: with DXVK it may run out of VRAM and stutter.",
+            gb(peak_mb),
+            gb(budget_mb)
+        );
+    }
     let gs = GameSettings {
         present: true,
         process: cur.process,
@@ -862,6 +877,9 @@ fn game_settings(
         rt_recycle: cur.rt_recycle,
         ue_streaming: cur.ue_streaming,
         d3d11,
+        dxvk,
+        dxvk_enabled: d3d11 && (dxvk || blocked.is_none()),
+        dxvk_help: dxvk_help.into(),
         fps_options: labels(&fps, "Off", &|x| {
             if x == install::FPS_AUTO { "Auto (below refresh)".into() } else { format!("{} fps", install::format_fps(x)) }
         }),
@@ -885,7 +903,8 @@ struct NativePrecompileView {
 #[derive(Default)]
 struct GameView {
     session: SessionInfo,
-    budget: (u32, Option<u32>),
+    /// Last session: VRAM budget, suggested cap, peak use (MB).
+    budget: (u32, Option<u32>, u32),
     run: Option<(u64, u64)>,
     facts: Option<advanced::Facts>,
     shader_checks: Option<[ShaderCheck; 4]>,
@@ -1184,6 +1203,18 @@ fn payload_path(architecture: Architecture, proxy: &str) -> PathBuf {
         install::PROXY_VULKAN => if x86 { PAYLOAD_VULKAN_X86 } else { PAYLOAD_VULKAN },
         _ => if x86 { PAYLOAD_D3D11_X86 } else { PAYLOAD_D3D11 },
     })
+}
+
+/// The bundled DXVK and the Vulkan layer for a game of `architecture`.
+fn dxvk_files(architecture: Architecture) -> install::DxvkFiles {
+    let x86 = architecture == Architecture::X86;
+    let dxvk = app_dir().join("dxvk").join(if x86 { "x32" } else { "x64" });
+    install::DxvkFiles {
+        d3d11: dxvk.join("d3d11.dll"),
+        dxgi: dxvk.join("dxgi.dll"),
+        vklayer: app_dir().join(if x86 { "tessera_vklayer_x86.dll" } else { install::VKLAYER }),
+        vklayer_json: app_dir().join(install::VKLAYER_JSON),
+    }
 }
 
 /// S1 + S5: finds shader bytecode in the install files (again only when the
@@ -1533,10 +1564,33 @@ fn update_installed_layers(games: &[GameInfo]) -> usize {
         let (Some(dir), Some(architecture)) = (g.exe_dir(), g.scan.architecture) else { return false };
         let Some(proxy) = install::installed_proxy(dir) else { return false };
         let payload = payload_path(architecture, &proxy);
-        install::layer_outdated(dir, &payload)
-            && !g.exe.as_deref().is_some_and(tessera_core::warm::is_running)
-            && install::install(dir, &payload, &proxy).is_ok()
+        if g.exe.as_deref().is_some_and(tessera_core::warm::is_running) {
+            return false;
+        }
+        let layer = install::layer_outdated(dir, &payload) && install::install(dir, &payload, &proxy).is_ok();
+        let files = dxvk_files(architecture);
+        let dxvk = install::dxvk_outdated(dir, &files) && install::install_dxvk(dir, &files).is_ok();
+        layer || dxvk
     }).count()
+}
+
+/// Puts the bundled DXVK and the Vulkan layer in the selected game, or takes them out.
+fn dxvk_action(ui: &MainWindow, state: &Shared, view_idx: i32, on: bool) {
+    let mut st = state.lock().unwrap();
+    let Some(&gi) = st.view.get(view_idx as usize) else { return };
+    let g = &st.games[gi];
+    let (Some(dir), Some(architecture)) = (g.exe_dir().map(Path::to_path_buf), g.scan.architecture) else { return };
+    let msg = if g.exe.as_deref().is_some_and(tessera_core::warm::is_running) {
+        "Close the game first: DXVK is installed or removed only while it is not running".to_string()
+    } else {
+        match if on { install::install_dxvk(&dir, &dxvk_files(architecture)) } else { install::uninstall_dxvk(&dir) } {
+            Ok(()) if on => "DXVK installed: the game runs on Vulkan the next time it starts".to_string(),
+            Ok(()) => "DXVK removed: the game runs on D3D11 again".to_string(),
+            Err(e) => format!("Error: {e}"),
+        }
+    };
+    request_view(ui, state, &mut st, view_idx, true); // the toggle shows what is on disk
+    ui.set_status_text(msg.into());
 }
 
 /// Runs install/uninstall on the selected game and refreshes its row.
@@ -1836,6 +1890,10 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let (w, s) = (ui.as_weak(), state.clone());
         ui.on_uninstall(move |i| layer_action(&w.unwrap(), &s, i, false, ""));
+    }
+    {
+        let (w, s) = (ui.as_weak(), state.clone());
+        ui.on_dxvk_changed(move |i, on| dxvk_action(&w.unwrap(), &s, i, on));
     }
     {
         let (w, s) = (ui.as_weak(), state.clone());

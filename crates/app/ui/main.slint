@@ -147,6 +147,10 @@ export struct GameSettings {
     ue-streaming: bool,
     // The D3D11 layer: memory, presentation and texture options apply (not on dxgi.dll or vulkan-1.dll).
     d3d11: bool,
+    // Bundled DXVK + Tessera's Vulkan layer in the game folder; `dxvk-enabled`: it can be switched now.
+    dxvk: bool,
+    dxvk-enabled: bool,
+    dxvk-help: string,
     fps-options: [string],
     fps-index: int,
     vram-options: [string],
@@ -342,6 +346,8 @@ component Btn inherits Rectangle {
 component Toggle inherits Rectangle {
     in-out property <bool> checked;
     in property <bool> enabled: true;
+    // Controlled: a click only asks (toggled); `checked` stays bound to what the app reports.
+    in property <bool> controlled: false;
     callback toggled;
     width: 42px;
     height: 22px;
@@ -370,7 +376,9 @@ component Toggle inherits Rectangle {
     ta := TouchArea {
         enabled: root.enabled;
         clicked => {
-            root.checked = !root.checked;
+            if !root.controlled {
+                root.checked = !root.checked;
+            }
             root.toggled();
         }
     }
@@ -995,6 +1003,7 @@ component Detail inherits Rectangle {
     callback settings-changed(bool, bool, bool, bool, bool, int, int);
     callback advanced-changed(string, int);
     callback layer-api-changed(string);
+    callback dxvk-changed(bool);
     callback prepare-quality();
     callback driver-limit-changed(int);
     // Header actions: the API to prepare shaders for, install, prepare, uninstall.
@@ -1488,6 +1497,16 @@ component Detail inherits Rectangle {
                             toggled => { root.settings-changed(root.settings.process, root.settings.residency, root.settings.flip-model, recycle.checked, root.settings.ue-streaming, fps.current-index, root.settings.vram-index); }
                         }
                     }
+                    if root.settings.d3d11: PropRow {
+                        label: "DXVK";
+                        help: root.settings.dxvk-help;
+                        Toggle {
+                            checked: root.settings.dxvk;
+                            controlled: true;  // a refused change (game running) leaves the switch as the folder is
+                            enabled: root.settings.dxvk-enabled && !root.busy;
+                            toggled => { root.dxvk-changed(!root.settings.dxvk); }
+                        }
+                    }
                     if root.game.unreal && root.settings.d3d11: PropRow {
                         label: "Unreal texture streaming";
                         help: "Unreal Engine games. Sets the engine's streaming pool to fit this card and streams fewer textures per frame, as players do by hand. Experimental.";
@@ -1702,6 +1721,7 @@ export component MainWindow inherits Window {
     callback filter-changed(string);
     callback install(int, string);
     callback uninstall(int);
+    callback dxvk-changed(int, bool);
     callback open-folder(int);
     callback settings-changed(int, bool, bool, bool, bool, bool, int, int);
     callback advanced-changed(int, string, int);
@@ -1882,6 +1902,7 @@ export component MainWindow inherits Window {
                     settings-changed(p, r, fl, rc, u, f, v) => { root.settings-changed(root.selected, p, r, fl, rc, u, f, v); }
                     advanced-changed(key, value) => { root.advanced-changed(root.selected, key, value); }
                     layer-api-changed(api) => { root.layer-api-changed(root.selected, api); }
+                    dxvk-changed(on) => { root.dxvk-changed(root.selected, on); }
                     prepare-quality => { root.prepare-quality(root.selected); }
                     driver-limit-changed(index) => { root.driver-limit-changed(root.selected, index); }
                 }

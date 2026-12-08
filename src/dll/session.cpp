@@ -437,6 +437,14 @@ void session_enable_vk_layer() {
     if (GetFileAttributesW(json) == INVALID_FILE_ATTRIBUTES) return;
     g_vk_layer_env = env_append(L"VK_ADD_LAYER_PATH", dir, true) &&
                      env_append(L"VK_INSTANCE_LAYERS", L"VK_LAYER_TESSERA_limiter", false);
+    // DXVK reads dxvk.conf and writes its logs in the working directory, which a
+    // launcher may set elsewhere: its config from beside the game, no log files
+    // in the game folder (uninstall leaves nothing). Variables already set stay.
+    wchar_t conf[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"DXVK_CONFIG_FILE", nullptr, 0) &&
+        _snwprintf_s(conf, _TRUNCATE, L"%s\\dxvk.conf", dir) >= 0 && GetFileAttributesW(conf) != INVALID_FILE_ATTRIBUTES)
+        SetEnvironmentVariableW(L"DXVK_CONFIG_FILE", conf);
+    if (!GetEnvironmentVariableW(L"DXVK_LOG_PATH", nullptr, 0)) SetEnvironmentVariableW(L"DXVK_LOG_PATH", L"none");
 }
 
 bool session_data_path(const wchar_t* sub, const wchar_t* ext, wchar_t* out) {

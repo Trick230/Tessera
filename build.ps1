@@ -63,6 +63,12 @@ try {
     Copy-Item "$x86Dir\src\dll\tessera_vulkan.dll" "$out\tessera_vulkan_x86.dll" -Force
     Copy-Item "$x86Dir\src\dll\tessera_vklayer.dll" "$out\tessera_vklayer_x86.dll" -Force
     Copy-Item "$x86Dir\src\warm\tessera_warm.exe" "$out\tessera_warm_x86.exe" -Force
+    # The bundled DXVK for the app's per-game option, with its license.
+    foreach ($a in "x64", "x32") {
+        New-Item -ItemType Directory -Force "$out\dxvk\$a" | Out-Null
+        Copy-Item "$tc\dxvk\$a\d3d11.dll", "$tc\dxvk\$a\dxgi.dll" "$out\dxvk\$a" -Force
+    }
+    Copy-Item "$root\third_party\dxvk\LICENSE", "$root\third_party\dxvk\README.md" "$out\dxvk" -Force
     if ($Quality) {
         $q = "$buildRoot\quality"
         Build-Native $q x64 "quality" @("tessera_texcomp", "tessera_test_feedback") "-DTESSERA_BUILD_QUALITY=ON"
