@@ -157,6 +157,12 @@ export struct GameSettings {
     flip-model: bool,
     rt-recycle: bool,
     ue-streaming: bool,
+    // Q2: an upscaler in place of Unreal 4's TAA (64-bit Unreal games): which (0 off, DLSS, FSR, XeSS),
+    // its mode (install::UPSCALE_PCT) and, for DLSS, the model preset (UPSCALER_PRESETS in main.rs).
+    upscale-available: bool,
+    upscaler-index: int,
+    upscale-index: int,
+    upscaler-preset-index: int,
     // The D3D11 layer: memory, presentation and texture options apply (not on dxgi.dll or vulkan-1.dll).
     d3d11: bool,
     // Bundled DXVK + Tessera's Vulkan layer in the game folder; `dxvk-enabled`: it can be switched now.
@@ -1050,6 +1056,7 @@ component Detail inherits Rectangle {
     callback driver-limit-changed(int);
     callback upscalers-changed(bool);
     callback dlss-preset-changed(int);
+    callback upscaler-changed(int, int, int);
     // Header actions: the API to prepare shaders for, install, prepare, uninstall.
     in property <[string]> shader-apis;
     in-out property <int> shader-api-index;
@@ -1569,6 +1576,36 @@ component Detail inherits Rectangle {
                             toggled => { root.settings-changed(root.settings.process, root.settings.residency, root.settings.flip-model, root.settings.rt-recycle, ue.checked, fps.current-index, root.settings.vram-index); }
                         }
                     }
+                    if root.game.unreal && root.settings.d3d11 && root.settings.upscale-available: PropRow {
+                        label: "Upscaler in place of TAA";
+                        help: "Unreal Engine 4 games. Replaces the engine's TAA with an upscaler. DLSS needs an NVIDIA card; FSR and XeSS are not in the layer yet (the game keeps its TAA). Needs the game's shaders scanned. Experimental.";
+                        Stepper {
+                            width: 170px;
+                            model: ["Off", "DLSS", "FSR", "XeSS"];
+                            current-index: root.settings.upscaler-index;
+                            selected => { root.upscaler-changed(self.current-index, root.settings.upscale-index, root.settings.upscaler-preset-index); }
+                        }
+                    }
+                    if root.game.unreal && root.settings.d3d11 && root.settings.upscale-available && root.settings.upscaler-index > 0: PropRow {
+                        label: "Upscaler mode";
+                        help: "Render resolution brought back to the screen's: Native 100% (anti-aliasing only), Quality 67%, Balanced 58%, Performance 50%.";
+                        Stepper {
+                            width: 170px;
+                            model: ["Native", "Quality", "Balanced", "Performance"];
+                            current-index: root.settings.upscale-index;
+                            selected => { root.upscaler-changed(root.settings.upscaler-index, self.current-index, root.settings.upscaler-preset-index); }
+                        }
+                    }
+                    if root.game.unreal && root.settings.d3d11 && root.settings.upscale-available && root.settings.upscaler-index == 1: PropRow {
+                        label: "DLSS preset";
+                        help: "The DLSS model: Default lets the driver choose; K and J are the transformer models for quality and balanced, L and M for performance.";
+                        Stepper {
+                            width: 170px;
+                            model: ["Default", "Preset J", "Preset K", "Preset L", "Preset M"];
+                            current-index: root.settings.upscaler-preset-index;
+                            selected => { root.upscaler-changed(root.settings.upscaler-index, root.settings.upscale-index, self.current-index); }
+                        }
+                    }
                         }
                         if root.show-advanced && root.settings.d3d11: Group {
                             title: "Diagnostics";
@@ -1802,6 +1839,7 @@ export component MainWindow inherits Window {
     callback driver-limit-changed(int, int);
     callback upscalers-changed(int, bool);
     callback dlss-preset-changed(int, int);
+    callback upscaler-changed(int, int, int, int);
 
     property <length> row-h: 40px;
     property <bool> has-sel: root.selected >= 0 && root.selected < root.games.length;
@@ -1982,6 +2020,7 @@ export component MainWindow inherits Window {
                     driver-limit-changed(index) => { root.driver-limit-changed(root.selected, index); }
                     upscalers-changed(on) => { root.upscalers-changed(root.selected, on); }
                     dlss-preset-changed(index) => { root.dlss-preset-changed(root.selected, index); }
+                    upscaler-changed(kind, mode, preset) => { root.upscaler-changed(root.selected, kind, mode, preset); }
                 }
                 if !root.has-sel: VerticalLayout {
                     vertical-stretch: 1;

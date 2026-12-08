@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <d3d11_3.h>
 #include <intrin.h>
+#include <math.h>
 
 #include "config.h"
 #include "dedup.h"
@@ -35,6 +36,7 @@ namespace {
 constexpr int kDevCreateBuffer = 3;
 constexpr int kDevCreateTexture2D = 5;
 constexpr int kDevCreateSRV = 7;
+constexpr int kDevCreateSamplerState = 23;
 constexpr int kDevCreateDeferredContext = 27;
 constexpr int kDev1CreateDeferredContext1 = 44;
 constexpr int kDev2CreateDeferredContext2 = 51;
@@ -152,6 +154,15 @@ HRESULT STDMETHODCALLTYPE hk_ResizeBuffers(IDXGISwapChain*, UINT, UINT, UINT, DX
 VtHook g_create_buffer = {kDevCreateBuffer, reinterpret_cast<void*>(&hk_CreateBuffer)};
 VtHook g_create_tex2d = {kDevCreateTexture2D, reinterpret_cast<void*>(&hk_CreateTexture2D)};
 VtHook g_create_srv = {kDevCreateSRV, reinterpret_cast<void*>(&hk_CreateSRV)};
+
+// Q2: when the upscaler renders below the output size, the game's mipmapped texture
+// samplers get a negative LOD bias of log2(render / output), so textures keep the
+// output size's sharpness (what the upscaler expects). Comparison, min/max and
+// point-mip samplers, those without mips (MaxLOD 0) and other modules' stay as asked.
+HRESULT STDMETHODCALLTYPE hk_CreateSampler(ID3D11Device*, const D3D11_SAMPLER_DESC*, ID3D11SamplerState**);
+VtHook g_create_sampler = {kDevCreateSamplerState, reinterpret_cast<void*>(&hk_CreateSampler)};
+float g_lod_bias = 0.0f;
+std::atomic<uint32_t> g_biased{0};
 HRESULT STDMETHODCALLTYPE hk_CreateDeferred(ID3D11Device*, UINT, ID3D11DeviceContext**);
 HRESULT STDMETHODCALLTYPE hk_CreateDeferred1(ID3D11Device1*, UINT, ID3D11DeviceContext1**);
 HRESULT STDMETHODCALLTYPE hk_CreateDeferred2(ID3D11Device2*, UINT, ID3D11DeviceContext2**);
@@ -316,6 +327,20 @@ HRESULT STDMETHODCALLTYPE hk_CreateBuffer(ID3D11Device* self, const D3D11_BUFFER
         if (!(r.flags & TESSERA_FLAG_FOREIGN)) push_slow_create(r, t0);
     }
     return hr;
+}
+
+HRESULT STDMETHODCALLTYPE hk_CreateSampler(ID3D11Device* self, const D3D11_SAMPLER_DESC* d, ID3D11SamplerState** out) {
+    void* const ret = _ReturnAddress();
+    using F = decltype(&hk_CreateSampler);
+    const F create = orig<F>(g_create_sampler, self);
+    // Bit 0: linear mip filter (anisotropic included); 0x180: comparison, minimum, maximum.
+    if (!d || !out || (d->Filter & 0x180) || !(d->Filter & 1) || d->MaxLOD <= 0.0f || !is_game_code(ret))
+        return create(self, d, out);
+    D3D11_SAMPLER_DESC b = *d;
+    b.MipLODBias = b.MipLODBias + g_lod_bias < -16.0f ? -16.0f : b.MipLODBias + g_lod_bias;
+    if (g_biased.fetch_add(1, std::memory_order_relaxed) == 0)
+        logf("upscaler: texture LOD bias %.2f on the game's mipmapped samplers", static_cast<double>(g_lod_bias));
+    return create(self, &b, out);
 }
 
 HRESULT STDMETHODCALLTYPE hk_CreateTexture2D(ID3D11Device* self, const D3D11_TEXTURE2D_DESC* d,
@@ -835,6 +860,11 @@ void on_device(ID3D11Device* dev, UINT create_flags) {
 
     const bool ok = vt_hook(g_create_buffer, dev) && vt_hook(g_create_tex2d, dev) && vt_hook(g_create_srv, dev);
     logf("device fl 0x%x flags 0x%x tiled tier %u, device hooks %s", r.a, create_flags, r.b, ok ? "ok" : "FAILED");
+    // Only with the TAA hashes known: without them the game keeps its own TAA, unbiased.
+    if (config().upscaler && config().upscaler_scale < 100 && config().taa_ps[0]) {
+        g_lod_bias = log2f(static_cast<float>(config().upscaler_scale) / 100.0f);
+        if (!vt_hook(g_create_sampler, dev)) logf("upscaler: sampler hook FAILED, no texture LOD bias");
+    }
     if (config().residency && !g_priority_unsafe.load(std::memory_order_relaxed)) {
         IDXGIDevice* dxgi = nullptr;
         IDXGIAdapter* adapter = nullptr;

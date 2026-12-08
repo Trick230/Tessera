@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cwchar>
 
+#include "config.h"
 #include "log.h"
 
 struct ID3D12Resource;
@@ -218,10 +219,20 @@ bool prepare(ID3D11DeviceContext* ctx, unsigned render_w, unsigned render_h, uns
     g_params->Set("OutWidth", out_w);
     g_params->Set("OutHeight", out_h);
     g_params->Set("PerfQualityValue", dlaa ? kQualityDlaa : kQualityMaxQuality);
-    // Motion vectors at render size, not jittered; reversed Z; HDR colour before tone mapping.
-    const int flags = kFlagHdr | kFlagDepthInverted | kFlagAutoExposure | (dlaa ? 0 : kFlagMvLowRes);
+    // Motion vectors at render size (also with dynamic resolution, as a sub-rectangle), not jittered;
+    // reversed Z; HDR colour before tone mapping.
+    const int flags = kFlagHdr | kFlagDepthInverted | kFlagAutoExposure | kFlagMvLowRes;
     g_params->Set("DLSS.Feature.Create.Flags", flags);
     g_params->Set("DLSS.Enable.Output.Subrects", 0);
+    // upscaler_preset: the model for every quality mode (1 = A ... 13 = M); 0 = the runtime's choice.
+    if (const unsigned p = static_cast<unsigned>(config().upscaler_preset)) {
+        static const char* const kModes[] = {"DLAA", "Quality", "Balanced", "Performance", "UltraPerformance", "UltraQuality"};
+        for (const char* q : kModes) {
+            char name[48];
+            wsprintfA(name, "DLSS.Hint.Render.Preset.%s", q);
+            g_params->Set(name, p);
+        }
+    }
     g_params->Set("CreationNodeMask", 1u);
     g_params->Set("VisibilityNodeMask", 1u);
     const Result r = g_create(ctx, kFeatureSuperSampling, g_params, &g_feature);

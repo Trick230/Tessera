@@ -13,8 +13,8 @@ struct IDXGISwapChain;
 #include <cstdint>
 
 namespace tessera {
-// From the pixel shader creation hook: remembers which object is which shader.
-void taa_on_pixel_shader(ID3D11PixelShader* ps, uint64_t hash);
+// From the pixel and vertex shader creation hooks: remembers which object is which shader.
+void taa_on_shader(const void* shader, uint64_t hash);
 // Before the game's Present on the main chain: the first call hooks the
 // device's immediate context; then ends the frame.
 void taa_present(IDXGISwapChain* chain);

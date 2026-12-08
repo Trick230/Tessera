@@ -35,6 +35,10 @@ struct Config {
     bool taa_probe = false;     // Q2 step 1: log the TAA draw and the passes after it (diagnostics)
     char taa_ps[256] = {};      // Q2: the engine's TAA pixel shader hashes (hex, comma separated)
     int upscaler = 0;           // Q2: 1 = DLSS in place of the TAA pass
+    int upscaler_scale = 100;   // Q2: render scale in percent (app: r.ScreenPercentage); below 100, a negative texture LOD bias
+    int upscaler_preset = 0;    // Q2: DLSS model preset (1 = A ... 26 = Z), 0 = the runtime's choice
+    char taa_probe_dump[256] = {};  // Q2 probe: passes after the TAA logged in full (hex, comma separated)
+    char upscaler_tonemap_ps[256] = {};  // Q2: the tone mapping pass repeated at output size when upscaling (hex)
     int vram_budget_mb = 0;     // M1: highest VRAM budget reported to the game, 0 = the real one
     bool flip_model = false;    // P2: windowed blit swapchains become flip model (+ tearing)
     bool d3d11_prefer_11_1 = false;  // experiment: try feature level 11_1 before the game's 11_0 request

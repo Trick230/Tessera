@@ -883,6 +883,10 @@ fn game_settings(
         flip_model: cur.flip_model,
         rt_recycle: cur.rt_recycle,
         ue_streaming: cur.ue_streaming,
+        upscale_available: ue_exe.is_some(),
+        upscaler_index: cur.upscaler as i32,
+        upscale_index: upscale_index(cur.upscale_pct),
+        upscaler_preset_index: UPSCALER_PRESETS.iter().position(|&p| p == cur.upscaler_preset).unwrap_or(0) as i32,
         d3d11,
         dxvk,
         dxvk_enabled: d3d11 && (dxvk || blocked.is_none()),
@@ -957,6 +961,14 @@ impl GameView {
 
 /// The anti-cheat game shown now and the FPS limits its driver-profile row offers.
 static DRIVER_LIMIT: Mutex<Option<(PathBuf, Vec<u32>)>> = Mutex::new(None);
+
+/// Q2: the upscaler mode row's index for a render scale (install::UPSCALE_PCT; Native when unknown).
+fn upscale_index(pct: u32) -> i32 {
+    install::UPSCALE_PCT.iter().position(|&p| p == pct).unwrap_or(0) as i32
+}
+
+/// Q2: the DLSS presets the layer's row offers (`upscaler_preset`): default, J, K, L, M.
+const UPSCALER_PRESETS: [u32; 5] = [0, 10, 11, 12, 13];
 
 fn has_nvidia() -> bool {
     static NVIDIA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2152,6 +2164,46 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     {
+        // Q2: an upscaler in place of Unreal's TAA; the hashes and render scale go to tessera.ini off the UI thread.
+        let w = ui.as_weak();
+        ui.on_upscaler_changed(move |_i, kind, mode, preset| {
+            let ui = w.unwrap();
+            let slot = SETTINGS.lock().unwrap();
+            let Some(l) = slot.as_ref() else { return };
+            let Some(exe) = l.ue_exe.clone() else { return };
+            let mut new = install::settings(&l.dir);
+            new.upscaler = (kind.max(0) as u32).min(install::UPSCALER_XESS);
+            new.upscale_pct = install::UPSCALE_PCT.get(mode.max(0) as usize).copied().unwrap_or(100);
+            new.upscaler_preset = UPSCALER_PRESETS.get(preset.max(0) as usize).copied().unwrap_or(0);
+            if let Err(e) = install::save_settings(&l.dir, &new) {
+                ui.set_status_text(format!("Could not save tessera.ini: {e}").into());
+                return;
+            }
+            let mut view = ui.get_settings();
+            view.upscaler_index = new.upscaler as i32;
+            view.upscale_index = upscale_index(new.upscale_pct);
+            view.upscaler_preset_index = UPSCALER_PRESETS.iter().position(|&p| p == new.upscaler_preset).unwrap_or(0) as i32;
+            ui.set_settings(view);
+            let note = match new.upscaler {
+                install::UPSCALER_DLSS if !has_nvidia() => Some("DLSS needs an NVIDIA card: the game keeps its TAA"),
+                install::UPSCALER_FSR | install::UPSCALER_XESS => {
+                    Some("FSR and XeSS are not in the layer yet: the game keeps its TAA")
+                }
+                _ => None,
+            };
+            let (dir, vram, weak) = (l.dir.clone(), l.ue_vram_mb, ui.as_weak());
+            std::thread::spawn(move || {
+                let msg = match install::apply_ue_cvars(&dir, &exe, vram) {
+                    _ if note.is_some() => format!("Saved. {}", note.unwrap_or_default()),
+                    Ok(r) if r.skipped.is_empty() => "Saved. Applies the next time the game starts".to_string(),
+                    Ok(r) => format!("Saved, but not everything applies: {}", r.skipped.join(", ")),
+                    Err(e) => format!("Could not set the upscaler: {e}"),
+                };
+                let _ = weak.upgrade_in_event_loop(move |ui| ui.set_status_text(msg.into()));
+            });
+        });
+    }
+    {
         let w = ui.as_weak();
         ui.on_settings_changed(move |_i, process, residency, flip_model, rt_recycle, ue_streaming, fps_i, vram_i| {
             let ui = w.unwrap();
@@ -2166,6 +2218,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 flip_model,
                 rt_recycle,
                 ue_streaming,
+                ..install::settings(&l.dir)
             };
             let msg = match install::save_settings(&l.dir, &new) {
                 Ok(()) => {

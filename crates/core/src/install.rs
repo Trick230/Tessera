@@ -318,11 +318,17 @@ pub struct Settings {
     pub rt_recycle: bool,
     /// U1: Unreal texture streaming values (streaming_profile) set in the engine; off by default.
     pub ue_streaming: bool,
+    /// Q2: the upscaler in place of Unreal 4's TAA (`upscaler`: 0 off, [`UPSCALER_DLSS`], ...).
+    pub upscaler: u32,
+    /// Q2: its render scale in percent (`upscaler_scale`, one of [`UPSCALE_PCT`]; 100 = native).
+    pub upscale_pct: u32,
+    /// Q2: the DLSS model preset (`upscaler_preset`, 1 = A ...), 0 = the runtime's choice.
+    pub upscaler_preset: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { process: true, residency: false, fps_limit_mhz: 0, vram_budget_mb: 0, flip_model: false, rt_recycle: false, ue_streaming: false }
+        Settings { process: true, residency: false, fps_limit_mhz: 0, vram_budget_mb: 0, flip_model: false, rt_recycle: false, ue_streaming: false, upscaler: 0, upscale_pct: 100, upscaler_preset: 0 }
     }
 }
 
@@ -352,8 +358,17 @@ pub fn format_fps(mhz: u32) -> String {
     format!("{}.{:03}", mhz / 1000, mhz % 1000).trim_end_matches('0').to_string()
 }
 
-const SETTING_KEYS: [&str; 7] =
-    ["process", "residency", "fps_limit", "vram_budget_mb", "flip_model", "rt_recycle", "ue_streaming"];
+const SETTING_KEYS: [&str; 10] = [
+    "process", "residency", "fps_limit", "vram_budget_mb", "flip_model", "rt_recycle", "ue_streaming", "upscaler",
+    "upscaler_scale", "upscaler_preset",
+];
+
+/// Q2 render scales offered, in percent (100 = DLAA, the output size).
+pub const UPSCALE_PCT: [u32; 4] = [100, 67, 58, 50];
+/// Q2 `upscaler` values: 0 off, then DLSS, FSR, XeSS (only DLSS is in the layer so far).
+pub const UPSCALER_DLSS: u32 = 1;
+pub const UPSCALER_FSR: u32 = 2;
+pub const UPSCALER_XESS: u32 = 3;
 
 pub fn settings(dir: &Path) -> Settings {
     let mut s = Settings::default();
@@ -369,6 +384,9 @@ pub fn settings(dir: &Path) -> Settings {
             "flip_model" => s.flip_model = v != 0,
             "rt_recycle" => s.rt_recycle = v != 0,
             "ue_streaming" => s.ue_streaming = v != 0,
+            "upscaler" => s.upscaler = if v <= UPSCALER_XESS { v } else { 0 },
+            "upscaler_scale" => s.upscale_pct = if UPSCALE_PCT.contains(&v) { v } else { 100 },
+            "upscaler_preset" => s.upscaler_preset = v.min(26),
             _ => {}
         }
     }
@@ -389,14 +407,17 @@ pub fn save_settings(dir: &Path, s: &Settings) -> io::Result<()> {
         out.push('\n');
     }
     out.push_str(&format!(
-        "process={}\nresidency={}\nfps_limit={}\nvram_budget_mb={}\nflip_model={}\nrt_recycle={}\nue_streaming={}\n",
+        "process={}\nresidency={}\nfps_limit={}\nvram_budget_mb={}\nflip_model={}\nrt_recycle={}\nue_streaming={}\nupscaler={}\nupscaler_scale={}\nupscaler_preset={}\n",
         s.process as u8,
         s.residency as u8,
         format_fps(s.fps_limit_mhz),
         s.vram_budget_mb,
         s.flip_model as u8,
         s.rt_recycle as u8,
-        s.ue_streaming as u8
+        s.ue_streaming as u8,
+        s.upscaler,
+        s.upscale_pct,
+        s.upscaler_preset
     ));
     fs::write(dir.join(INI), out)
 }
@@ -560,6 +581,14 @@ fn is_ue_key(key: &str) -> bool {
     key == "ue_image" || key.starts_with("cvar.")
 }
 
+/// Q2: the layer's lists of the engine's TAA and tone mapping shaders.
+fn is_upscaler_key(key: &str) -> bool {
+    key == "taa_ps" || key == "upscaler_tonemap_ps"
+}
+
+/// Most hashes per list the layer reads (src/dll/config.cpp: 256 characters).
+const MAX_POST_HASHES: usize = 15;
+
 /// What `apply_ue_cvars` wrote: variables set and those left out (with why).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct UeCvars {
@@ -567,15 +596,35 @@ pub struct UeCvars {
     pub skipped: Vec<String>,
 }
 
-/// U1 variables tessera.ini asks for: the streaming profile (ue_streaming) and
-/// each test variant whose key is non-zero (uecvars::VARIANTS).
-fn ue_wanted(dir: &Path, vram_mb: u32) -> Vec<(&'static str, f64)> {
+/// Q2: the `taa_ps` and `upscaler_tonemap_ps` lines from the shader scan (scan::ue_post_hashes),
+/// or why there are none.
+fn upscaler_lines(exe: &Path) -> Result<Vec<String>, String> {
+    let (taa, tone) = crate::scan::ue_post_hashes(exe);
+    if taa.is_empty() || tone.is_empty() {
+        return Err("upscaler (Unreal TAA shaders not found: scan the game's shaders first)".into());
+    }
+    if taa.len() > MAX_POST_HASHES || tone.len() > MAX_POST_HASHES {
+        return Err(format!("upscaler ({} TAA and {} tone mapping shaders: more than this game can use)", taa.len(), tone.len()));
+    }
+    let list = |v: &[u64]| v.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
+    Ok(vec![format!("taa_ps={}", list(&taa)), format!("upscaler_tonemap_ps={}", list(&tone))])
+}
+
+/// U1 variables tessera.ini asks for: the streaming profile (ue_streaming),
+/// each test variant whose key is non-zero (uecvars::VARIANTS), and Q2's render
+/// scale when DLSS replaces the TAA (`upscaler_ready`: its shaders are known).
+fn ue_wanted(dir: &Path, vram_mb: u32, upscaler_ready: bool) -> Vec<(&'static str, f64)> {
     let s = settings(dir);
     let mut wanted = Vec::new();
     if s.ue_streaming {
         // The cap the user set for this game counts as its memory.
         let vram_mb = if s.vram_budget_mb > 0 { vram_mb.min(s.vram_budget_mb) } else { vram_mb };
         wanted = crate::uecvars::streaming_profile(vram_mb, dxvk_installed(dir));
+    }
+    // Q2: the render scale the layer's upscaler brings back to the output size. Without the
+    // upscaler running, a lower scale would only blur the game.
+    if s.upscaler == UPSCALER_DLSS && upscaler_ready && s.upscale_pct < 100 {
+        wanted.push(("r.ScreenPercentage", s.upscale_pct as f64));
     }
     let text = fs::read_to_string(dir.join(INI)).unwrap_or_default();
     for (key, vars) in crate::uecvars::VARIANTS {
@@ -592,11 +641,13 @@ fn ue_wanted(dir: &Path, vram_mb: u32) -> Vec<(&'static str, f64)> {
 /// U1: rewrites the `ue_image`/`cvar.*` lines of tessera.ini for `exe` (the
 /// process the layer loads in) from the ue_streaming setting. Off: the lines
 /// go. On: the executable is scanned again (~0.1 s), so an updated game gets
-/// fresh slots, never stale ones.
+/// fresh slots, never stale ones. Q2: with DLSS chosen, also the TAA and tone
+/// mapping shader lists (other times they are left as they are, for the probe).
 pub fn apply_ue_cvars(dir: &Path, exe: &Path, vram_mb: u32) -> io::Result<UeCvars> {
     let mut lines = Vec::new();
     let mut report = UeCvars::default();
-    let wanted = ue_wanted(dir, vram_mb);
+    let post = upscaler_lines(exe);
+    let wanted = ue_wanted(dir, vram_mb, post.is_ok());
     if !wanted.is_empty() {
         let names: Vec<&str> = wanted.iter().map(|w| w.0).collect();
         match crate::uecvars::find_cvars(exe, &names)? {
@@ -613,15 +664,22 @@ pub fn apply_ue_cvars(dir: &Path, exe: &Path, vram_mb: u32) -> io::Result<UeCvar
     let Ok(old) = fs::read_to_string(dir.join(INI)) else {
         return Ok(report); // not installed: nothing to keep in step
     };
-    // Turned off while this scan ran (saves run on their own threads): no lines.
-    if ue_wanted(dir, vram_mb).is_empty() {
-        lines.clear();
-        report = UeCvars::default();
+    // Changed while this scan ran (saves run on their own threads): the call
+    // for the newer settings writes the lines, this one nothing.
+    if ue_wanted(dir, vram_mb, post.is_ok()) != wanted {
+        return Ok(UeCvars::default());
+    }
+    let dlss = settings(dir).upscaler == UPSCALER_DLSS;
+    if dlss {
+        match &post {
+            Ok(l) => lines.extend(l.iter().cloned()),
+            Err(why) => report.skipped.push(why.clone()),
+        }
     }
     let mut out = String::new();
     for line in old.lines().map(str::trim) {
         let key = line.split('=').next().unwrap_or("").trim().to_ascii_lowercase();
-        if line.is_empty() || is_ue_key(&key) {
+        if line.is_empty() || is_ue_key(&key) || (dlss && is_upscaler_key(&key)) {
             continue;
         }
         out.push_str(line);
@@ -857,7 +915,7 @@ mod tests {
         assert_eq!(settings(t.path()), Settings::default());
         fs::write(t.path().join(INI), "[tessera]\nnext=d3d11.next.dll\nfps_limit=30\nmax_frame_latency=1\n").unwrap();
         assert_eq!(settings(t.path()).fps_limit_mhz, 30000);
-        let s = Settings { process: false, residency: true, fps_limit_mhz: 141000, vram_budget_mb: 6144, flip_model: true, rt_recycle: true, ue_streaming: true };
+        let s = Settings { process: false, residency: true, fps_limit_mhz: 141000, vram_budget_mb: 6144, flip_model: true, rt_recycle: true, ue_streaming: true, upscaler: 1, upscale_pct: 67, upscaler_preset: 11 };
         save_settings(t.path(), &s).unwrap();
         assert_eq!(settings(t.path()), s);
         let ini = fs::read_to_string(t.path().join(INI)).unwrap();
