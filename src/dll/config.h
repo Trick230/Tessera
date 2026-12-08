@@ -17,6 +17,7 @@ struct Config {
     int limiter_vblank_lead_us = 2000;  // starting lead of a present before its blank (adapted at run time)
     int layer_margin_us = 8000;  // under DXVK: how long before its refresh the game's present reaches the Vulkan layer (4000 without vk_present_thread)
     bool vk_present_thread = true;  // under DXVK: the Vulkan layer presents from its own thread, DXVK's never waits
+    bool dxvk_query_flush = true;  // under DXVK: GetData that finds a query not done flushes once, as D3D11 defines (DXVK defers it)
     int limiter_tearline_us = 0;  // scan line sync (limiter_vblank, no V-Sync): present this long after the blank starts
     bool limiter_game_sleep = false;  // P1 mode 1: hold the game thread's frame start (Reflex, Anti-Lag 2, XeLL)
     bool console_clock = false;  // P7: the game's clock advances by the present cadence from frame start to frame start

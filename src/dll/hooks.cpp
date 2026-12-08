@@ -183,11 +183,35 @@ HRESULT STDMETHODCALLTYPE hk_Map(ID3D11DeviceContext* self, ID3D11Resource* reso
     return hr;
 }
 
+// dxvk_query_flush: D3D11 defines GetData without DONOTFLUSH as a flush of the
+// immediate context; DXVK flushes only while fewer than 2 of its submissions
+// are pending. In a burst of resource creations (FF7R entering the world, its
+// resource uploads in flight) a game spinning on a query then waits up to
+// ~40 ms with the query's commands still unsent and the GPU idle. A spin is
+// the same query polled "not ready" twice in a row on a thread: one Flush
+// then sends its commands; later polls do not flush again. Polls of many
+// different queries (a renderer reading last frame's occlusion results as it
+// draws) never flush, nor DONOTFLUSH ones, nor calls from other modules.
+std::atomic<bool> g_query_flush{false};
+thread_local ID3D11Asynchronous* t_polled_query = nullptr;  // the last "not ready" poll
+thread_local bool t_polled_flushed = false;
+
 HRESULT STDMETHODCALLTYPE hk_GetData(ID3D11DeviceContext* self, ID3D11Asynchronous* query, void* data,
                                      UINT size, UINT flags) {
     Depth depth;
-    const uint64_t start = depth.outer() ? now_qpc() : 0;
+    const uint64_t start = depth.outer() && config().d3d11_call_diagnostics ? now_qpc() : 0;
     const HRESULT hr = orig<decltype(&hk_GetData)>(g_get_data, self)(self, query, data, size, flags);
+    if (query && depth.outer() && g_query_flush.load(std::memory_order_relaxed)) {
+        if (hr != S_FALSE || (flags & D3D11_ASYNC_GETDATA_DONOTFLUSH)) {
+            t_polled_query = nullptr;
+        } else if (t_polled_query != query) {
+            t_polled_query = query;
+            t_polled_flushed = false;
+        } else if (!t_polled_flushed && is_game_code(_ReturnAddress())) {
+            t_polled_flushed = true;
+            self->Flush();
+        }
+    }
     push_slow_context_call(start, TESSERA_CALL_GET_DATA, _ReturnAddress(), flags, 0, hr);
     return hr;
 }
@@ -836,6 +860,14 @@ void on_device(ID3D11Device* dev, UINT create_flags) {
         if (ctx) ctx->Release();
     }
     if (config().texture_quality == 2) quality_register_device(dev);
+    if (config().dxvk_query_flush && next_is_dxvk()) {
+        ID3D11DeviceContext* ctx = nullptr;
+        dev->GetImmediateContext(&ctx);
+        const bool hooked = ctx && vt_hook(g_get_data, ctx);
+        if (hooked) g_query_flush.store(true, std::memory_order_relaxed);
+        logf("DXVK query flush: %s", hooked ? "on" : "off (GetData not hooked)");
+        if (ctx) ctx->Release();
+    }
     // After the modules: a context made from here on gets their hooks.
     bool def_ok = vt_hook(g_create_def, dev);
     ID3D11Device1* d1 = nullptr;

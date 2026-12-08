@@ -12,6 +12,7 @@
 //   d3d11_smoke --limiter-display <fps> [frames]   the same load on screen, timed by the display (limiter_bench.cpp)
 //   d3d11_smoke --pass-profile   the layer's pass profiler names a heavy copy pass (limiter_bench.cpp)
 //   d3d11_smoke --create-burst [n]   driver probe: CPU cost of n x (2 buffers + 1/8 texture) created with data (first_use.cpp)
+//   d3d11_smoke --query-spin   driver probe: time to a query result polled right after End, with and without a Flush (first_use.cpp)
 //   d3d11_smoke --first-use <at-use|pretouch|immediate> [textures]   driver probe: GPU cost of first use (first_use.cpp)
 //   d3d11_smoke --verify <sessions dir> [fps]   check the newest session file;
 //       with fps, also check that the frame limiter held that rate
@@ -1554,6 +1555,7 @@ int upload_flight_probe();
 int first_use_probe(const wchar_t* variant, int count);
 int pass_profile_mode();
 int create_burst_probe(int count);
+int query_spin_probe();
 
 static int exports_mode() {
     HMODULE proxy = GetModuleHandleW(L"d3d11.dll");
@@ -1582,6 +1584,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc >= 2 && wcscmp(argv[1], L"--exports") == 0) return exports_mode();
     if (argc >= 2 && wcscmp(argv[1], L"--upload-flight") == 0) return upload_flight_probe();
     if (argc >= 2 && wcscmp(argv[1], L"--pass-profile") == 0) return pass_profile_mode();
+    if (argc >= 2 && wcscmp(argv[1], L"--query-spin") == 0) return query_spin_probe();
     if (argc >= 2 && wcscmp(argv[1], L"--create-burst") == 0) return create_burst_probe(argc >= 3 ? _wtoi(argv[2]) : 4000);
     if (argc >= 3 && wcscmp(argv[1], L"--first-use") == 0) return first_use_probe(argv[2], argc >= 4 ? _wtoi(argv[3]) : 32);
     if (argc >= 2 && wcscmp(argv[1], L"--uecvars") == 0) return uecvars_mode(argc >= 3 && wcscmp(argv[2], L"stale") == 0);

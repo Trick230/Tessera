@@ -95,6 +95,16 @@ unless either variable is already set. Turning it off, or uninstalling Tessera, 
 app wrote it); an app update refreshes them and keeps an edited `dxvk.conf`. The layer under DXVK is described under
 [Frame limiter](#frame-limiter) (`layer_margin_us`, `vk_present_thread`).
 
+`dxvk_query_flush=1` (on by default; only when the next `d3d11.dll` is DXVK): D3D11 defines `GetData`
+without `D3D11_ASYNC_GETDATA_DONOTFLUSH` as a flush of the immediate context, but DXVK only flushes there
+while fewer than 2 of its submissions are pending. During a burst of resource creations (their uploads in
+flight) a game waiting for a query then spins with the query's commands unsent and the GPU idle (FF7R:
+~40 ms when the world appears after a loading screen). When the game's code polls the same query "not
+ready" twice in a row (a spin), the layer calls `Flush` once; polls of many different queries, polls
+asking `DONOTFLUSH` and calls from other modules (overlays) never flush. The log says `DXVK query flush: on`.
+`d3d11_smoke --query-spin` measures it (through the layer, over DXVK): an occlusion query during a
+creation burst waited 4.3-4.9 ms on average without it, 0.2-0.3 ms with it; without a burst, no difference.
+
 ## Frame limiter
 
 `fps_limit` caps the frame rate on every API the layer covers: a rate with up to three decimals
