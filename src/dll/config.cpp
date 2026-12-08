@@ -107,10 +107,11 @@ BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
     c.d3d11_call_diagnostics = get(L"d3d11_call_diagnostics", 0) != 0;
     c.gpu_pass_profile = get(L"gpu_pass_profile", 0) != 0;
     c.taa_probe = get(L"taa_probe", 0) != 0;
+    c.upscaler = clamp_int(get(L"upscaler", 0), 0, 1);
     {
         wchar_t ps[256];
-        GetPrivateProfileStringW(L"tessera", L"taa_probe_ps", L"", ps, 256, ini);
-        for (int i = 0; i < 255 && ps[i]; ++i) c.taa_probe_ps[i] = ps[i] < 128 ? static_cast<char>(ps[i]) : ' ';
+        GetPrivateProfileStringW(L"tessera", L"taa_ps", L"", ps, 256, ini);
+        for (int i = 0; i < 255 && ps[i]; ++i) c.taa_ps[i] = ps[i] < 128 ? static_cast<char>(ps[i]) : ' ';
     }
     c.vram_budget_mb = clamp_int(get(L"vram_budget_mb", 0), 0, 1 << 20);
     if (c.vram_budget_mb && c.vram_budget_mb < 1024) c.vram_budget_mb = 0;  // below 1 GB: a typo, off

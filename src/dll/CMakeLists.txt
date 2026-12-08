@@ -46,7 +46,8 @@ set(layer_sources
   rtpool.cpp
   uecvars.cpp
   passprof.cpp
-  taa.cpp)
+  taa.cpp
+  ngx.cpp)
 
 add_library(tessera_d3d11 SHARED ${layer_sources} ${d3d11_exports})
 add_library(tessera_dxgi SHARED ${layer_sources} ${dxgi_exports})
@@ -73,5 +74,5 @@ foreach(layer tessera_d3d11 tessera_dxgi tessera_vulkan tessera_vklayer)
   target_compile_options(${layer} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/EHs-c- /GR- /Zi>)
   target_link_options(${layer} PRIVATE /DEBUG /OPT:REF /OPT:ICF)
   # winmm: timeBeginPeriod (P5). Only system libraries.
-  target_link_libraries(${layer} PRIVATE winmm gdi32)
+  target_link_libraries(${layer} PRIVATE winmm gdi32 advapi32)
 endforeach()
