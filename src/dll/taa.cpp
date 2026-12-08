@@ -408,6 +408,10 @@ struct Upscale {
     const void* taa_color;           // the TAA pass's colour input this frame (compared only)
     bool tone_logged;                // the first full-size tone mapping's inputs logged
     int tones, devicemaps, no_devicemap;  // per 600 frames
+    // Diagnostics: upscaled frames whose full-size tone mapping or device mapping never came.
+    uint64_t tone_set_frame, tone_done_frame, dm_frame;  // g_frame + 1 of: tone shader set, tone done, device mapping met
+    int after_tone_draws;            // this frame's draws after the full-size tone mapping
+    int miss_tone, miss_dm, miss_logged;  // per 600 frames; lines logged (at most 20)
 };
 Upscale g_up;
 UINT g_out_w = 0, g_out_h = 0;  // the swap chain's size, from the last Present
@@ -939,6 +943,7 @@ void tone_end(ID3D11DeviceContext* ctx) {
         if (u) u->Release();
     s = {};
     g_up.tone_frame = g_frame + 1;
+    g_up.tone_done_frame = g_frame + 1;
     ++g_up.tones;
 }
 
@@ -957,6 +962,7 @@ bool devicemap_begin(ID3D11DeviceContext* ctx) {
     if (t1) t1->Release();
     if (!match) return false;
     g_up.tone_frame = 0;  // once per frame
+    g_up.dm_frame = g_frame + 1;
     ID3D11Buffer* cb0 = nullptr;
     ctx->PSGetConstantBuffers(0, 1, &cb0);
     D3D11_BUFFER_DESC bd = {};
@@ -969,7 +975,9 @@ bool devicemap_begin(ID3D11DeviceContext* ctx) {
         g_dm_written = 0;
         ok = false;
     }
-    ok = ok && g_dm_written == g_frame + 1;  // written this frame, after the tone mapping
+    // Written this frame after the tone mapping, or (its write missed by the hooks) an earlier
+    // frame: one frame of last frame's constants beats the render-size image for a frame.
+    ok = ok && g_dm_written != 0;
     const float* f = reinterpret_cast<const float*>(g_dm_data);
     const float rw = static_cast<float>(g_up.rw), rh = static_cast<float>(g_up.rh);
     // Row 0: input texture size and texel size; 30: input rectangle; 31: its size and texel size.
@@ -1044,7 +1052,10 @@ enum class DrawAction { kPass, kSkip, kTone, kDevicemap };
 // repeat it at full size after it (tone mapping), or wrap it (device mapping).
 DrawAction on_draw_action(ID3D11DeviceContext* ctx) {
     if (!g_active || ctx != g_imm || !config().upscaler) return DrawAction::kPass;
-    if (g_up.tone_frame == g_frame + 1) return DrawAction::kDevicemap;
+    if (g_up.tone_frame == g_frame + 1) {
+        ++g_up.after_tone_draws;
+        return DrawAction::kDevicemap;
+    }
     if (g_up.up_frame == g_frame + 1 && g_up.tone_frame != g_frame + 1) {
         const uint64_t h = ps_hash(g_bound_ps);
         if (h && is_tone(h)) return DrawAction::kTone;
@@ -1130,6 +1141,49 @@ VtHook g_h_update = {kUpdateSubresource, reinterpret_cast<void*>(&hk_Update), 0,
 int g_ps_sets = 0, g_repatches = 0;  // per frame: PSSetShader calls, draw hooks put back there
 bool g_repatch_failed = false;       // this frame: another hook holds the slots, stop trying
 bool g_remap_failed = false;         // the same for Map/Unmap
+int g_repatch_by[64] = {};           // per frame, by the context method (vtable slot) after which the draw hooks were put back
+
+// "slot:count" for each method that found the draw hooks written back this frame.
+const char* repatch_text() {
+    static char s[256];
+    int n = 0;
+    s[0] = 0;
+    for (int i = 0; i < 64 && n < 240; ++i)
+        if (g_repatch_by[i]) n += snprintf(s + n, sizeof s - n, "%s%d:%d", n ? " " : "", i, g_repatch_by[i]);
+    return s;
+}
+
+// The runtime can write its own draw methods back mid-frame, also between a
+// shader set and its draw (around constant buffer writes): put ours back.
+// At most one failed try per frame: a slot held by another hook stays as it is.
+void repatch_draws(ID3D11DeviceContext* c, int where) {
+    void** vt = *reinterpret_cast<void***>(c);
+    VtHook* const draws[] = {&g_h_draw_indexed, &g_h_draw, &g_h_draw_indexed_inst, &g_h_draw_inst, &g_h_draw_indexed_ind, &g_h_draw_ind};
+    unsigned off = 0;  // the slots not ours, one bit each
+    for (int i = 0; i < 6; ++i)
+        if (vt[draws[i]->slot] != draws[i]->fn) off |= 1u << i;
+    if (g_repatch_failed || !off) return;
+    ++g_repatches;
+    ++g_repatch_by[where];
+    static int s_logged = 0;
+    if (s_logged < 6) {
+        // Who wrote the slot back (diagnostics, a few lines).
+        ++s_logged;
+        int first = 0;
+        while (!(off & (1u << first))) ++first;
+        HMODULE m = nullptr;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<const char*>(vt[draws[first]->slot]), &m))
+            GetModuleFileNameA(m, name, MAX_PATH);
+        const char* base = strrchr(name, '\\');
+        logf("taa: draw hooks written back (found at %d, slots 0x%x, now in %s, thread %lu)", where, off,
+             base ? base + 1 : name, GetCurrentThreadId());
+    }
+    bool ok = true;
+    for (VtHook* h : draws) ok = vt_rehook(*h, c) && ok;
+    g_repatch_failed = !ok;
+}
 
 void STDMETHODCALLTYPE hk_PsSetShader(ID3D11DeviceContext* c, ID3D11PixelShader* ps, ID3D11ClassInstance* const* ci,
                                       UINT n) {
@@ -1137,17 +1191,9 @@ void STDMETHODCALLTYPE hk_PsSetShader(ID3D11DeviceContext* c, ID3D11PixelShader*
     if (!g_active || c != g_imm) return;
     g_bound_ps = reinterpret_cast<uintptr_t>(ps);
     ++g_ps_sets;
-    // The runtime can write its own draw methods back mid-frame: put ours back.
+    if (config().upscaler && g_up.up_frame == g_frame + 1 && is_tone(ps_hash(g_bound_ps))) g_up.tone_set_frame = g_frame + 1;
+    repatch_draws(c, kPsSetShader);
     void** vt = *reinterpret_cast<void***>(c);
-    // At most one failed try per frame: a slot held by another hook stays as it is.
-    if (!g_repatch_failed && (vt[kDraw] != g_h_draw.fn || vt[kDrawIndexed] != g_h_draw_indexed.fn)) {
-        ++g_repatches;
-        bool ok = true;
-        for (VtHook* h : {&g_h_draw_indexed, &g_h_draw, &g_h_draw_indexed_inst, &g_h_draw_inst, &g_h_draw_indexed_ind,
-                          &g_h_draw_ind})
-            ok = vt_rehook(*h, c) && ok;
-        g_repatch_failed = !ok;
-    }
     // Map/Unmap apart: another tool holding them must not stop the draw hooks coming back.
     if (!g_remap_failed && (vt[kMap] != g_h_map.fn || vt[kUnmap] != g_h_unmap.fn ||
                             vt[kUpdateSubresource] != g_h_update.fn)) {
@@ -1194,6 +1240,7 @@ HRESULT STDMETHODCALLTYPE hk_Map(ID3D11DeviceContext* c, ID3D11Resource* r, UINT
             if (slot) *slot = {r, out->pData};
         }
     }
+    if (g_active && c == g_imm) repatch_draws(c, kMap);
     return hr;
 }
 void STDMETHODCALLTYPE hk_Unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub) {
@@ -1210,6 +1257,7 @@ void STDMETHODCALLTYPE hk_Unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT 
                 break;
             }
     orig<decltype(&hk_Unmap)>(g_h_unmap, c)(c, r, sub);
+    if (g_active && c == g_imm) repatch_draws(c, kUnmap);
 }
 void STDMETHODCALLTYPE hk_Update(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, const D3D11_BOX* box,
                                  const void* data, UINT row, UINT depth) {
@@ -1229,9 +1277,43 @@ void STDMETHODCALLTYPE hk_Update(ID3D11DeviceContext* c, ID3D11Resource* r, UINT
         }
     }
     orig<decltype(&hk_Update)>(g_h_update, c)(c, r, sub, box, data, row, depth);
+    if (g_active && c == g_imm) repatch_draws(c, kUpdateSubresource);
 }
 
-VtHook* const kHooks[] = {&g_h_ps, &g_h_draw_indexed, &g_h_draw, &g_h_draw_indexed_inst, &g_h_draw_inst,
+// The state setters the engine calls between a shader set and its draw: the
+// runtime can write its draw methods back in any of them, so each one puts
+// ours back (a pointer compare when nothing changed).
+template <int Slot, class... A>
+struct Setter {
+    static VtHook h;
+    static void STDMETHODCALLTYPE fn(ID3D11DeviceContext* c, A... a) {
+        reinterpret_cast<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, A...)>(vt_orig(h, c))(c, a...);
+        if (g_active && c == g_imm) repatch_draws(c, Slot);
+    }
+};
+template <int Slot, class... A>
+VtHook Setter<Slot, A...>::h = {Slot, reinterpret_cast<void*>(&Setter<Slot, A...>::fn), 0, {}, {}, nullptr, nullptr, false};
+
+using SetVsCb = Setter<7, UINT, UINT, ID3D11Buffer* const*>;
+using SetPsSrv = Setter<8, UINT, UINT, ID3D11ShaderResourceView* const*>;
+using SetPsSampler = Setter<10, UINT, UINT, ID3D11SamplerState* const*>;
+using SetVs = Setter<11, ID3D11VertexShader*, ID3D11ClassInstance* const*, UINT>;
+using SetPsCb = Setter<16, UINT, UINT, ID3D11Buffer* const*>;
+using SetLayout = Setter<17, ID3D11InputLayout*>;
+using SetVb = Setter<18, UINT, UINT, ID3D11Buffer* const*, const UINT*, const UINT*>;
+using SetIb = Setter<19, ID3D11Buffer*, DXGI_FORMAT, UINT>;
+using SetTopology = Setter<24, D3D11_PRIMITIVE_TOPOLOGY>;
+using SetRt = Setter<33, UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*>;
+using SetBlend = Setter<35, ID3D11BlendState*, const FLOAT*, UINT>;
+using SetDepth = Setter<36, ID3D11DepthStencilState*, UINT>;
+using SetRs = Setter<43, ID3D11RasterizerState*>;
+using SetViewports = Setter<44, UINT, const D3D11_VIEWPORT*>;
+using SetScissors = Setter<45, UINT, const D3D11_RECT*>;
+
+VtHook* const kHooks[] = {&SetVsCb::h, &SetPsSrv::h, &SetPsSampler::h, &SetVs::h, &SetPsCb::h, &SetLayout::h,
+                          &SetVb::h, &SetIb::h, &SetTopology::h, &SetRt::h, &SetBlend::h, &SetDepth::h, &SetRs::h,
+                          &SetViewports::h, &SetScissors::h,
+                          &g_h_ps, &g_h_draw_indexed, &g_h_draw, &g_h_draw_indexed_inst, &g_h_draw_inst,
                           &g_h_draw_indexed_ind, &g_h_draw_ind, &g_h_map, &g_h_unmap, &g_h_update};
 
 // The chain's immediate context (no reference kept: the device holds it).
@@ -1353,19 +1435,38 @@ void taa_present(IDXGISwapChain* chain) {
                                static_cast<const char*>(vt[kDraw]), &m))
             GetModuleFileNameA(m, name, MAX_PATH);
         const char* base = strrchr(name, '\\');
-        logf("taa probe: frame %llu, %d draws, %d TAA draws, %d from other contexts, %d PS sets, %d re-patches, %d shaders not remembered; vtable %08x %s, Draw %s %s",
+        logf("taa probe: frame %llu, %d draws, %d TAA draws, %d from other contexts, %d PS sets, %d re-patches (after slot:count %s), %d shaders not remembered; vtable %08x %s, Draw %s %s",
              static_cast<unsigned long long>(g_frame), g_draw_index, g_taa_draws, g_calls_other, g_ps_sets, g_repatches,
+             repatch_text(),
              g_ps_full.load(std::memory_order_relaxed), short_ptr(vt),
              vt == g_h_draw.vt[0] ? "hooked one" : "another", vt[kDraw] == g_h_draw.fn ? "ours" : "not ours",
              base ? base + 1 : name);
     }
+    if (config().upscaler && g_up.up_frame == g_frame + 1) {
+        // An upscaled frame shown without our full-size tone mapping or device mapping is the
+        // game's softer render-size image for one frame: a blink.
+        const bool tone = g_up.tone_done_frame == g_frame + 1, dm = g_up.dm_frame == g_frame + 1;
+        if (!tone) ++g_up.miss_tone;
+        else if (!dm) ++g_up.miss_dm;
+        if ((!tone || !dm) && g_up.miss_logged < 20) {
+            ++g_up.miss_logged;
+            logf("upscaler: frame %llu shown without the full-size %s (tone shader set %d, draws after tone %d, frame draws %d, PS sets %d, re-patches %d, after slot:count %s)",
+                 static_cast<unsigned long long>(g_frame), !tone ? "tone mapping" : "device mapping",
+                 g_up.tone_set_frame == g_frame + 1, g_up.after_tone_draws, g_draw_index, g_ps_sets, g_repatches,
+                 repatch_text());
+        }
+    }
+    g_up.after_tone_draws = 0;
     if (config().upscaler && g_frame % 600 == 0 && (g_up.replaced || g_up.skipped)) {
-        logf("upscaler: last 600 frames, %d TAA passes upscaled, %d left to the game (%d without this frame's jitter), %d camera cuts; %d full-size tone mappings, %d device mappings (%d not)",
-             g_up.replaced, g_up.skipped, g_up.no_jitter, g_up.cuts, g_up.tones, g_up.devicemaps, g_up.no_devicemap);
+        logf("upscaler: last 600 frames, %d TAA passes upscaled, %d left to the game (%d without this frame's jitter), %d camera cuts; %d full-size tone mappings, %d device mappings (%d not); shown without them: %d tone, %d device mapping",
+             g_up.replaced, g_up.skipped, g_up.no_jitter, g_up.cuts, g_up.tones, g_up.devicemaps, g_up.no_devicemap,
+             g_up.miss_tone, g_up.miss_dm);
         g_up.replaced = g_up.skipped = g_up.no_jitter = g_up.cuts = 0;
         g_up.tones = g_up.devicemaps = g_up.no_devicemap = 0;
+        g_up.miss_tone = g_up.miss_dm = 0;
     }
     g_calls_other = g_ps_sets = g_repatches = 0;
+    for (int& n : g_repatch_by) n = 0;
     g_repatch_failed = g_remap_failed = false;
     for (PendingMap& p : g_pending) p = {};  // a Map left open past Present is not trusted
     ++g_frame;
