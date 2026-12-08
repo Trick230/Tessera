@@ -385,7 +385,8 @@ try {
 
 CheckPacing
 CheckD3D11Calls
-CheckPassProfile
+# WARP's GPU timestamps time CPU work: the heavy pass does not stand out from the usual frame there.
+if ($basicRender) { "SKIP pass profiler check (Microsoft Basic Render Driver)" } else { CheckPassProfile }
 CheckDxvkSatellite
 
 # R1: a released big render target comes back on the next matching create; held ones and initial data never.
