@@ -476,6 +476,13 @@ uint64_t session_frame(uint32_t wait_us, uint32_t start_wait_us, uint32_t frame_
     const int64_t prev = g_last_present.exchange(now.QuadPart, std::memory_order_relaxed);
     if (g_handed_off.load(std::memory_order_relaxed)) {  // host: the satellite records the frames
         game_cadence(prev, now.QuadPart);
+        // Diagnostics: when DXVK got this frame, against when the layer gets its present.
+        TesseraRecord h = {};
+        h.qpc = static_cast<uint64_t>(now.QuadPart);
+        h.kind = TESSERA_REC_HOST_PRESENT;
+        h.a = wait_us;
+        h.b = GetCurrentThreadId();
+        session_push(h);
         workset_frame();
         residency_frame();
         return 0;
@@ -676,7 +683,7 @@ bool host_hand_off() {
             if (a == 1) {
                 tessera::g_handed_off.store(true, std::memory_order_relaxed);
                 tessera::logf("vulkan layer snaps DXVK's presents to the display and owns the OSD and frame records; "
-                              "the D3D11 limiter paces the game thread");
+                              "the D3D11 limiter paces the game thread, %d us before the layer's point", tessera::config().layer_margin_us);
             } else {
                 tessera::logf("vulkan layer in this process, but the next layer is not DXVK: the D3D11 limiter stays");
             }
@@ -692,10 +699,10 @@ uint64_t host_frame_index() { return tessera::g_frame_index.fetch_add(1, std::me
 // the display's (n refreshes) differ slightly, so the phase drifts until frames
 // reach the layer just before their point, too late for the GPU to finish
 // before the blank. The grid moves a sixteenth of the error a frame (at most
-// 0.2 ms) towards kPhaseWaitUs of margin.
-constexpr int kPhaseWaitUs = 4000, kPhaseStepUs = 200;
+// 0.2 ms) towards layer_margin_us of margin (tessera.ini, 8 ms by default, 4 ms without the layer's present thread).
+constexpr int kPhaseStepUs = 200;
 void host_layer_wait(int32_t margin_us) {
-    const int err = margin_us - kPhaseWaitUs;
+    const int err = margin_us - tessera::config().layer_margin_us;
     const int step = std::clamp(err / 16, -kPhaseStepUs, kPhaseStepUs);
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);

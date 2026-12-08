@@ -15,6 +15,8 @@ struct Config {
     int limiter_mode = 1;       // P1: 0 wait before Present, 1 low latency, 2 wait at frame start
     bool limiter_vblank = true;   // P1 modes 0/1, cap = refresh rate: lock presents to the display's vertical blanks
     int limiter_vblank_lead_us = 2000;  // starting lead of a present before its blank (adapted at run time)
+    int layer_margin_us = 8000;  // under DXVK: how long before its refresh the game's present reaches the Vulkan layer (4000 without vk_present_thread)
+    bool vk_present_thread = true;  // under DXVK: the Vulkan layer presents from its own thread, DXVK's never waits
     int limiter_tearline_us = 0;  // scan line sync (limiter_vblank, no V-Sync): present this long after the blank starts
     bool limiter_game_sleep = false;  // P1 mode 1: hold the game thread's frame start (Reflex, Anti-Lag 2, XeLL)
     bool console_clock = false;  // P7: the game's clock advances by the present cadence from frame start to frame start

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Layer smoke test: clean run + session check, then safe mode after two crashes.
-#   powershell -File tests/run_smoke.ps1 [-X86] [-PacingOnly] [-D3D11CallsOnly]   (after build.ps1)
-param([switch]$X86, [switch]$PacingOnly, [switch]$D3D11CallsOnly)
+#   powershell -File tests/run_smoke.ps1 [-X86] [-PacingOnly] [-D3D11CallsOnly] [-DxvkOnly]   (after build.ps1)
+param([switch]$X86, [switch]$PacingOnly, [switch]$D3D11CallsOnly, [switch]$DxvkOnly)
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 . "$root\tools\paths.ps1"
@@ -274,19 +274,22 @@ function CheckDxvkSatellite {
         $out = & "$run\d3d11_smoke.exe" --pacing
         $code = $LASTEXITCODE
         $out | Write-Host
-        $ok = $code -eq 0 -and "$out" -match 'median=([0-9.]+) ms' -and [double]$Matches[1] -ge 16
-        Check "DXVK: 60 FPS cap held (D3D11 limiter, Vulkan layer snaps)" $ok
+        $ok = $code -eq 0 -and "$out" -match 'median=([0-9.]+) ms' -and [double]$Matches[1] -ge 16 -and [double]$Matches[1] -le 17.5
+        Check "DXVK: 60 FPS cap held, no frame doubled (D3D11 limiter, Vulkan layer snaps)" $ok
         $logs = @(Get-ChildItem "$env:TESSERA_DATA_DIR\logs" -ErrorAction SilentlyContinue)
         $sat = $logs.Count -eq 1 -and (Select-String -Path $logs[0].FullName -Pattern "vulkan: satellite of the Tessera layer")
         $off = $logs.Count -eq 1 -and (Select-String -Path $logs[0].FullName -Pattern "owns the OSD and frame records")
         Check "DXVK: one log, satellite found its host, D3D11 layer handed off the display side" ($sat -and $off)
+        $own = $logs.Count -eq 1 -and (Select-String -Path $logs[0].FullName -Pattern "presents from its own thread")
+        Check "DXVK: the Vulkan layer presents from its own thread" $own
         Check "DXVK: one session file" (@(Get-ChildItem "$env:TESSERA_DATA_DIR\sessions" -ErrorAction SilentlyContinue).Count -eq 1)
     } finally { $env:TESSERA_DATA_DIR = $previousDataDir; Remove-Item Env:DXVK_LOG_PATH -ErrorAction SilentlyContinue }
 }
 
-if ($PacingOnly -or $D3D11CallsOnly) {
+if ($PacingOnly -or $D3D11CallsOnly -or $DxvkOnly) {
     if ($PacingOnly) { CheckPacing }
     if ($D3D11CallsOnly) { CheckD3D11Calls }
+    if ($DxvkOnly) { CheckDxvkSatellite }
     if ($fails) { exit 1 }
     exit 0
 }

@@ -77,6 +77,8 @@ enum TesseraRecordKind {
                                 // happened (within ~0.1 ms), 0 when qpc is only a later bound
     TESSERA_REC_DISPLAY = 18,   // the presenting window's monitor (written when it changes):
                                 // a = refresh rate in mHz, 0 unknown
+    TESSERA_REC_HOST_PRESENT = 19, // under DXVK (host.h): the D3D11 layer releasing the game's Present
+                                // to DXVK, qpc = then, a = limiter wait us, b = thread id
     TESSERA_REC_END = 0xFFFF,   // a = records dropped (ring overrun), bytes = records written
 };
 

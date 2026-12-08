@@ -462,6 +462,7 @@ struct VkChain {
     bool reflex = false;     // latency mode on and sleep mode set
     uint64_t next_id = 0;    // our last present id (ours only when the game gives none)
     uint64_t last_id = 0;    // id of the chain's last present, 0 none
+    uint32_t extra = 0;      // images added for the layer's present thread
 };
 constexpr int kVkDevs = 8, kVkChains = 16;
 VkDev g_vk_dev[kVkDevs];
@@ -570,13 +571,14 @@ BOOL CALLBACK show_start(PINIT_ONCE, void*, void**) {
 }
 
 // After a successful present of the paced chain (g_ring_lock held): queue it
-// for the waiter and give the OSD what reached the screen so far.
-void show_after_present(VkSwapchainKHR sc, uint64_t id, bool osd) {
+// for the waiter and give the OSD what reached the screen so far. `expect`:
+// the blank it is due on (pace_snap_expected right after its plan).
+void show_after_present(VkSwapchainKHR sc, uint64_t id, bool osd, int64_t expect) {
     InitOnceExecuteOnce(&g_show_once, show_start, nullptr, nullptr);
     if (!g_show_sem) return;
     const uint32_t count = ++g_show_count;
     const uint32_t put = g_show_put.load(std::memory_order_relaxed);
-    g_show[put % kShow] = {sc, id, count, tessera::pace_snap_expected()};
+    g_show[put % kShow] = {sc, id, count, expect};
     g_show_put.store(put + 1, std::memory_order_release);
     ReleaseSemaphore(g_show_sem, 1, nullptr);
     if (osd) {
@@ -616,6 +618,224 @@ bool vk_reflex_frame_start(VkChain* c) {
     }
     d->reflex_timeouts.store(0, std::memory_order_relaxed);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Under DXVK (vk_present_thread): the paced chain's present goes to a thread
+// of ours that waits for its point on the refresh grid and presents, so
+// DXVK's submit thread never waits inside vkQueuePresentKHR (a wait there held
+// back the next frame's submissions for as long as it lasted, so a wider
+// margin bought nothing; FF7R 2026-12-08). The queue is then used from two
+// threads: the layer's submits, wait-idles and presents all take
+// g_submit_lock. A present's result reaches the game with its next present;
+// swap chain and device teardown and the wait-idle calls first let the queued
+// presents go. Only plain presents are queued: one swap chain, known pNext
+// structures (present id, present mode, present fence), few semaphores.
+constexpr int32_t kStPresentInfo = 1000001001, kStPresentFenceInfo = 1000275001;
+struct VkPresentFenceInfo {  // VkSwapchainPresentFenceInfoKHR
+    int32_t sType;
+    const void* pNext;
+    uint32_t swapchainCount;
+    const VkFence* pFences;
+};
+SRWLOCK g_submit_lock = SRWLOCK_INIT;
+constexpr uint32_t kAsyncSems = 8, kAsyncSlots = 4, kAsyncQueued = 2;
+struct AsyncPresent {
+    VkHandle queue;
+    VkSwapchainKHR sc;
+    uint32_t image;
+    uint32_t sem_count;
+    uint64_t sems[kAsyncSems];
+    uint64_t id;  // present id to attach, 0 none
+    int32_t mode;
+    VkFence fence;
+    bool has_mode, has_fence;
+    bool traced, osd, show;
+    uint32_t fflags;
+    int64_t target, arrived;  // release point (0: none) and when the present came
+    int64_t expect;           // the blank it is due on (pace_snap_expected after its plan)
+    const void* chain;
+    VkChain* vc;
+};
+AsyncPresent g_async[kAsyncSlots];
+uint32_t g_async_put = 0, g_async_done = 0;  // under g_async_lock
+SRWLOCK g_async_lock = SRWLOCK_INIT;
+CONDITION_VARIABLE g_async_cv = CONDITION_VARIABLE_INIT;
+std::atomic<VkResult> g_async_result{kSuccess};  // first unreported non-success
+[[maybe_unused]] INIT_ONCE g_async_once = INIT_ONCE_STATIC_INIT;
+[[maybe_unused]] bool g_async_ok = false;
+// The layer's own queue for its presents (vkCreateDevice adds it to the game's
+// graphics family when the family has one to spare): on DXVK's queue a present
+// waits behind the next frame's work DXVK already submitted, and for DXVK's
+// submits to finish (queue access is externally synchronized).
+std::atomic<VkHandle> g_own_queue{nullptr};
+uint32_t g_own_family = UINT32_MAX;
+// The game's present copied, or false when it is not a plain one.
+[[maybe_unused]] bool async_copy(const VkPresentInfoKHR* info, uint64_t osd_sem, AsyncPresent& a) {
+    if (info->swapchainCount != 1 || !info->pImageIndices) return false;
+    if (info->waitSemaphoreCount + (osd_sem ? 1 : 0) > kAsyncSems) return false;
+    for (auto* p = static_cast<const VkIn*>(info->pNext); p; p = static_cast<const VkIn*>(p->pNext)) {
+        if (p->sType == kStPresentId) {
+            const auto* g = reinterpret_cast<const VkPresentIdKHR*>(p);
+            if (g->swapchainCount != 1) return false;
+            a.id = g->pPresentIds ? g->pPresentIds[0] : 0;
+        } else if (p->sType == kStPresentModeInfo) {
+            const auto* m = reinterpret_cast<const VkPresentModeInfo*>(p);
+            if (m->swapchainCount != 1 || !m->pPresentModes) return false;
+            a.has_mode = true;
+            a.mode = m->pPresentModes[0];
+        } else if (p->sType == kStPresentFenceInfo) {
+            const auto* f = reinterpret_cast<const VkPresentFenceInfo*>(p);
+            if (f->swapchainCount != 1 || !f->pFences) return false;
+            a.has_fence = true;
+            a.fence = f->pFences[0];
+        } else {
+            return false;
+        }
+    }
+    a.sc = info->pSwapchains[0];
+    a.image = info->pImageIndices[0];
+    // With the box, the present waits for our copy instead of the game's semaphores.
+    a.sem_count = osd_sem ? 1 : info->waitSemaphoreCount;
+    if (osd_sem) a.sems[0] = osd_sem;
+    else
+        for (uint32_t i = 0; i < info->waitSemaphoreCount; ++i) a.sems[i] = info->pWaitSemaphores[i];
+    return true;
+}
+
+void async_run(const AsyncPresent& a) {
+    const uint32_t waited = tessera::pace_snap_wait(a.target, a.arrived);
+    AcquireSRWLockExclusive(&g_ring_lock);
+    tessera::pace_snap_osd(a.chain, a.target, waited);
+    ReleaseSRWLockExclusive(&g_ring_lock);
+    const uint64_t index =
+        tessera::session_frame(waited, g_start_wait.exchange(0, std::memory_order_relaxed), a.fflags, a.traced);
+    if (a.osd) {
+        // The overlay's state is shared with the OSD draw on DXVK's thread (vk_osd_draw).
+        AcquireSRWLockExclusive(&g_ring_lock);
+        tessera::overlay::present_mark(index, a.fflags, false);
+        ReleaseSRWLockExclusive(&g_ring_lock);
+    }
+    const void* next = nullptr;
+    VkPresentFenceInfo pf;
+    VkPresentModeInfo pm;
+    VkPresentIdKHR pid;
+    if (a.has_fence) {
+        pf = {kStPresentFenceInfo, next, 1, &a.fence};
+        next = &pf;
+    }
+    if (a.has_mode) {
+        pm = {kStPresentModeInfo, next, 1, &a.mode};
+        next = &pm;
+    }
+    if (a.id) {
+        pid = {kStPresentId, next, 1, &a.id};
+        next = &pid;
+    }
+    VkResult one = kSuccess;
+    const VkPresentInfoKHR pi{kStPresentInfo, next, a.sem_count, a.sems, 1, &a.sc, &a.image, &one};
+    const PFN_QueuePresent fn = present_target();
+    VkHandle own = g_own_queue.load(std::memory_order_acquire);
+    if (own) {
+        uint32_t family = UINT32_MAX;
+        AcquireSRWLockShared(&g_queue_lock);
+        for (const QueueOwner& q : g_queues)
+            if (q.queue == a.queue) family = q.family;
+        ReleaseSRWLockShared(&g_queue_lock);
+        if (family != g_own_family) own = nullptr;
+    }
+    if (!own) AcquireSRWLockExclusive(&g_submit_lock);
+    ++t_depth;
+    const VkResult r = fn ? fn(own ? own : a.queue, &pi) : kDeviceLost;
+    --t_depth;
+    if (!own) ReleaseSRWLockExclusive(&g_submit_lock);
+    if (r == kSuccess || r == kSuboptimal) {
+        if (a.id) a.vc->last_id = a.id;
+        AcquireSRWLockExclusive(&g_ring_lock);
+        if (a.show) show_after_present(a.sc, a.id, a.osd, a.expect);
+        g_start_wait.store(tessera::pace_after_present_any(a.chain, ring_for(a.queue)), std::memory_order_relaxed);
+        ReleaseSRWLockExclusive(&g_ring_lock);
+        if (a.traced) tessera::session_frame_start();
+    }
+    if (r != kSuccess) {
+        VkResult none = kSuccess;
+        g_async_result.compare_exchange_strong(none, r, std::memory_order_relaxed);
+    }
+}
+
+DWORD WINAPI async_main(void*) {
+    // On time at the grid point: the wait ends in a spin, the wake-up must not queue behind the game.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    for (;;) {
+        AcquireSRWLockExclusive(&g_async_lock);
+        while (g_async_done == g_async_put) SleepConditionVariableSRW(&g_async_cv, &g_async_lock, INFINITE, 0);
+        const AsyncPresent a = g_async[g_async_done % kAsyncSlots];
+        ReleaseSRWLockExclusive(&g_async_lock);
+        async_run(a);
+        AcquireSRWLockExclusive(&g_async_lock);
+        ++g_async_done;
+        ReleaseSRWLockExclusive(&g_async_lock);
+        WakeAllConditionVariable(&g_async_cv);
+    }
+}
+
+[[maybe_unused]] BOOL CALLBACK async_start(PINIT_ONCE, void*, void**) {
+    if (HANDLE t = CreateThread(nullptr, 64 * 1024, async_main, nullptr, 0, nullptr)) {
+        CloseHandle(t);
+        g_async_ok = true;
+        tessera::logf("vulkan layer: presents from its own thread (DXVK's submit thread never waits)");
+    }
+    return TRUE;
+}
+
+// A call that needs `sc`'s queued presents made: the driver serializes calls
+// on a swap chain, so a vkWaitForPresentKHR for a queued present, or an
+// acquire with no free image (the one it needs waits in our queue), would hold
+// our present until it timed out (DXVK's frame thread: ~110 ms a frame).
+// Waits here until at most `allowed` of them (all up to `id`; UINT64_MAX: any)
+// are left, within `timeout` (ns; updated to what is left). False: timed out.
+[[maybe_unused]] bool async_wait_queued(VkSwapchainKHR sc, uint64_t id, uint32_t allowed, uint64_t& timeout) {
+    const ULONGLONG start = GetTickCount64();
+    AcquireSRWLockExclusive(&g_async_lock);
+    bool ok = true;
+    for (;;) {
+        uint32_t pending = 0;
+        for (uint32_t i = g_async_done; i != g_async_put; ++i) {
+            const AsyncPresent& a = g_async[i % kAsyncSlots];
+            if (a.sc == sc && (id == UINT64_MAX || (a.id && a.id <= id))) ++pending;
+        }
+        if (pending <= allowed) break;
+        const uint64_t spent_ns = (GetTickCount64() - start) * 1000000ull;
+        if (spent_ns >= timeout) {
+            ok = false;
+            break;
+        }
+        const uint64_t left_ms = (timeout - spent_ns) / 1000000ull + 1;
+        SleepConditionVariableSRW(&g_async_cv, &g_async_lock, left_ms > 0xFFFFFFF0ull ? INFINITE : static_cast<DWORD>(left_ms), 0);
+    }
+    ReleaseSRWLockExclusive(&g_async_lock);
+    if (ok && timeout != UINT64_MAX) {
+        const uint64_t spent_ns = (GetTickCount64() - start) * 1000000ull;
+        timeout = spent_ns >= timeout ? 0 : timeout - spent_ns;
+    }
+    return ok;
+}
+
+// Until every queued present was made. Never on the present thread itself.
+void async_flush() {
+    AcquireSRWLockExclusive(&g_async_lock);
+    while (g_async_done != g_async_put) SleepConditionVariableSRW(&g_async_cv, &g_async_lock, INFINITE, 0);
+    ReleaseSRWLockExclusive(&g_async_lock);
+}
+
+[[maybe_unused]] void async_queue(const AsyncPresent& a) {
+    AcquireSRWLockExclusive(&g_async_lock);
+    // A frame or two ahead at most: beyond that the game waits, as it would in the driver.
+    while (g_async_put - g_async_done >= kAsyncQueued) SleepConditionVariableSRW(&g_async_cv, &g_async_lock, INFINITE, 0);
+    g_async[g_async_put % kAsyncSlots] = a;
+    ++g_async_put;
+    ReleaseSRWLockExclusive(&g_async_lock);
+    WakeAllConditionVariable(&g_async_cv);
 }
 }  // namespace
 
@@ -670,10 +890,46 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
     // D6: the box goes into the image before the limiter's wait; the present
     // then waits for our copy instead of the game's semaphores.
     const bool osd = tessera::config().osd && tessera::pacing_main_chain(chain);
+    AcquireSRWLockExclusive(&g_submit_lock);
     const uint64_t osd_sem = osd ? vk_osd_draw(queue, info) : 0;
-    AcquireSRWLockExclusive(&g_ring_lock);
+    ReleaseSRWLockExclusive(&g_submit_lock);
     // Under DXVK the D3D11 layer paces the game thread; here only the snap to the display.
     const bool snap = tessera::session_has_host();
+#ifdef TESSERA_VULKAN_LAYER
+    // Not with injected Reflex: its sleep follows a present already made.
+    if (snap && vc && !vc->reflex && tessera::config().vk_present_thread && tessera::pacing_main_chain(chain)) {
+        InitOnceExecuteOnce(&g_async_once, async_start, nullptr, nullptr);
+        AsyncPresent a{};
+        if (g_async_ok && async_copy(info, osd_sem, a)) {
+            if (ids) {
+                if (a.id && a.id > vc->next_id) vc->next_id = a.id;
+                else if (!a.id && !vc->dev->game_ids) a.id = ++vc->next_id;
+            }
+            a.queue = queue;
+            a.traced = tessera::pacing_trace_chain(chain);
+            a.osd = osd;
+            a.show = a.id && vp.pending;
+            a.fflags = fflags;
+            a.chain = chain;
+            a.vc = vc;
+            LARGE_INTEGER q;
+            QueryPerformanceCounter(&q);
+            a.arrived = q.QuadPart;
+            AcquireSRWLockExclusive(&g_ring_lock);
+            a.target = tessera::pace_snap_plan(chain, &vp, q.QuadPart);
+            a.expect = tessera::pace_snap_expected();
+            ReleaseSRWLockExclusive(&g_ring_lock);
+            async_queue(a);
+            const VkResult r = g_async_result.exchange(kSuccess, std::memory_order_relaxed);
+            if (info->pResults) info->pResults[0] = r;
+            --t_depth;
+            return r;
+        }
+    }
+    // A present that could not be queued goes after the queued ones.
+    if (g_async_ok) async_flush();
+#endif
+    AcquireSRWLockExclusive(&g_ring_lock);
     const uint32_t waited = snap
                                 ? tessera::pace_snap_any(chain, vc ? &vp : nullptr)
                                 : tessera::pace_before_present_any(chain, ring_for(queue), vc ? &vp : nullptr);
@@ -708,13 +964,15 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
         with_osd.pWaitSemaphores = &osd_sem;
         use = &with_osd;
     }
+    AcquireSRWLockExclusive(&g_submit_lock);
     const VkResult r = fn(queue, use);
+    ReleaseSRWLockExclusive(&g_submit_lock);
     if (r == kSuccess || r == kSuboptimal) {
         if (id) vc->last_id = id;
         vk_reflex_frame_start(vc);  // the GPU hold stays: injected Reflex alone did not stop frames queueing
         AcquireSRWLockExclusive(&g_ring_lock);
         // The snap's V-Sync chain: when this present reaches the screen.
-        if (snap && id && vp.pending && tessera::pacing_main_chain(chain)) show_after_present(sc0, id, osd);
+        if (snap && id && vp.pending && tessera::pacing_main_chain(chain)) show_after_present(sc0, id, osd, tessera::pace_snap_expected());
         g_start_wait.store(tessera::pace_after_present_any(chain, ring_for(queue)),
                            std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&g_ring_lock);
@@ -749,6 +1007,8 @@ static void forget_sleep_device(VkHandle device);
 // Frees our fences and forgets the device's queues before the device goes.
 // The game has waited for its queues to go idle, which covers our submits.
 extern "C" void VKAPI Tessera_vkDestroyDevice(VkHandle device, const void* allocator) {
+    async_flush();
+    g_own_queue.store(nullptr, std::memory_order_release);
     if (device) {
         AcquireSRWLockExclusive(&g_ring_lock);
         if (g_ring.device == device || (g_ring.queue && !g_ring.device && queue_device(g_ring.queue) == device))
@@ -1355,7 +1615,10 @@ static uint64_t vk_osd_draw(VkHandle queue, const VkPresentInfoKHR* info) {
     tessera::overlay::Box b;
     const tessera::overlay::PixelKind kind = c ? vk_kind(c->format) : tessera::overlay::kNone;
     // The frame is counted even when the box cannot be drawn (it keeps the graph).
+    // g_ring_lock: the layer's present thread marks frames in the same overlay state.
+    AcquireSRWLockExclusive(&g_ring_lock);
     const bool fits = c && tessera::overlay::frame(static_cast<int>(c->width), static_cast<int>(c->height), "Vulkan", b);
+    ReleaseSRWLockExclusive(&g_ring_lock);
     static bool logged = false;
     if (fits && !c->made && !c->bad && family != UINT32_MAX) {
         c->bad = kind == tessera::overlay::kNone || !osd_make(*c, family);
@@ -1517,6 +1780,9 @@ extern "C" VkResult VKAPI Tessera_vkCreateSwapchainKHR(VkHandle device, const Vk
                                                        const void* alloc, VkSwapchainKHR* out) {
     const auto real_fn = real<PFN_CreateSwapchain>(tessera::exports::kvkCreateSwapchainKHR);
     if (!real_fn) return kDeviceLost;
+    // The old swap chain's queued presents first; their result was for it, not the new one.
+    async_flush();
+    g_async_result.store(kSuccess, std::memory_order_relaxed);
     // D6: transfer destination usage for the box's copy; refused, made as asked.
     tessera::config_load();
     bool osd = ci && out && tessera::config().osd && layer_on();
@@ -1533,10 +1799,31 @@ extern "C" VkResult VKAPI Tessera_vkCreateSwapchainKHR(VkHandle device, const Vk
         osd = phys && caps_fn && caps_fn(phys, ci->surface, &caps) == kSuccess && (caps.usage & kUsageTransferDst);
         if (!osd) tessera::logf("osd: the surface does not take transfer usage; no box on this swap chain");
     }
+    // One more image than asked while the present thread may hold one: DXVK
+    // acquires the next image on the thread that presents, right after; with
+    // none free it would wait for ours and that thread would not be spared.
+    uint32_t extra = 0;  // set below, once the chain is one the layer records
+    auto add_extra = [&] {
+#ifdef TESSERA_VULKAN_LAYER
+    if (tessera::config().vk_present_thread && tessera::session_has_host()) {
+        VkHandle phys = nullptr;
+        AcquireSRWLockShared(&g_osd_lock);
+        for (const DevPhys& dp : g_dev_phys)
+            if (dp.device == device) phys = dp.phys;
+        ReleaseSRWLockShared(&g_osd_lock);
+        const auto caps_fn = real<PFN_SurfaceCaps>(tessera::exports::kvkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+        VkSurfaceCaps caps{};
+        if (phys && caps_fn && caps_fn(phys, ci->surface, &caps) == kSuccess &&
+            (!caps.max_images || ci->minImageCount + 1 <= caps.max_images))
+            extra = 1;
+    }
+#endif
+    };
     auto fn = [&](VkHandle dev, const VkSwapchainCreateInfoKHR* info, const void* a, VkSwapchainKHR* o) {
-        if (osd && !(info->imageUsage & kUsageTransferDst)) {
+        if ((osd && !(info->imageUsage & kUsageTransferDst)) || extra) {
             VkSwapchainCreateInfoKHR with = *info;
-            with.imageUsage |= kUsageTransferDst;
+            if (osd) with.imageUsage |= kUsageTransferDst;
+            with.minImageCount += extra;
             return real_fn(dev, &with, a, o);
         }
         return real_fn(dev, info, a, o);
@@ -1562,6 +1849,7 @@ extern "C" VkResult VKAPI Tessera_vkCreateSwapchainKHR(VkHandle device, const Vk
     VkDev* d = vk_dev(device);
     ReleaseSRWLockShared(&g_vk_lock);
     if (!d && !tessera::config().limiter_vblank) return record_osd(fn(device, ci, alloc, out));
+    add_extra();
     bool reflex = d && d->set_sleep && !find_in(ci->pNext, kStSwapchainLatency);
     VkSwapchainLatencyCreateInfoNV latency{kStSwapchainLatency, ci->pNext, 1};
     VkSwapchainCreateInfoKHR mine = *ci;
@@ -1590,6 +1878,7 @@ extern "C" VkResult VKAPI Tessera_vkCreateSwapchainKHR(VkHandle device, const Vk
             c.mode = ci->presentMode;
             c.reflex = slept;
             c.next_id = c.last_id = 0;
+            c.extra = extra;
             c.sc = *out;
             break;
         }
@@ -1598,6 +1887,7 @@ extern "C" VkResult VKAPI Tessera_vkCreateSwapchainKHR(VkHandle device, const Vk
 }
 
 extern "C" void VKAPI Tessera_vkDestroySwapchainKHR(VkHandle device, VkSwapchainKHR sc, const void* alloc) {
+    async_flush();  // no queued present may outlive its swap chain
     if (sc) {
         AcquireSRWLockExclusive(&g_vk_lock);
         if (VkChain* c = vk_chain(sc)) *c = VkChain{};
@@ -1896,7 +2186,64 @@ extern "C" VkResult VKAPI Layer_vkCreateDevice(VkHandle phys, const VkDeviceCrea
         t_dev_next = after;
         t_next_create = next;
         t_next_gdpa = gdpa;
-        r = Tessera_vkCreateDevice(phys, ci, alloc, out);
+        // One more queue in the graphics family for the present thread.
+        struct QueueInfo {  // VkDeviceQueueCreateInfo
+            int32_t sType;
+            const void* pNext;
+            uint32_t flags, family, count;
+            const float* priorities;
+        };
+        struct FamilyProps {  // VkQueueFamilyProperties
+            uint32_t flags, count, timestamp_bits, granularity[3];
+        };
+        using PFN_FamilyProps = void(VKAPI*)(VkHandle, uint32_t*, FamilyProps*);
+        constexpr uint32_t kMaxInfos = 16, kMaxPriorities = 64, kGraphics = 1;
+        QueueInfo infos[kMaxInfos];
+        float priorities[kMaxPriorities];
+        FamilyProps fams[kMaxInfos] = {};
+        uint32_t n_fam = kMaxInfos;
+        int add = -1;
+        const auto fam_fn = reinterpret_cast<PFN_FamilyProps>(gipa(owner.instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+        const auto* given = static_cast<const QueueInfo*>(ci->pQueueCreateInfos);
+        tessera::config_load();
+        if (tessera::config().vk_present_thread && fam_fn && given && ci->queueCreateInfoCount <= kMaxInfos) {
+            fam_fn(phys, &n_fam, fams);
+            for (uint32_t i = 0; i < ci->queueCreateInfoCount && add < 0; ++i) {
+                const QueueInfo& q = given[i];
+                if (!q.flags && q.family < n_fam && (fams[q.family].flags & kGraphics) && q.count < fams[q.family].count &&
+                    q.count + 1 <= kMaxPriorities && q.priorities)
+                    add = static_cast<int>(i);
+            }
+        }
+        VkDeviceCreateInfo with = *ci;
+        if (add >= 0) {
+            for (uint32_t i = 0; i < ci->queueCreateInfoCount; ++i) infos[i] = given[i];
+            QueueInfo& q = infos[add];
+            for (uint32_t i = 0; i < q.count; ++i) priorities[i] = q.priorities[i];
+            priorities[q.count] = 1.0f;
+            q.priorities = priorities;
+            ++q.count;
+            with.pQueueCreateInfos = infos;
+        }
+        r = Tessera_vkCreateDevice(phys, &with, alloc, out);
+        if (r == kSuccess && add >= 0) {
+            // A queue the layer gets itself: the loader's dispatch pointer is set
+            // through its callback (VK_LOADER_DATA_CALLBACK), else copied from the device.
+            const auto get_queue = reinterpret_cast<PFN_GetDeviceQueue>(gdpa(*out, "vkGetDeviceQueue"));
+            VkHandle q = nullptr;
+            if (get_queue) get_queue(*out, infos[add].family, infos[add].count - 1, &q);
+            if (q) {
+                using PFN_SetLoaderData = VkResult(VKAPI*)(VkHandle, void*);
+                PFN_SetLoaderData set_data = nullptr;
+                for (auto* s = static_cast<const InBase*>(ci->pNext); s; s = s->pNext)
+                    if (s->sType == kStLoaderDeviceInfo && reinterpret_cast<const LayerCreateInfo<LayerDeviceLink>*>(s)->function == 1)
+                        set_data = reinterpret_cast<PFN_SetLoaderData>(reinterpret_cast<const LayerCreateInfo<LayerDeviceLink>*>(s)->link);
+                if (!set_data || set_data(*out, q) != kSuccess) *static_cast<void**>(q) = *static_cast<void**>(*out);
+                g_own_family = infos[add].family;
+                g_own_queue.store(q, std::memory_order_release);
+                tessera::logf("vulkan layer: own present queue (family %u, index %u)", g_own_family, infos[add].count - 1);
+            }
+        }
         t_dev_link = nullptr;
         t_dev_next = nullptr;
         t_next_create = nullptr;
@@ -1957,6 +2304,115 @@ extern "C" VkResult VKAPI Tessera_vkNegotiateLoaderLayerInterfaceVersion(Negotia
 }
 #endif
 
+#ifdef TESSERA_VULKAN_LAYER
+// vk_present_thread: the device's queues are shared with the present thread,
+// so the game's queue calls take g_submit_lock (uncontended but for a present
+// in progress); the wait-idles first let the queued presents go. Next layer's
+// functions of the layer's one device, set when the game looks them up.
+namespace {
+using PFN_QueueSubmitAny = VkResult(VKAPI*)(VkHandle, uint32_t, const void*, VkFence);  // also vkQueueBindSparse
+using PFN_WaitIdle = VkResult(VKAPI*)(VkHandle);                                        // queue or device
+std::atomic<PFN_QueueSubmitAny> g_next_submit{nullptr}, g_next_submit2{nullptr}, g_next_submit2khr{nullptr},
+    g_next_bind_sparse{nullptr};
+std::atomic<PFN_WaitIdle> g_next_queue_idle{nullptr}, g_next_device_idle{nullptr};
+
+VkResult locked_submit(const std::atomic<PFN_QueueSubmitAny>& next, VkHandle queue, uint32_t n, const void* s,
+                       VkFence fence) {
+    const PFN_QueueSubmitAny fn = next.load(std::memory_order_acquire);
+    if (!fn) return kDeviceLost;
+    AcquireSRWLockExclusive(&g_submit_lock);
+    const VkResult r = fn(queue, n, s, fence);
+    ReleaseSRWLockExclusive(&g_submit_lock);
+    return r;
+}
+VkResult locked_idle(const std::atomic<PFN_WaitIdle>& next, VkHandle h) {
+    const PFN_WaitIdle fn = next.load(std::memory_order_acquire);
+    if (!fn) return kDeviceLost;
+    async_flush();
+    AcquireSRWLockExclusive(&g_submit_lock);
+    const VkResult r = fn(h);
+    ReleaseSRWLockExclusive(&g_submit_lock);
+    return r;
+}
+VkResult VKAPI Layer_vkQueueSubmit(VkHandle q, uint32_t n, const void* s, VkFence f) {
+    return locked_submit(g_next_submit, q, n, s, f);
+}
+VkResult VKAPI Layer_vkQueueSubmit2(VkHandle q, uint32_t n, const void* s, VkFence f) {
+    return locked_submit(g_next_submit2, q, n, s, f);
+}
+VkResult VKAPI Layer_vkQueueSubmit2KHR(VkHandle q, uint32_t n, const void* s, VkFence f) {
+    return locked_submit(g_next_submit2khr, q, n, s, f);
+}
+VkResult VKAPI Layer_vkQueueBindSparse(VkHandle q, uint32_t n, const void* s, VkFence f) {
+    return locked_submit(g_next_bind_sparse, q, n, s, f);
+}
+VkResult VKAPI Layer_vkQueueWaitIdle(VkHandle q) { return locked_idle(g_next_queue_idle, q); }
+VkResult VKAPI Layer_vkDeviceWaitIdle(VkHandle d) { return locked_idle(g_next_device_idle, d); }
+std::atomic<PFN_WaitForPresent> g_next_wait_present{nullptr};
+VkResult VKAPI Layer_vkWaitForPresentKHR(VkHandle d, VkSwapchainKHR sc, uint64_t id, uint64_t timeout) {
+    const PFN_WaitForPresent fn = g_next_wait_present.load(std::memory_order_acquire);
+    if (!fn) return kDeviceLost;
+    if (!async_wait_queued(sc, id, 0, timeout)) return kTimeout;
+    return fn(d, sc, id, timeout);
+}
+// vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, index):
+// the driver would hold it, and our present behind it, while the image it
+// needs waits in our queue: the swap chain's queued presents go first.
+using PFN_AcquireNext = VkResult(VKAPI*)(VkHandle, VkSwapchainKHR, uint64_t, uint64_t, uint64_t, uint32_t*);
+// The images added for the present thread (VkChain::extra) stay free for it.
+bool acquire_wait(VkSwapchainKHR sc, uint64_t& timeout) {
+    uint32_t extra = 0;
+    AcquireSRWLockShared(&g_vk_lock);
+    if (const VkChain* c = vk_chain(sc)) extra = c->extra;
+    ReleaseSRWLockShared(&g_vk_lock);
+    return async_wait_queued(sc, UINT64_MAX, extra, timeout);
+}
+std::atomic<PFN_AcquireNext> g_next_acquire{nullptr};
+VkResult VKAPI Layer_vkAcquireNextImageKHR(VkHandle d, VkSwapchainKHR sc, uint64_t timeout, uint64_t sem, uint64_t fence,
+                                           uint32_t* index) {
+    const PFN_AcquireNext fn = g_next_acquire.load(std::memory_order_acquire);
+    if (!fn) return kDeviceLost;
+    if (!acquire_wait(sc, timeout)) return timeout ? kTimeout : kNotReady;
+    return fn(d, sc, timeout, sem, fence, index);
+}
+struct AcquireInfo {  // VkAcquireNextImageInfoKHR
+    int32_t sType;
+    const void* pNext;
+    VkSwapchainKHR swapchain;
+    uint64_t timeout, semaphore, fence;
+    uint32_t deviceMask;
+};
+using PFN_AcquireNext2 = VkResult(VKAPI*)(VkHandle, const AcquireInfo*, uint32_t*);
+std::atomic<PFN_AcquireNext2> g_next_acquire2{nullptr};
+VkResult VKAPI Layer_vkAcquireNextImage2KHR(VkHandle d, const AcquireInfo* info, uint32_t* index) {
+    const PFN_AcquireNext2 fn = g_next_acquire2.load(std::memory_order_acquire);
+    if (!fn) return kDeviceLost;
+    if (!info) return fn(d, info, index);
+    AcquireInfo mine = *info;
+    if (!acquire_wait(mine.swapchain, mine.timeout)) return mine.timeout ? kTimeout : kNotReady;
+    return fn(d, &mine, index);
+}
+
+template <class F>
+PFN_vkVoidFunction wrap_queue_call(std::atomic<F>& next, PFN_vkVoidFunction p, F mine) {
+    next.store(reinterpret_cast<F>(p), std::memory_order_release);
+    return reinterpret_cast<PFN_vkVoidFunction>(mine);
+}
+PFN_vkVoidFunction queue_function(const char* name, PFN_vkVoidFunction p) {
+    if (!strcmp(name, "vkQueueSubmit")) return wrap_queue_call(g_next_submit, p, &Layer_vkQueueSubmit);
+    if (!strcmp(name, "vkQueueSubmit2")) return wrap_queue_call(g_next_submit2, p, &Layer_vkQueueSubmit2);
+    if (!strcmp(name, "vkQueueSubmit2KHR")) return wrap_queue_call(g_next_submit2khr, p, &Layer_vkQueueSubmit2KHR);
+    if (!strcmp(name, "vkQueueBindSparse")) return wrap_queue_call(g_next_bind_sparse, p, &Layer_vkQueueBindSparse);
+    if (!strcmp(name, "vkQueueWaitIdle")) return wrap_queue_call(g_next_queue_idle, p, &Layer_vkQueueWaitIdle);
+    if (!strcmp(name, "vkDeviceWaitIdle")) return wrap_queue_call(g_next_device_idle, p, &Layer_vkDeviceWaitIdle);
+    if (!strcmp(name, "vkWaitForPresentKHR")) return wrap_queue_call(g_next_wait_present, p, &Layer_vkWaitForPresentKHR);
+    if (!strcmp(name, "vkAcquireNextImageKHR")) return wrap_queue_call(g_next_acquire, p, &Layer_vkAcquireNextImageKHR);
+    if (!strcmp(name, "vkAcquireNextImage2KHR")) return wrap_queue_call(g_next_acquire2, p, &Layer_vkAcquireNextImage2KHR);
+    return nullptr;
+}
+}  // namespace
+#endif
+
 PFN_vkVoidFunction own_device_function(const char* name, PFN_vkVoidFunction p) {
     if (!strcmp(name, "vkGetDeviceQueue")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetDeviceQueue);
     if (!strcmp(name, "vkGetDeviceQueue2")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetDeviceQueue2);
@@ -1988,6 +2444,10 @@ extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetDeviceProcAddr(VkHandle device,
     if (!strcmp(name, "vkGetDeviceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetDeviceProcAddr);
     if (!strncmp(name, "vkLatency", 9) || !strcmp(name, "vkSetLatencyMarkerNV"))
         return latency_function(device, name, p);
+#ifdef TESSERA_VULKAN_LAYER
+    if (device)
+        if (const PFN_vkVoidFunction w = queue_function(name, p)) return w;
+#endif
     return own_device_function(name, p);
 }
 
