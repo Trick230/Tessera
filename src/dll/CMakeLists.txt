@@ -47,7 +47,8 @@ set(layer_sources
   uecvars.cpp
   passprof.cpp
   taa.cpp
-  ngx.cpp)
+  ngx.cpp
+  upscale12.cpp)
 
 add_library(tessera_d3d11 SHARED ${layer_sources} ${d3d11_exports})
 add_library(tessera_dxgi SHARED ${layer_sources} ${dxgi_exports})

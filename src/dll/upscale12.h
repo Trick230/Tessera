@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Q3: FSR 3.1 and XeSS for a D3D11 game, through a D3D12 device of our own on
+// the game's adapter. The inputs are copied into textures both APIs share,
+// the upscaler runs on our D3D12 queue, and the D3D11 queue waits for it on
+// the GPU (a shared fence): the CPU never waits for the GPU. The official
+// DLLs (amd_fidelityfx_*_dx12.dll, libxess.dll) come from Tessera's download
+// cache and are loaded only when a game's setting asks for them.
+#pragma once
+
+#include "ngx.h"
+
+namespace tessera::up12 {
+constexpr int kFsr = 2, kXess = 3;  // the `upscaler` values this backend serves
+
+// Loads the backend's DLL and makes the D3D12 device for dev's adapter (once; false when unavailable, logged).
+bool init(ID3D11Device* dev, int backend);
+// The upscaler for these sizes (render size up to max_render, output size out); remade when they change.
+bool prepare(ID3D11DeviceContext* ctx, unsigned max_render_w, unsigned max_render_h, unsigned out_w, unsigned out_h);
+// Records the upscale: D3D11 copies, the D3D12 work, the D3D11 queue's wait, the output copy.
+// Changes the compute stage's shader, t0 and u0 (the caller keeps the game's state safe).
+bool evaluate(ID3D11DeviceContext* ctx, const ngx::Inputs& in);
+// The backend's DLLs are in the download cache (a file check, no load): without them it cannot run.
+bool files_present(int backend);
+// The device is going away: waits (bounded) for our queue, then releases everything.
+void release();
+}  // namespace tessera::up12

@@ -19,6 +19,7 @@
 #include "config.h"
 #include "log.h"
 #include "ngx.h"
+#include "upscale12.h"
 #include "vtable.h"
 
 namespace tessera {
@@ -454,7 +455,7 @@ void upscale_release() {
     release(g_up.dm_copy);
     g_dm_src = nullptr;
     g_dm_written = 0;
-    ngx::release();
+    if (config().upscaler == 1) ngx::release(); else up12::release();
     g_up = {};
     for (ViewWrite& v : g_views) v = {};
     for (PendingMap& p : g_pending) p = {};
@@ -527,7 +528,8 @@ bool upscale_pipeline(ID3D11Device* dev) {
         return false;
     }
     upscale_pipeline_up(dev, compile);
-    g_up.ok = ngx::init(dev);
+    // 1 DLSS (the driver's NGX runtime), 2 FSR 3.1, 3 XeSS (both through the D3D12 bridge).
+    g_up.ok = config().upscaler == 1 ? ngx::init(dev) : up12::init(dev, config().upscaler);
     if (!g_up.ok) g_view_bytes = 0;  // no more view buffer copies at Map/Unmap
     return g_up.ok;
 }
@@ -702,7 +704,8 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
     // Upscaling: the feature is made once for the largest render size (the targets' size), the render
     // size of each frame passed as a sub-rectangle, so dynamic resolution does not remake it.
     ok = ok && rw && rh && rw <= td.Width && rh <= td.Height &&
-         ngx::prepare(ctx, up ? td.Width : rw, up ? td.Height : rh, ow, oh);
+         (config().upscaler == 1 ? ngx::prepare(ctx, up ? td.Width : rw, up ? td.Height : rh, ow, oh)
+                                 : up12::prepare(ctx, up ? td.Width : rw, up ? td.Height : rh, ow, oh));
     if (!ok && !why) why = rw && rh && rw <= td.Width && rh <= td.Height ? "feature" : "view size";
     ID3D11DeviceContext1* ctx1 = nullptr;
     if (ok) ok = SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&ctx1)));
@@ -725,8 +728,9 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
                               rw, rh,
                               j[0] * static_cast<float>(rw) * 0.5f, j[1] * static_cast<float>(rh) * -0.5f,
                               // history reset after a frame of the game's own TAA, and at camera cuts
-                              g_up.dirty || vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f};
-        ok = ngx::evaluate(ctx, in_ngx);
+                              g_up.dirty || vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f,
+                              srv[1]};
+        ok = config().upscaler == 1 ? ngx::evaluate(ctx, in_ngx) : up12::evaluate(ctx, in_ngx);
         if (!ok) why = "evaluate";
         if (ok && vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f) ++g_up.cuts;
         if (ok && up) {

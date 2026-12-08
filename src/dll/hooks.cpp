@@ -27,6 +27,7 @@
 #include "session.h"
 #include "host.h"
 #include "texture_quality.h"
+#include "upscale12.h"
 #include "vtable.h"
 #include "workset.h"
 
@@ -861,7 +862,9 @@ void on_device(ID3D11Device* dev, UINT create_flags) {
     const bool ok = vt_hook(g_create_buffer, dev) && vt_hook(g_create_tex2d, dev) && vt_hook(g_create_srv, dev);
     logf("device fl 0x%x flags 0x%x tiled tier %u, device hooks %s", r.a, create_flags, r.b, ok ? "ok" : "FAILED");
     // Only with the TAA hashes known: without them the game keeps its own TAA, unbiased.
-    if (config().upscaler && config().upscaler_scale < 100 && config().taa_ps[0]) {
+    // FSR and XeSS also need their DLLs in the cache, or the game keeps its TAA.
+    const bool can_upscale = config().upscaler == 1 || up12::files_present(config().upscaler);
+    if (config().upscaler && can_upscale && config().upscaler_scale < 100 && config().taa_ps[0]) {
         g_lod_bias = log2f(static_cast<float>(config().upscaler_scale) / 100.0f);
         if (!vt_hook(g_create_sampler, dev)) logf("upscaler: sampler hook FAILED, no texture LOD bias");
     }
