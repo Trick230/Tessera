@@ -72,6 +72,13 @@ wchar_t g_safe_path[MAX_PATH];
 const HostApi* g_host = nullptr;          // satellite: the host's API
 std::atomic<bool> g_handed_off{false};  // host: the satellite paces
 bool g_vk_layer_env = false;            // host: the Vulkan layer was enabled for this process (logged at init)
+bool g_reshade = false;                 // host: ReShade loaded beside DXVK (logged at init)
+// ReShade, moved off dxgi.dll by the app (DXVK owns that name), under ReShade's own name.
+#ifdef _WIN64
+constexpr wchar_t kReShadeDll[] = L"ReShade64.dll";
+#else
+constexpr wchar_t kReShadeDll[] = L"ReShade32.dll";
+#endif
 
 // Host, handed off (diagnostics): the game thread's present cadence, which
 // the satellite no longer paces directly. Logged every 10 s.
@@ -347,6 +354,7 @@ BOOL CALLBACK init_once(PINIT_ONCE, void*, void**) {
     config_load();
     config_log();
     if (g_vk_layer_env) logf("vulkan: environment set for Tessera's Vulkan layer (tessera_vklayer.json); a satellite line follows if the loader took it");
+    if (g_reshade) logf("reshade: %ls loaded at process start; it hooks D3D11/DXGI above Tessera, DXVK runs below", kReShadeDll);
     if (config().process) apply_process_tweaks();
 
     g_ring = static_cast<Slot*>(VirtualAlloc(nullptr, kRing * sizeof(Slot), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -425,7 +433,8 @@ bool env_append(const wchar_t* name, const wchar_t* value, bool front) {
 
 // Host (host.h): with tessera_vklayer.json next to this DLL (installed with
 // DXVK), the Vulkan loader of this process loads Tessera's layer into every
-// instance made from now on: DXVK's among them. Kernel32 only: DllMain.
+// instance made from now on: DXVK's among them. Kernel32 only: DllMain (ReShade is loaded the way
+// an import of the game would be, so its own DllMain runs under the loader lock as it always did).
 void session_enable_vk_layer() {
     wchar_t dir[MAX_PATH], json[MAX_PATH];
     const DWORD n = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), dir, MAX_PATH);
@@ -437,6 +446,14 @@ void session_enable_vk_layer() {
     if (GetFileAttributesW(json) == INVALID_FILE_ATTRIBUTES) return;
     g_vk_layer_env = env_append(L"VK_ADD_LAYER_PATH", dir, true) &&
                      env_append(L"VK_INSTANCE_LAYERS", L"VK_LAYER_TESSERA_limiter", false);
+    // ReShade moved off dxgi.dll by the app is loaded now, when the game's imports would have
+    // loaded it as dxgi.dll: it hooks D3D11/DXGI above Tessera as before (its D3D11 add-ons keep
+    // working) and DXVK translates its output with the game's. Not as a Vulkan layer: ReShade then
+    // also hooks D3D11 and runs twice, once per API, with different settings.
+    wchar_t reshade[MAX_PATH];
+    if (_snwprintf_s(reshade, _TRUNCATE, L"%s\\%s", dir, kReShadeDll) >= 0 &&
+        GetFileAttributesW(reshade) != INVALID_FILE_ATTRIBUTES)
+        g_reshade = LoadLibraryW(reshade) != nullptr;
     // DXVK reads dxvk.conf and writes its logs in the working directory, which a
     // launcher may set elsewhere: its config from beside the game, no log files
     // in the game folder (uninstall leaves nothing). Variables already set stay.
