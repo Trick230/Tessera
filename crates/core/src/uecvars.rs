@@ -408,7 +408,10 @@ pub fn streaming_profile(vram_mb: u32, dxvk: bool) -> Vec<(&'static str, f64)> {
     // cap is ignored, as in the community fix.
     let mut v = vec![("r.Streaming.MaxNumTexturesToStreamPerFrame", 3.0)];
     if vram_mb >= 6144 {
+        // DXVK takes the same ~550 MB off the pool up to 12 GB cards (a 10 GB card's ~9.2 GB budget
+        // would not hold 5700 + DXVK); from 13 GB of budget there is room for it.
         v.push(("r.Streaming.PoolSize", match (vram_mb >= 9216, dxvk) {
+            (true, true) if vram_mb < 13312 => 5150.0,
             (true, _) => 5700.0,
             (false, false) => 2850.0,
             (false, true) => 2300.0,
@@ -649,7 +652,9 @@ mod tests {
         let pool = |mb, dxvk| streaming_profile(mb, dxvk).iter().find(|v| v.0 == "r.Streaming.PoolSize").map(|v| v.1);
         assert_eq!(pool(8192, false), Some(2850.0));
         assert_eq!(pool(8192, true), Some(2300.0));
-        assert_eq!(pool(12288, true), Some(5700.0));
+        assert_eq!(pool(9400, false), Some(5700.0));
+        assert_eq!(pool(9400, true), Some(5150.0));
+        assert_eq!(pool(15000, true), Some(5700.0));
     }
 
     /// Real executable, when installed (TESSERA_UE_EXE=<path>).
