@@ -19,6 +19,7 @@ use tessera_core::scan::{self, ShaderApi};
 use tessera_core::shader_check::{self, ShaderCheck};
 use tessera_core::pipeline_warm;
 use tessera_core::nvidia_limit;
+use tessera_core::upscalers;
 use tessera_core::{paths, session, GameInfo};
 
 slint::include_modules!();
@@ -918,6 +919,8 @@ struct GameView {
     recordings: [Option<tessera_core::recording::Status>; 4],
     pak_key: Option<Option<(tessera_core::scan::PakKeySource, bool)>>,
     disk_cache: Option<tessera_core::driver::NvidiaGameCache>,
+    /// Q1: the upscaler DLLs the game ships (none listed for anti-cheat games).
+    upscalers: Vec<upscalers::Found>,
 }
 
 fn is_unreal(game: &GameInfo) -> bool {
@@ -947,6 +950,7 @@ impl GameView {
             recordings: ShaderApi::SELECTABLE.map(|api| tessera_core::recording::status(exe, api)),
             pak_key: is_unreal(game).then(|| tessera_core::scan::unreal_key_status(exe)),
             disk_cache: nvidia.and_then(|index| index.game(exe)),
+            upscalers: if game.anticheat.is_empty() { upscalers::find(&game.entry.root) } else { Vec::new() },
         }
     }
 }
@@ -987,6 +991,114 @@ fn driver_limit_view(game: &GameInfo) -> (DriverLimit, Option<(PathBuf, Vec<u32>
     (view, Some((exe, fps)))
 }
 
+
+/// The game shown now: its root, executable (for the DLSS driver profile) and the presets offered.
+static UPSCALERS: Mutex<Option<(PathBuf, Option<PathBuf>, Vec<u32>)>> = Mutex::new(None);
+
+/// DLSS presets offered: game default, the newest the DLL has, then the transformer models.
+const DLSS_PRESETS: [u32; 6] = [0, nvidia_limit::DLSS_PRESET_LATEST, 10, 11, 12, 13];
+
+fn dlss_preset_name(p: u32) -> String {
+    match p {
+        0 => "Game default".into(),
+        nvidia_limit::DLSS_PRESET_LATEST => "Latest".into(),
+        1..=26 => format!("Preset {}", (b'A' + (p - 1) as u8) as char),
+        _ => format!("{p}"),
+    }
+}
+
+/// Q1: the upscaler DLLs the game ships and the DLSS preset in its driver profile.
+fn upscalers_view(exe: Option<&Path>, found: &[upscalers::Found]) -> (Upscalers, Vec<u32>) {
+    if found.is_empty() {
+        return (Upscalers::default(), Vec::new());
+    }
+    let swapped = found.iter().any(upscalers::Found::swapped);
+    let names: Vec<String> = found.iter().map(|f| {
+        let family = match f.family {
+            upscalers::Family::Dlss => "DLSS",
+            upscalers::Family::Xess => "XeSS",
+            upscalers::Family::Fsr => "FSR",
+        };
+        let name = f.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        match f.original_version {
+            Some(o) => format!("{family} {name} {} (was {})", upscalers::version_text(f.version), upscalers::version_text(Some(o))),
+            None => format!("{family} {name} {}", upscalers::version_text(f.version)),
+        }
+    }).collect();
+    let help = format!(
+        "In this game: {}. On: the current official DLLs (downloaded once from NVIDIA, Intel and AMD, each \
+         checked by its SHA-256) replace these; ones already as new are left alone. Off: the originals come \
+         back. Change it with the game closed.",
+        names.join("; ")
+    );
+    let dlss = has_nvidia() && found.iter().any(|f| f.family == upscalers::Family::Dlss) && exe.is_some();
+    let mut presets = DLSS_PRESETS.to_vec();
+    let applied = exe.and_then(nvidia_limit::dlss_applied);
+    presets.extend(applied.filter(|a| !presets.contains(a)));
+    let index = presets.iter().position(|&p| p == applied.unwrap_or(0)).unwrap_or(0) as i32;
+    let options: Vec<SharedString> = presets.iter().map(|&p| dlss_preset_name(p).into()).collect();
+    let view = Upscalers {
+        present: true,
+        swapped,
+        help: help.into(),
+        dlss,
+        presets: ModelRc::new(VecModel::from(options)),
+        preset_index: index,
+        preset_help: "Written to the game's NVIDIA driver profile, like the NVIDIA app's DLSS override: the \
+            game's DLSS runs with this preset. K and J: transformer models for quality and balanced; L and M: \
+            for performance and ultra performance. Change it with the game closed; Game default puts the \
+            profile back as it was."
+            .into(),
+    };
+    (view, presets)
+}
+
+/// Swaps the game's upscaler DLLs (downloading the official ones first) or puts the originals back.
+fn upscalers_action(ui: &MainWindow, state: &Shared, view_idx: i32, on: bool) {
+    if ui.get_busy() {
+        return;
+    }
+    let target = {
+        let st = state.lock().unwrap();
+        st.view.get(view_idx as usize).map(|&gi| (st.games[gi].entry.root.clone(), st.games[gi].exe.clone()))
+    };
+    let Some((root, exe)) = target else { return };
+    if exe.as_deref().is_some_and(tessera_core::warm::is_running) {
+        ui.set_status_text("Close the game first: its upscaler DLLs are changed only while it is not running".into());
+        return;
+    }
+    ui.set_busy(true);
+    ui.set_status_text(if on { "Downloading and swapping upscaler DLLs…" } else { "Putting the original upscaler DLLs back…" }.into());
+    let weak = ui.as_weak();
+    let state = state.clone();
+    std::thread::spawn(move || {
+        let msg = if on {
+            let found = upscalers::find(&root);
+            match upscalers::fetch(&upscalers::needed(&found)).and_then(|()| upscalers::swap(&found)) {
+                Ok(r) if r.swapped.is_empty() => "The game's upscaler DLLs are already current".to_string(),
+                Ok(r) => format!("{} upscaler DLL(s) updated; the originals are kept beside them", r.swapped.len()),
+                Err(e) => format!("Could not update the upscaler DLLs: {e}"),
+            }
+        } else {
+            match upscalers::restore(&root) {
+                Ok(n) => format!("{n} original upscaler DLL(s) back"),
+                Err(e) => format!("Could not put the upscaler DLLs back: {e}"),
+            }
+        };
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_busy(false);
+            let mut st = state.lock().unwrap();
+            match visible_index(&st, &root).filter(|_| st.shown_root.as_ref() == Some(&root)) {
+                Some(i) => request_view(&ui, &state, &mut st, i, true), // the switch shows what is on disk
+                None => {
+                    invalidate_view(&mut st, &root);
+                    start_view_worker(&ui, &state, &mut st);
+                }
+            }
+            ui.set_status_text(msg.into());
+        });
+    });
+}
 static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn visible_index(st: &State, root: &Path) -> Option<i32> {
@@ -1019,14 +1131,17 @@ fn show_requested_view(ui: &MainWindow, st: &mut State) {
     });
 
     let (driver_limit, driver_lists) = driver_limit_view(game);
+    let (upscalers, presets) = upscalers_view(game.exe.as_deref(), &view.upscalers);
 
     // Publish the models and selection together before the next frame.
     SESSION_GEN.fetch_add(1, Ordering::Relaxed);
     *SETTINGS.lock().unwrap() = lists;
     *DRIVER_LIMIT.lock().unwrap() = driver_lists;
+    *UPSCALERS.lock().unwrap() = Some((game.entry.root.clone(), game.exe.clone(), presets));
     ui.set_session(view.session.clone());
     ui.set_settings(settings);
     ui.set_driver_limit(driver_limit);
+    ui.set_upscalers(upscalers);
     ui.set_shader_states(shaders);
     ui.set_selected(index);
     st.shown_root = st.requested_root.take();
@@ -1903,6 +2018,10 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let (w, s) = (ui.as_weak(), state.clone());
+        ui.on_upscalers_changed(move |i, on| upscalers_action(&w.unwrap(), &s, i, on));
+    }
+    {
+        let (w, s) = (ui.as_weak(), state.clone());
         ui.on_select(move |i| request_view(&w.unwrap(), &s, &mut s.lock().unwrap(), i, false));
     }
     {
@@ -1996,6 +2115,36 @@ fn main() -> Result<(), slint::PlatformError> {
                         let mut view = ui.get_driver_limit();
                         view.index = fps.iter().position(|&f| f == applied).unwrap_or(0) as i32;
                         ui.set_driver_limit(view);
+                    }
+                    ui.set_status_text(msg.into());
+                });
+            });
+        });
+    }
+    {
+        // Q1: the DLSS preset in the NVIDIA driver profile, written off the UI thread with the game closed.
+        let w = ui.as_weak();
+        ui.on_dlss_preset_changed(move |_i, index| {
+            let Some((root, Some(exe), presets)) = UPSCALERS.lock().unwrap().clone() else { return };
+            let target = presets.get(index as usize).copied().unwrap_or(0);
+            let w = w.clone();
+            std::thread::spawn(move || {
+                let result = if tessera_core::warm::is_running(&exe) {
+                    Err("close the game first".to_string())
+                } else if target == 0 {
+                    nvidia_limit::dlss_remove(&exe).map(|()| "DLSS preset: the game's own again.".to_string())
+                } else {
+                    nvidia_limit::dlss_apply(&exe, target).map(|()| {
+                        format!("DLSS {} set in the NVIDIA driver profile. Applies the next time the game starts.", dlss_preset_name(target))
+                    })
+                };
+                let msg = result.unwrap_or_else(|e| format!("Could not change the driver profile: {e}"));
+                let applied = nvidia_limit::dlss_applied(&exe).unwrap_or(0);
+                let _ = w.upgrade_in_event_loop(move |ui| {
+                    if UPSCALERS.lock().unwrap().as_ref().is_some_and(|(shown, _, _)| *shown == root) {
+                        let mut view = ui.get_upscalers();
+                        view.preset_index = presets.iter().position(|&p| p == applied).unwrap_or(0) as i32;
+                        ui.set_upscalers(view);
                     }
                     ui.set_status_text(msg.into());
                 });

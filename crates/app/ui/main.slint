@@ -136,6 +136,18 @@ export struct DriverLimit {
     help: string,
 }
 
+// Q1: the game's own DLSS/XeSS/FSR DLLs, swapped for current official ones (app only, game closed).
+export struct Upscalers {
+    present: bool,
+    swapped: bool,
+    help: string,
+    // A DLSS DLL is there and the GPU is NVIDIA: the driver profile's preset override.
+    dlss: bool,
+    presets: [string],
+    preset-index: int,
+    preset-help: string,
+}
+
 // tessera.ini switches for an installed game.
 export struct GameSettings {
     present: bool,
@@ -818,6 +830,35 @@ component Group inherits Reveal {
     }
 }
 
+// Q1 rows: the game's upscaler DLLs and the DLSS preset in the driver profile.
+component UpscalerRows inherits VerticalLayout {
+    in property <Upscalers> upscalers;
+    in property <bool> busy;
+    callback changed(bool);
+    callback preset-changed(int);
+    PropRow {
+        label: "Current upscaler DLLs";
+        help: root.upscalers.help;
+        Toggle {
+            checked: root.upscalers.swapped;
+            controlled: true;  // a refused change (game running, failed download) leaves it as the folder is
+            enabled: !root.busy;
+            toggled => { root.changed(!root.upscalers.swapped); }
+        }
+    }
+    if root.upscalers.dlss: PropRow {
+        label: "DLSS preset (NVIDIA driver)";
+        help: root.upscalers.preset-help;
+        Stepper {
+            width: 170px;
+            enabled: !root.busy;
+            model: root.upscalers.presets;
+            current-index: root.upscalers.preset-index;
+            selected => { root.preset-changed(self.current-index); }
+        }
+    }
+}
+
 // A section that opens and closes: a chevron that turns, and the title.
 component Disclosure inherits Rectangle {
     in property <string> text;
@@ -969,6 +1010,7 @@ component Detail inherits Rectangle {
     in property <SessionInfo> session;
     in property <GameSettings> settings;
     in property <DriverLimit> driver-limit;
+    in property <Upscalers> upscalers;
     in property <ShaderState> shaders;
     in property <bool> accepts-recording;
     in property <string> recording-api;
@@ -1006,6 +1048,8 @@ component Detail inherits Rectangle {
     callback dxvk-changed(bool);
     callback prepare-quality();
     callback driver-limit-changed(int);
+    callback upscalers-changed(bool);
+    callback dlss-preset-changed(int);
     // Header actions: the API to prepare shaders for, install, prepare, uninstall.
     in property <[string]> shader-apis;
     in-out property <int> shader-api-index;
@@ -1359,6 +1403,16 @@ component Detail inherits Rectangle {
                         }
                     }
                         }
+                        if root.upscalers.present: Group {
+                            title: "Upscalers";
+                            delay: 120ms;
+                            UpscalerRows {
+                                upscalers: root.upscalers;
+                                busy: root.busy;
+                                changed(on) => { root.upscalers-changed(on); }
+                                preset-changed(i) => { root.dlss-preset-changed(i); }
+                            }
+                        }
                         Disclosure { text: "Advanced"; open <=> root.show-advanced; }
                         if root.show-advanced: Group {
                             title: "Frame pacing";
@@ -1618,6 +1672,23 @@ component Detail inherits Rectangle {
                         }
                     }
                 }
+                // Upscaler DLLs the game ships: swapped by the app with the game closed, nothing enters the game.
+                if root.tab == 1 && root.upscalers.present && !root.settings.present: HorizontalLayout {
+                    alignment: start;
+                    VerticalLayout {
+                        preferred-width: 720px;
+                        max-width: 720px;
+                        Group {
+                            title: "Upscalers";
+                            UpscalerRows {
+                                upscalers: root.upscalers;
+                                busy: root.busy;
+                                changed(on) => { root.upscalers-changed(on); }
+                                preset-changed(i) => { root.dlss-preset-changed(i); }
+                            }
+                        }
+                    }
+                }
                 if (root.tab == 1 || root.tab == 4) && !root.settings.present: Text {
                     color: Theme.dim;
                     font-size: 14px;
@@ -1691,6 +1762,7 @@ export component MainWindow inherits Window {
     in property <GameSettings> settings;
     in property <ShaderStates> shader-states;
     in property <DriverLimit> driver-limit;
+    in property <Upscalers> upscalers;
     in property <AppTheme> app-theme;
     in property <[string]> game-folders;
     in property <[string]> library-folders;
@@ -1728,6 +1800,8 @@ export component MainWindow inherits Window {
     callback layer-api-changed(int, string);
     callback prepare-quality(int);
     callback driver-limit-changed(int, int);
+    callback upscalers-changed(int, bool);
+    callback dlss-preset-changed(int, int);
 
     property <length> row-h: 40px;
     property <bool> has-sel: root.selected >= 0 && root.selected < root.games.length;
@@ -1877,6 +1951,7 @@ export component MainWindow inherits Window {
                     session: root.session;
                     settings: root.settings;
                     driver-limit: root.driver-limit;
+                    upscalers: root.upscalers;
                     busy: root.busy;
                     // D3D12 recording helps only from a second session: kept out of the app (tool only).
                     accepts-recording: root.shader-api == "Vulkan";
@@ -1905,6 +1980,8 @@ export component MainWindow inherits Window {
                     dxvk-changed(on) => { root.dxvk-changed(root.selected, on); }
                     prepare-quality => { root.prepare-quality(root.selected); }
                     driver-limit-changed(index) => { root.driver-limit-changed(root.selected, index); }
+                    upscalers-changed(on) => { root.upscalers-changed(root.selected, on); }
+                    dlss-preset-changed(index) => { root.dlss-preset-changed(root.selected, index); }
                 }
                 if !root.has-sel: VerticalLayout {
                     vertical-stretch: 1;

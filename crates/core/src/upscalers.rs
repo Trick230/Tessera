@@ -193,8 +193,14 @@ fn added(dir: &Path) -> Vec<String> {
 
 /// `VS_FIXEDFILEINFO.dwFileVersion` of a PE file, as `[major, minor, build, revision]`.
 pub fn file_version(path: &Path) -> Option<[u16; 4]> {
-    let data = fs::read(path).ok()?;
-    version_in(&data)
+    use object::{Object, ObjectSection};
+    let file = fs::File::open(path).ok()?;
+    // SAFETY: read-only mapping of a file this process does not modify.
+    let map = unsafe { memmap2::Mmap::map(&file).ok()? };
+    // Only the resource section is read (DLSS's DLL is ~60 MB).
+    let pe = object::File::parse(&*map).ok()?;
+    let rsrc = pe.section_by_name(".rsrc")?.data().ok()?;
+    version_in(rsrc)
 }
 
 fn version_in(data: &[u8]) -> Option<[u16; 4]> {
