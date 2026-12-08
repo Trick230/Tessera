@@ -396,6 +396,7 @@ struct Upscale {
     DXGI_FORMAT tone_fmt;
     ID3D11Buffer* view_copy;         // the view uniform buffer with the output size as the view size
     ID3D11Buffer* rect;              // full-screen rectangle (DrawRectangleParameters) at output size
+    ID3D11Buffer* view_rows;         // view rows 121-122 at output size, copied into view_copy
     UINT rect_w, rect_h;
     ID3D11Buffer* dm_copy;           // the device mapping pass's constants, reading the full-size image
     UINT dm_bytes;
@@ -445,6 +446,7 @@ void upscale_release() {
     release(g_up.tone);
     release(g_up.view_copy);
     release(g_up.rect);
+    release(g_up.view_rows);
     release(g_up.dm_copy);
     g_dm_src = nullptr;
     g_dm_written = 0;
@@ -504,7 +506,8 @@ void upscale_pipeline_up(ID3D11Device* dev, pD3DCompile compile) {
     rd.ByteWidth = 64;
     g_up.up_ok = g_up.down_cs && g_up.resid_cs && SUCCEEDED(dev->CreateSamplerState(&sd, &g_up.linear)) &&
                  SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &g_up.params)) &&
-                 SUCCEEDED(dev->CreateBuffer(&rd, nullptr, &g_up.rect));
+                 SUCCEEDED(dev->CreateBuffer(&rd, nullptr, &g_up.rect)) &&
+                 SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &g_up.view_rows));
     if (!g_up.up_ok) logf("upscaler: full-size post processing not set up");
 }
 
@@ -847,7 +850,7 @@ bool tone_begin(ID3D11DeviceContext* ctx) {
         cs_save(ctx, cs);
         set_params(ctx, fw, fh, static_cast<float>(g_up.rw), static_cast<float>(g_up.rh),
                    1.0f / static_cast<float>(g_up.low_w), 1.0f / static_cast<float>(g_up.low_h),
-                   config().upscaler_debug == 1 ? 1.0f : 0.0f);
+                   config().upscaler_debug >= 1 ? 1.0f : 0.0f);
         ID3D11ShaderResourceView* in[3] = {g_up.full_srv, scene, g_up.low_srv};
         ctx->CSSetShader(g_up.resid_cs, nullptr, 0);
         ctx->CSSetShaderResources(0, 3, in);
@@ -859,11 +862,13 @@ bool tone_begin(ID3D11DeviceContext* ctx) {
         ID3D11ShaderResourceView* no_srv[3] = {};
         ctx->CSSetUnorderedAccessViews(0, 1, &no_uav, nullptr);
         ctx->CSSetShaderResources(0, 3, no_srv);
-        // The view buffer as the game wrote it, with the output size as the view size.
+        // The view buffer as the game wrote it, with the output size as the view size. The two
+        // rows go in by a buffer copy: a boxed UpdateSubresource1 into the constant buffer left
+        // the render size there on NVIDIA (FF7R: the bloom read at render size, a ghost at 67%).
         ctx->CopyResource(g_up.view_copy, view);
         alignas(16) const float rows[8] = {0, 0, 0, 0, fw, fh, 1.0f / fw, 1.0f / fh};
-        const D3D11_BOX box = {(kRowViewSize - 1) * 16, 0, 0, (kRowViewSize + 1) * 16, 1, 1};
-        ctx1->UpdateSubresource1(g_up.view_copy, 0, &box, rows, 0, 0, 0);
+        ctx->UpdateSubresource(g_up.view_rows, 0, nullptr, rows, 0, 0);
+        ctx->CopySubresourceRegion(g_up.view_copy, 0, (kRowViewSize - 1) * 16, 0, 0, g_up.view_rows, 0, nullptr);
         if (g_up.rect_w != g_up.full_w || g_up.rect_h != g_up.full_h) {
             alignas(16) const float r[16] = {fw, fh, 0, 0, fw, fh, 0, 0, 1.0f / fw, 1.0f / fh, 1.0f / fw, 1.0f / fh,
                                              0, 0, 0, 0};
@@ -891,6 +896,12 @@ bool tone_begin(ID3D11DeviceContext* ctx) {
         ctx->VSSetConstantBuffers(2, 1, &g_up.rect);
         ctx->PSSetShaderResources(0, 1, &g_up.post_srv);
         ctx->PSSetConstantBuffers(1, 1, &g_up.view_copy);
+        if (config().upscaler_debug == 2) {
+            // Diagnostics: the bloom input (t1) unbound, so it reads black.
+            ctx->PSGetShaderResources(1, 1, &s.ps_t1);
+            ID3D11ShaderResourceView* none = nullptr;
+            ctx->PSSetShaderResources(1, 1, &none);
+        }
         g_up.tone_target = tr;
     }
     static int s_logged = 0;
@@ -919,6 +930,8 @@ void tone_end(ID3D11DeviceContext* ctx) {
     ctx->VSSetConstantBuffers(2, 1, &s.vs_cb2);
     ctx->PSSetShaderResources(0, 1, &s.ps_t0);
     ctx->PSSetConstantBuffers(1, 1, &s.ps_cb1);
+    if (config().upscaler_debug == 2) ctx->PSSetShaderResources(1, 1, &s.ps_t1);
+    if (s.ps_t1) s.ps_t1->Release();
     for (ID3D11RenderTargetView* v : s.rtv)
         if (v) v->Release();
     for (IUnknown* u : {static_cast<IUnknown*>(s.dsv), static_cast<IUnknown*>(s.vs_cb2),
@@ -990,6 +1003,22 @@ bool devicemap_begin(ID3D11DeviceContext* ctx) {
         ctx->PSSetShaderResources(1, 1, &g_up.tone_srv);
         ctx->PSSetConstantBuffers(0, 1, &g_up.dm_copy);
         ++g_up.devicemaps;
+        static bool s_dm_logged = false;
+        if (!s_dm_logged) {
+            // Its shader and every input, once: a render-size input it samples at output size shows as a ghost.
+            s_dm_logged = true;
+            logf("upscaler: device mapping ps %016llx, cb0 %u bytes", static_cast<unsigned long long>(ps_hash(g_bound_ps)),
+                 bd.ByteWidth);
+            ID3D11ShaderResourceView* srv[8] = {};
+            ctx->PSGetShaderResources(0, 8, srv);
+            for (int i = 0; i < 8; ++i) {
+                if (!srv[i]) continue;
+                char a[160];
+                describe_view(srv[i], a, sizeof a);
+                logf("upscaler:   t%d %s", i, a);
+                srv[i]->Release();
+            }
+        }
     } else {
         ++g_up.no_devicemap;
     }
