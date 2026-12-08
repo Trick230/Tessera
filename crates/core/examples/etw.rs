@@ -10,6 +10,7 @@
 //! that thread's chains; ETW_DEBUG=1 counts events by provider and opcode.
 //! ETW_CHAINS=<n> prints n stack chains per thread (default 3).
 //! ETW_THREADS=<n> lists n threads per slow frame (default 5).
+//! ETW_ECORE_FROM=<cpu> first E-core logical CPU (default 16) for the P/E sample split.
 //! Windows only (the trace is read with the system's ETW consumer API).
 
 #[cfg(not(windows))]
@@ -132,6 +133,11 @@ mod win {
         fn QueryDosDeviceW(name: *const u16, target: *mut u16, max: u32) -> u32;
     }
 
+    fn ecore_from() -> u32 {
+        static FROM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *FROM.get_or_init(|| std::env::var("ETW_ECORE_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(16))
+    }
+
     const MODE_EVENT_RECORD: u32 = 0x1000_0000;
     const MODE_RAW_TIMESTAMP: u32 = 0x0000_1000;
 
@@ -149,6 +155,11 @@ mod win {
         stacks: Vec<Vec<(u32, u64)>>,
         wait_ticks: i64,
         wait_reasons: HashMap<i8, i64>,
+        // Of wait_ticks, the time switched out while still ready to run (preempted: CPU contention).
+        ready_ticks: i64,
+        // Samples on P-cores and on E-cores (logical CPUs from ETW_ECORE_FROM, default 16: i7-13700F).
+        on_p: u32,
+        on_e: u32,
         woken_by: HashMap<u32, u32>,
     }
 
@@ -255,6 +266,7 @@ mod win {
                     let m = image_at(&s.images, s.pid, ip).unwrap_or(u32::MAX);
                     let w = s.win[f].entry(tid).or_default();
                     w.samples += 1;
+                    if (r.buffer_context & 0xFF) >= ecore_from() { w.on_e += 1 } else { w.on_p += 1 }
                     *w.leaf_modules.entry(m).or_default() += 1;
                     w.stacks.push(Vec::new());
                     let idx = w.stacks.len() - 1;
@@ -277,6 +289,8 @@ mod win {
             } else if p == THREAD && op == 36 {
                 let (new_tid, old_tid) = (u32_at(data, 0), u32_at(data, 4));
                 let reason = data.get(12).copied().unwrap_or(0) as i8;
+                // OldThreadState 1 = Ready: switched out while runnable.
+                let reason = if data.get(14).copied() == Some(1) { -1 } else { reason };
                 s.running.insert(r.buffer_context as u8, new_tid);
                 if s.game_threads.contains(&old_tid) {
                     s.out_since.insert(old_tid, (ts, reason));
@@ -294,6 +308,9 @@ mod win {
                             if ov > 0 {
                                 let w = s.win[i].entry(new_tid).or_default();
                                 w.wait_ticks += ov;
+                                if why == -1 {
+                                    w.ready_ticks += ov;
+                                }
                                 *w.wait_reasons.entry(why).or_default() += ov;
                             }
                         }
@@ -586,10 +603,13 @@ mod win {
                 wakers.sort_by(|a, b| b.1.cmp(a.1));
                 let wakers: Vec<String> = wakers.iter().take(3).map(|(by, n)| format!("{} x{n}", tname(**by))).collect();
                 println!(
-                    "  {:<24} cpu ~{:>3} ms  waited {:>5.1} ms  leaf: {}{}",
+                    "  {:<24} cpu ~{:>3} ms (P {} E {})  waited {:>5.1} ms (ready {:.1})  leaf: {}{}",
                     tname(**tid),
                     t.samples,
+                    t.on_p,
+                    t.on_e,
                     ms(t.wait_ticks),
+                    ms(t.ready_ticks),
                     mods.join(", "),
                     if wakers.is_empty() { String::new() } else { format!("  woken by {}", wakers.join(", ")) }
                 );
