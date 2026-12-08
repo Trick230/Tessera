@@ -710,7 +710,13 @@ uint64_t host_frame_index() { return tessera::g_frame_index.fetch_add(1, std::me
 // 0.2 ms) towards layer_margin_us of margin (tessera.ini, 8 ms by default, 4 ms without the layer's present thread).
 constexpr int kPhaseStepUs = 200;
 void host_layer_wait(int32_t margin_us) {
-    const int err = margin_us - tessera::config().layer_margin_us;
+    // At most 2/3 of the frame: a frame cannot reach the layer more than a
+    // frame early (above 120 FPS 8 ms would be out of reach and the grid
+    // would drift for good).
+    const int64_t interval = tessera::limiter::interval_us();
+    int target = tessera::config().layer_margin_us;
+    if (interval > 0) target = static_cast<int>(std::min<int64_t>(target, interval * 2 / 3));
+    const int err = margin_us - target;
     const int step = std::clamp(err / 16, -kPhaseStepUs, kPhaseStepUs);
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);

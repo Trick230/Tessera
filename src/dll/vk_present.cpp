@@ -670,6 +670,20 @@ std::atomic<VkResult> g_async_result{kSuccess};  // first unreported non-success
 // submits to finish (queue access is externally synchronized).
 std::atomic<VkHandle> g_own_queue{nullptr};
 uint32_t g_own_family = UINT32_MAX;
+
+// The present thread needs the own queue in the family `queue` presents from:
+// on the game's queue its presents wait behind the next frame (measured worse
+// than waiting in DXVK's present). A family with one queue (common on AMD)
+// keeps the synchronous path.
+[[maybe_unused]] bool own_queue_for(VkHandle queue) {
+    if (!g_own_queue.load(std::memory_order_acquire)) return false;
+    uint32_t family = UINT32_MAX;
+    AcquireSRWLockShared(&g_queue_lock);
+    for (const QueueOwner& q : g_queues)
+        if (q.queue == queue) family = q.family;
+    ReleaseSRWLockShared(&g_queue_lock);
+    return family == g_own_family;
+}
 // The game's present copied, or false when it is not a plain one.
 [[maybe_unused]] bool async_copy(const VkPresentInfoKHR* info, uint64_t osd_sem, AsyncPresent& a) {
     if (info->swapchainCount != 1 || !info->pImageIndices) return false;
@@ -897,7 +911,8 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
     const bool snap = tessera::session_has_host();
 #ifdef TESSERA_VULKAN_LAYER
     // Not with injected Reflex: its sleep follows a present already made.
-    if (snap && vc && !vc->reflex && tessera::config().vk_present_thread && tessera::pacing_main_chain(chain)) {
+    if (snap && vc && !vc->reflex && tessera::config().vk_present_thread && tessera::pacing_main_chain(chain) &&
+        own_queue_for(queue)) {
         InitOnceExecuteOnce(&g_async_once, async_start, nullptr, nullptr);
         AsyncPresent a{};
         if (g_async_ok && async_copy(info, osd_sem, a)) {
@@ -1805,7 +1820,7 @@ extern "C" VkResult VKAPI Tessera_vkCreateSwapchainKHR(VkHandle device, const Vk
     uint32_t extra = 0;  // set below, once the chain is one the layer records
     auto add_extra = [&] {
 #ifdef TESSERA_VULKAN_LAYER
-    if (tessera::config().vk_present_thread && tessera::session_has_host()) {
+    if (tessera::config().vk_present_thread && tessera::session_has_host() && g_own_queue.load(std::memory_order_acquire)) {
         VkHandle phys = nullptr;
         AcquireSRWLockShared(&g_osd_lock);
         for (const DevPhys& dp : g_dev_phys)

@@ -197,12 +197,15 @@ focus, the primary monitor).
   shows `scan line` while it holds.
 - Under DXVK (the layer's `d3d11.dll` with DXVK's chained behind it and `tessera_vklayer.dll` +
   `tessera_vklayer.json` beside them, which the layer enables for its own process), the D3D11 limiter paces
-  the game's presenting thread and the Vulkan layer only snaps DXVK's presents to the refresh grid. The
-  game's present reaches the layer `layer_margin_us` before its point (default 8000; 1000-12000), so a frame
-  DXVK hands over a few milliseconds late still makes its refresh. `vk_present_thread=1` (on by default): the
-  layer copies DXVK's present and returns at once; a thread of its own waits for the point and presents on a
-  queue of its own (one more queue in the game's graphics family, when the family has one to spare), with one
-  more swap chain image, so DXVK's thread never waits and no present queues behind the next frame's work.
+  the game's presenting thread and the Vulkan layer only snaps DXVK's presents to the refresh grid, with the
+  limiter's rule: a cap at the refresh rate or a whole fraction of it, within 0.5% (others, and Auto, go out
+  as they come). The game's present reaches the layer `layer_margin_us` before its point (default 8000;
+  1000-12000; at most 2/3 of the frame interval, so 5.6 ms at 120 FPS), so a frame DXVK hands over a few
+  milliseconds late still makes its refresh. `vk_present_thread=1` (on by default): the layer copies DXVK's
+  present and returns at once; a thread of its own waits for the point and presents on a queue of its own
+  (one more queue in the game's graphics family), with one more swap chain image, so DXVK's thread never
+  waits and no present queues behind the next frame's work. When the family has no queue to spare (common on
+  AMD) the wait stays inside DXVK's present: on DXVK's own queue the presents waited behind the next frame.
   With `vk_present_thread=0` the wait happens inside DXVK's present and the margin defaults to 4000. The log
   shows `vulkan layer: own present queue` and `vulkan layer: presents from its own thread`. FF7R at 80 FPS on
   240 Hz, 2 runs each: refreshes missed in play 8/min (wait inside DXVK, 4 ms) -> 1.4-3/min (own thread and

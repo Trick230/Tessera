@@ -86,6 +86,8 @@ void set_vblank_lead(int lead_us);
 void hold_until(int64_t deadline);
 // Moves the present grid by `qpc` ticks at the next paced frame (any thread).
 void shift_grid(int64_t qpc);
+// The cap's frame interval in microseconds (0: no cap yet), any thread.
+int64_t interval_us();
 
 // Scan line sync (a clock with `tearing`): without V-Sync a present flips at
 // once, wherever the scan out is, and the tear sits there. With the cap
