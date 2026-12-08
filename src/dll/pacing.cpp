@@ -628,6 +628,10 @@ int64_t pace_snap_plan(const void* chain, const VkPacing* vk, int64_t now) {
     if (!vb_sample(nullptr, &vt, &per) || per <= 0) return 0;
     const int64_t interval = g_qpc_freq * 1000 / rate;  // rate in mHz
     const int64_t n = std::max<int64_t>(1, (interval + per / 2) / per);
+    // As the limiter's lock: only a cap at the refresh rate or a whole fraction
+    // of it, within 0.5% (144 on 240 Hz would be held to 120, Auto below a VRR
+    // refresh to every blank); otherwise DXVK's presents go out as they come.
+    if (std::abs(interval - n * per) * 200 > interval) return 0;
     const bool tearing = vk && vk->tearing && g_window_covers.load(std::memory_order_relaxed);
     // A V-Sync present shows at the first blank after the GPU finished the
     // frame: the widest lead (3/4 of a refresh, as the limiter's) leaves the GPU

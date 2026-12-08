@@ -167,6 +167,7 @@ constexpr int kHeavyRun = 3;    // consecutive long frames that count as a new l
 
 SRWLOCK g_lock = SRWLOCK_INIT;
 std::atomic<int64_t> g_shift{0};  // shift_grid, applied by the next paced frame
+std::atomic<int64_t> g_interval_us{0};  // interval_us()
 std::atomic<bool> g_reset{false};  // applied by the next paced frame
 std::atomic<const void*> g_primary{nullptr};  // written under g_lock, read anywhere
 std::atomic<int> g_vblank_lead{0};  // microseconds, the starting lead
@@ -536,6 +537,7 @@ bool select(const void* chain, int rate, int mode, int64_t now) {
         g_rate = rate;
         g_mode = mode;
         g_interval = g_freq * 1000 / rate;
+        g_interval_us.store(1000000000LL / rate, std::memory_order_relaxed);  // rate in mHz
         clear_timing();
     }
     if (g_reset.exchange(false, std::memory_order_acquire)) clear_timing();
@@ -810,6 +812,8 @@ Stats stats() {
 void set_vblank_lead(int lead_us) { g_vblank_lead.store(lead_us, std::memory_order_relaxed); }
 void hold_until(int64_t deadline) { wait_until(deadline, false); }
 void shift_grid(int64_t qpc) { g_shift.fetch_add(qpc, std::memory_order_relaxed); }
+
+int64_t interval_us() { return g_interval_us.load(std::memory_order_relaxed); }
 
 void set_tearline(int tearline_us) { g_tearline.store(tearline_us, std::memory_order_relaxed); }
 
