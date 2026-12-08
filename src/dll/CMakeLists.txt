@@ -45,7 +45,8 @@ set(layer_sources
   residency.cpp
   rtpool.cpp
   uecvars.cpp
-  passprof.cpp)
+  passprof.cpp
+  taa.cpp)
 
 add_library(tessera_d3d11 SHARED ${layer_sources} ${d3d11_exports})
 add_library(tessera_dxgi SHARED ${layer_sources} ${dxgi_exports})

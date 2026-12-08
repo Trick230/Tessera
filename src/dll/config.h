@@ -32,6 +32,8 @@ struct Config {
     int max_frame_latency = 0;  // P3: DXGI maximum frame latency, 0 = leave the game's
     bool d3d11_call_diagnostics = false;
     bool gpu_pass_profile = false;  // D7: GPU time per pass, slow frames logged with the passes that grew (diagnostics)
+    bool taa_probe = false;     // Q2 step 1: log the TAA draw and the passes after it (diagnostics)
+    char taa_probe_ps[256] = {};  // its pixel shader hashes (hex, comma separated)
     int vram_budget_mb = 0;     // M1: highest VRAM budget reported to the game, 0 = the real one
     bool flip_model = false;    // P2: windowed blit swapchains become flip model (+ tearing)
     bool d3d11_prefer_11_1 = false;  // experiment: try feature level 11_1 before the game's 11_0 request
