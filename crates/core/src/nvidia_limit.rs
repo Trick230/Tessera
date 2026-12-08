@@ -20,6 +20,22 @@ const PRERENDER_LIMIT: u32 = 0x007B_A09E;
 const IDS: [u32; 3] = [FRL_FPS, VSYNC_MODE, PRERENDER_LIMIT];
 /// Highest Max Frame Rate the driver takes.
 pub const MAX_FPS: u32 = 1023;
+/// NGX_DLSS_SR_OVERRIDE_ID (1 = the driver overrides the game's DLSS Super Resolution settings)
+/// and NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION_ID (NvApiDriverSettings.h).
+const DLSS_SR_OVERRIDE: u32 = 0x10E4_1E01;
+const DLSS_SR_PRESET: u32 = 0x10E4_1DF3;
+/// DLSS render preset values: 1 = A ... 15 = O; `DLSS_PRESET_LATEST` = the newest the DLL has.
+pub const DLSS_PRESET_LATEST: u32 = 0x00FF_FFFF;
+
+/// A group of profile settings Tessera writes together, with its own backup.
+struct Feature {
+    /// Backup file suffix (`<exe>.json` for the frame limit, kept as it was).
+    suffix: &'static str,
+    ids: &'static [u32],
+}
+const LIMIT: Feature = Feature { suffix: "", ids: &IDS };
+const DLSS: Feature = Feature { suffix: ".dlss", ids: &[DLSS_SR_OVERRIDE, DLSS_SR_PRESET] };
+const FEATURES: [&Feature; 2] = [&LIMIT, &DLSS];
 
 const DRS_SET_SETTING: u32 = 0x577D_D202;
 const DRS_SAVE_SETTINGS: u32 = 0xFCBC_7E14;
@@ -70,20 +86,20 @@ fn exe_name(exe: &Path) -> Result<String, String> {
     exe.file_name().and_then(|n| n.to_str()).map(str::to_owned).ok_or_else(|| "invalid executable name".into())
 }
 
-fn backup_path(exe: &Path) -> Result<PathBuf, String> {
-    Ok(crate::paths::data_dir().join("nvidia").join(format!("{}.json", exe_name(exe)?.to_lowercase())))
+fn backup_path(exe: &Path, f: &Feature) -> Result<PathBuf, String> {
+    Ok(crate::paths::data_dir().join("nvidia").join(format!("{}{}.json", exe_name(exe)?.to_lowercase(), f.suffix)))
 }
 
-fn load_backup(exe: &Path) -> Option<Backup> {
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(backup_path(exe).ok()?).ok()?).ok()?;
+fn load_backup(exe: &Path, f: &Feature) -> Option<Backup> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(backup_path(exe, f).ok()?).ok()?).ok()?;
     let before = v["before"].as_array()?.iter().map(|e| {
         Some((e["id"].as_u64()? as u32, e["value"].as_u64().map(|x| x as u32)))
     }).collect::<Option<Vec<_>>>()?;
     Some(Backup { created: v["created"].as_str().map(str::to_owned), before, fps: v["fps"].as_u64()? as u32 })
 }
 
-fn save_backup(exe: &Path, b: &Backup) -> Result<(), String> {
-    let path = backup_path(exe)?;
+fn save_backup(exe: &Path, f: &Feature, b: &Backup) -> Result<(), String> {
+    let path = backup_path(exe, f)?;
     let before: Vec<_> = b.before.iter().map(|(id, v)| serde_json::json!({ "id": id, "value": v })).collect();
     let v = serde_json::json!({ "created": b.created, "before": before, "fps": b.fps });
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -92,7 +108,12 @@ fn save_backup(exe: &Path, b: &Backup) -> Result<(), String> {
 
 /// The limit Tessera set in this game's driver profile, if any.
 pub fn applied(exe: &Path) -> Option<u32> {
-    load_backup(exe).map(|b| b.fps)
+    load_backup(exe, &LIMIT).map(|b| b.fps)
+}
+
+/// The DLSS preset Tessera set in this game's driver profile, if any.
+pub fn dlss_applied(exe: &Path) -> Option<u32> {
+    load_backup(exe, &DLSS).map(|b| b.fps)
 }
 
 fn status(e: i32) -> String {
@@ -197,7 +218,20 @@ pub fn apply(exe: &Path, fps: u32) -> Result<(), String> {
     if fps == 0 || fps > MAX_FPS {
         return Err(format!("the driver limit must be 1 to {MAX_FPS} fps"));
     }
-    let old = load_backup(exe);
+    apply_feature(exe, &LIMIT, &values(fps), fps)
+}
+
+/// Makes the driver run the game's DLSS Super Resolution with `preset` (1 = A ... 15 = O, or
+/// [`DLSS_PRESET_LATEST`]), the NVIDIA app's DLSS override. Call only with the game closed.
+pub fn dlss_apply(exe: &Path, preset: u32) -> Result<(), String> {
+    if !(1..=15).contains(&preset) && preset != DLSS_PRESET_LATEST {
+        return Err("unknown DLSS preset".into());
+    }
+    apply_feature(exe, &DLSS, &[1, preset], preset)
+}
+
+fn apply_feature(exe: &Path, f: &Feature, vals: &[u32], saved: u32) -> Result<(), String> {
+    let old = load_backup(exe, f);
     let backup = nvapi::with_session(|api| {
         let (profile, created) = match find_profile(api, exe)? {
             Some(p) => (p, None),
@@ -205,31 +239,46 @@ pub fn apply(exe: &Path, fps: u32) -> Result<(), String> {
         };
         // The first apply keeps what was there; later ones keep that backup.
         let backup = match &old {
-            Some(b) => Backup { fps, ..b.clone() },
+            Some(b) => Backup { fps: saved, ..b.clone() },
             None => Backup {
                 created,
-                before: IDS.iter().map(|&id| Ok((id, own_value(api, profile, id)?))).collect::<Result<_, i32>>()?,
-                fps,
+                before: f.ids.iter().map(|&id| Ok((id, own_value(api, profile, id)?))).collect::<Result<_, i32>>()?,
+                fps: saved,
             },
         };
-        for (id, v) in IDS.iter().zip(values(fps)) {
-            set(api, profile, *id, v)?;
+        for (id, v) in f.ids.iter().zip(vals) {
+            set(api, profile, *id, *v)?;
         }
         save(api)?;
         Ok(backup)
     }).map_err(status)?;
-    save_backup(exe, &backup)
+    save_backup(exe, f, &backup)
 }
 
 /// Puts back what the profile held before `apply` (or deletes the profile it created).
 pub fn remove(exe: &Path) -> Result<(), String> {
-    let Some(b) = load_backup(exe) else { return Ok(()) };
+    remove_feature(exe, &LIMIT)
+}
+
+/// Puts back what the profile held before `dlss_apply`.
+pub fn dlss_remove(exe: &Path) -> Result<(), String> {
+    remove_feature(exe, &DLSS)
+}
+
+fn remove_feature(exe: &Path, f: &Feature) -> Result<(), String> {
+    let Some(b) = load_backup(exe, f) else { return Ok(()) };
+    // A profile this feature created and another feature still uses stays; the other one
+    // deletes it when it is removed in turn.
+    let heir = match b.created {
+        Some(_) => FEATURES.iter().filter(|o| o.suffix != f.suffix).find_map(|o| load_backup(exe, o).map(|ob| (*o, ob))),
+        None => None,
+    };
     nvapi::with_session(|api| {
         if let Some(profile) = find_profile(api, exe)? {
-            if b.created.is_some() {
-                let f: ProfileFn = unsafe { std::mem::transmute(api.get(DRS_DELETE_PROFILE).ok_or(-1)?) };
+            if b.created.is_some() && heir.is_none() {
+                let del: ProfileFn = unsafe { std::mem::transmute(api.get(DRS_DELETE_PROFILE).ok_or(-1)?) };
                 // SAFETY: valid session and a profile Tessera created.
-                check(unsafe { f(api.session, profile) })?;
+                check(unsafe { del(api.session, profile) })?;
             } else {
                 for (id, v) in &b.before {
                     match v {
@@ -242,7 +291,10 @@ pub fn remove(exe: &Path) -> Result<(), String> {
         }
         Ok(())
     }).map_err(status)?;
-    std::fs::remove_file(backup_path(exe)?).map_err(|e| e.to_string())
+    if let Some((o, ob)) = heir {
+        save_backup(exe, o, &Backup { created: b.created.clone(), ..ob })?;
+    }
+    std::fs::remove_file(backup_path(exe, f)?).map_err(|e| e.to_string())
 }
 
 /// The values the game's profile holds now for the three settings (None: not set there).
