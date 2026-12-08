@@ -11,6 +11,7 @@
 #include "mip_feedback.h"
 #include "module.h"
 #include "session.h"
+#include "taa.h"
 #include "tessera/shader_store_format.h"
 #include "vtable.h"
 
@@ -184,6 +185,7 @@ HRESULT STDMETHODCALLTYPE hk_create(ID3D11Device* self, const void* code, SIZE_T
     if (SUCCEEDED(hr) && code && n && depth.outer()) {
         const TesseraRecord record = after_create(Stage, code, n, t0, ret);
         if constexpr (Stage == TESSERA_STAGE_PS) {
+            if (out && *out) taa_on_pixel_shader(*out, record.bytes);
             if (out && *out)
                 feedback_on_shader(self, create, *out, code, n, record.bytes, link != nullptr,
                                    (record.flags & TESSERA_FLAG_FOREIGN) != 0);

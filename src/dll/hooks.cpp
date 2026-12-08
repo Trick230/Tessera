@@ -17,6 +17,7 @@
 #include "shaders.h"
 #include "overlay.h"
 #include "passprof.h"
+#include "taa.h"
 #include "pacing.h"
 #include "prediction.h"
 #include "residency.h"
@@ -603,6 +604,7 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags
     const bool shown = frame && !session_handed_off();
     const bool osd = shown && config().osd && pacing_main_chain(self);
     if (frame && config().gpu_pass_profile && pacing_main_chain(self)) passprof_present(self);
+    if (frame && config().taa_probe && pacing_main_chain(self)) taa_present(self);
     if (osd) overlay_present_dxgi(self);
     if (shown) {
         const uint32_t waited = pace_before_present(self, sync, flags);
@@ -618,6 +620,7 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags
     }
     const HRESULT hr = orig<F>(g_present, self)(self, sync, flags);
     if (frame && config().gpu_pass_profile) passprof_after_present();
+    if (frame && config().taa_probe) taa_after_present();
     if (osd && SUCCEEDED(hr)) overlay_display_stats(self);
     flip_after_present(ff);
     if (managed) residency_after_present();
@@ -655,6 +658,7 @@ HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* self, UINT sync, UINT fla
     const bool shown = frame && !session_handed_off();
     const bool osd = shown && config().osd && pacing_main_chain(self);
     if (frame && config().gpu_pass_profile && pacing_main_chain(self)) passprof_present(self);
+    if (frame && config().taa_probe && pacing_main_chain(self)) taa_present(self);
     if (osd) overlay_present_dxgi(self);
     if (shown) {
         const uint32_t waited = pace_before_present(self, sync, flags);
@@ -670,6 +674,7 @@ HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* self, UINT sync, UINT fla
     }
     const HRESULT hr = orig<F>(g_present1, self)(self, sync, flags, params);
     if (frame && config().gpu_pass_profile) passprof_after_present();
+    if (frame && config().taa_probe) taa_after_present();
     if (osd && SUCCEEDED(hr)) overlay_display_stats(self);
     flip_after_present(ff);
     if (managed) residency_after_present();
