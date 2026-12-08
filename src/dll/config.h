@@ -37,7 +37,7 @@ struct Config {
     int upscaler = 0;           // Q2: 1 = DLSS in place of the TAA pass
     int upscaler_scale = 100;   // Q2: render scale in percent (app: r.ScreenPercentage); below 100, a negative texture LOD bias
     int upscaler_preset = 0;    // Q2: DLSS model preset (1 = A ... 26 = Z), 0 = the runtime's choice
-    int upscaler_debug = 0;     // Q2 diagnostics: 1 = no render-size residual on the full-size image
+    int upscaler_debug = 0;     // Q2 diagnostics: 1 = no render-size residual on the full-size image, 2 = and no bloom
     char taa_probe_dump[256] = {};  // Q2 probe: passes after the TAA logged in full (hex, comma separated)
     char upscaler_tonemap_ps[256] = {};  // Q2: the tone mapping pass repeated at output size when upscaling (hex)
     int vram_budget_mb = 0;     // M1: highest VRAM budget reported to the game, 0 = the real one
