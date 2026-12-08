@@ -2186,14 +2186,21 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_settings(view);
             let note = match new.upscaler {
                 install::UPSCALER_DLSS if !has_nvidia() => Some("DLSS needs an NVIDIA card: the game keeps its TAA"),
-                install::UPSCALER_FSR | install::UPSCALER_XESS => {
-                    Some("FSR and XeSS are not in the layer yet: the game keeps its TAA")
-                }
                 _ => None,
             };
             let (dir, vram, weak) = (l.dir.clone(), l.ue_vram_mb, ui.as_weak());
+            let upscaler = new.upscaler;
             std::thread::spawn(move || {
-                let msg = match install::apply_ue_cvars(&dir, &exe, vram) {
+                // FSR and XeSS run from the official DLLs in the download cache (the layer loads them there).
+                // Without them the cvars below keep the full render scale, so the game is never left blurred.
+                let fetched = tessera_core::upscalers::fetch(&tessera_core::upscalers::layer_downloads(upscaler));
+                let applied = install::apply_ue_cvars(&dir, &exe, vram);
+                if let Err(e) = fetched {
+                    let msg = format!("Saved, but the upscaler could not be downloaded ({e}): the game keeps its TAA");
+                    let _ = weak.upgrade_in_event_loop(move |ui| ui.set_status_text(msg.into()));
+                    return;
+                }
+                let msg = match applied {
                     _ if note.is_some() => format!("Saved. {}", note.unwrap_or_default()),
                     Ok(r) if r.skipped.is_empty() => "Saved. Applies the next time the game starts".to_string(),
                     Ok(r) => format!("Saved, but not everything applies: {}", r.skipped.join(", ")),

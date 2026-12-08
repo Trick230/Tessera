@@ -403,9 +403,27 @@ pub fn version_text(v: Option<[u16; 4]>) -> String {
     v.map_or_else(|| "?".into(), |v| format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3]))
 }
 
+/// Q3: the official files the layer loads from the download cache for an `upscaler` value (2 FSR 3.1,
+/// 3 XeSS; DLSS runs from the driver's NGX runtime and needs none).
+pub fn layer_downloads(upscaler: u32) -> Vec<&'static Download> {
+    match upscaler {
+        2 => vec![download("amd_fidelityfx_loader_dx12.dll"), download("amd_fidelityfx_upscaler_dx12.dll")],
+        3 => vec![download("libxess.dll")],
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_downloads_name_the_bridge_files() {
+        let names = |u| layer_downloads(u).iter().map(|d| d.name).collect::<Vec<_>>();
+        assert_eq!(names(2), ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll"]);
+        assert_eq!(names(3), ["libxess.dll"]);
+        assert!(names(1).is_empty() && names(0).is_empty());
+    }
 
     fn pe_with_version(v: [u16; 4]) -> Vec<u8> {
         let mut d = vec![0u8; 64];

@@ -108,7 +108,7 @@ BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
     c.gpu_pass_profile = get(L"gpu_pass_profile", 0) != 0;
     c.taa_probe = get(L"taa_probe", 0) != 0;
     // 1 = DLSS; the app also writes 2 (FSR) and 3 (XeSS), not in the layer yet: the game's TAA stays.
-    c.upscaler = get(L"upscaler", 0) == 1 ? 1 : 0;
+    c.upscaler = clamp_int(get(L"upscaler", 0), 0, 3);  // 1 DLSS, 2 FSR, 3 XeSS
     c.upscaler_scale = clamp_int(get(L"upscaler_scale", 100), 25, 100);
     c.upscaler_preset = clamp_int(get(L"upscaler_preset", 0), 0, 26);
     c.upscaler_debug = clamp_int(get(L"upscaler_debug", 0), 0, 2);

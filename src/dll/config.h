@@ -34,7 +34,7 @@ struct Config {
     bool gpu_pass_profile = false;  // D7: GPU time per pass, slow frames logged with the passes that grew (diagnostics)
     bool taa_probe = false;     // Q2 step 1: log the TAA draw and the passes after it (diagnostics)
     char taa_ps[256] = {};      // Q2: the engine's TAA pixel shader hashes (hex, comma separated)
-    int upscaler = 0;           // Q2: 1 = DLSS in place of the TAA pass
+    int upscaler = 0;           // Q2/Q3: in place of the TAA pass, 1 = DLSS, 2 = FSR 3.1, 3 = XeSS
     int upscaler_scale = 100;   // Q2: render scale in percent (app: r.ScreenPercentage); below 100, a negative texture LOD bias
     int upscaler_preset = 0;    // Q2: DLSS model preset (1 = A ... 26 = Z), 0 = the runtime's choice
     int upscaler_debug = 0;     // Q2 diagnostics: 1 = no render-size residual on the full-size image, 2 = and no bloom

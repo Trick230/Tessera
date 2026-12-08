@@ -91,6 +91,11 @@ try {
         if ($LASTEXITCODE) { throw "smoke test failed" }
         powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_smoke.ps1 -X86
         if ($LASTEXITCODE) { throw "x86 smoke test failed" }
+        # Q3 bridge (FSR, XeSS) on this GPU; exit 2 = not available here (no GPU, DLLs not downloaded).
+        foreach ($b in 2, 3) {
+            & "$buildRoot\x64\tests\upscale12\upscale12_test.exe" $b | Select-Object -Last 2
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { throw "upscaler bridge test $b failed ($LASTEXITCODE)" }
+        }
     }
     "built: $out\tessera.exe + x64 and x86 D3D11 payloads"
 } finally {

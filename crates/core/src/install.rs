@@ -365,7 +365,7 @@ const SETTING_KEYS: [&str; 10] = [
 
 /// Q2 render scales offered, in percent (100 = DLAA, the output size).
 pub const UPSCALE_PCT: [u32; 4] = [100, 67, 58, 50];
-/// Q2 `upscaler` values: 0 off, then DLSS, FSR, XeSS (only DLSS is in the layer so far).
+/// Q2/Q3 `upscaler` values: 0 off, then DLSS (the driver's NGX), FSR 3.1 and XeSS (the layer's D3D12 bridge).
 pub const UPSCALER_DLSS: u32 = 1;
 pub const UPSCALER_FSR: u32 = 2;
 pub const UPSCALER_XESS: u32 = 3;
@@ -612,7 +612,7 @@ fn upscaler_lines(exe: &Path) -> Result<Vec<String>, String> {
 
 /// U1 variables tessera.ini asks for: the streaming profile (ue_streaming),
 /// each test variant whose key is non-zero (uecvars::VARIANTS), and Q2's render
-/// scale when DLSS replaces the TAA (`upscaler_ready`: its shaders are known).
+/// scale when an upscaler replaces the TAA (`upscaler_ready`: its shaders are known).
 fn ue_wanted(dir: &Path, vram_mb: u32, upscaler_ready: bool) -> Vec<(&'static str, f64)> {
     let s = settings(dir);
     let mut wanted = Vec::new();
@@ -623,9 +623,9 @@ fn ue_wanted(dir: &Path, vram_mb: u32, upscaler_ready: bool) -> Vec<(&'static st
     }
     // Q2: the render scale the layer's upscaler brings back to the output size. Without the
     // upscaler running, a lower scale would only blur the game.
-    if s.upscaler == UPSCALER_DLSS && upscaler_ready && s.upscale_pct < 100 {
+    if s.upscaler != 0 && upscaler_ready && s.upscale_pct < 100 {
         wanted.push(("r.ScreenPercentage", s.upscale_pct as f64));
-        // DLSS wants ~8 x (output / render)^2 jitter phases (18 at 67%, 32 at 50%); Unreal's default is 8.
+        // DLSS, FSR and XeSS want ~8 x (output / render)^2 jitter phases (18 at 67%, 32 at 50%); Unreal's default is 8.
         wanted.push(("r.TemporalAASamples", if s.upscale_pct > 50 { 16.0 } else { 32.0 }));
     }
     let text = fs::read_to_string(dir.join(INI)).unwrap_or_default();
@@ -640,16 +640,24 @@ fn ue_wanted(dir: &Path, vram_mb: u32, upscaler_ready: bool) -> Vec<(&'static st
     wanted
 }
 
+/// Q3: the official DLLs the layer loads for this `upscaler` value are all in the download cache.
+fn layer_files_cached(upscaler: u32) -> bool {
+    crate::upscalers::layer_downloads(upscaler).into_iter().all(|d| crate::upscalers::cached(d).is_some())
+}
+
 /// U1: rewrites the `ue_image`/`cvar.*` lines of tessera.ini for `exe` (the
 /// process the layer loads in) from the ue_streaming setting. Off: the lines
 /// go. On: the executable is scanned again (~0.1 s), so an updated game gets
-/// fresh slots, never stale ones. Q2: with DLSS chosen, also the TAA and tone
+/// fresh slots, never stale ones. Q2: with an upscaler chosen, also the TAA and tone
 /// mapping shader lists (other times they are left as they are, for the probe).
 pub fn apply_ue_cvars(dir: &Path, exe: &Path, vram_mb: u32) -> io::Result<UeCvars> {
     let mut lines = Vec::new();
     let mut report = UeCvars::default();
     let post = upscaler_lines(exe);
-    let wanted = ue_wanted(dir, vram_mb, post.is_ok());
+    // FSR and XeSS need their DLLs in the cache: without them the layer keeps the game's TAA, so no
+    // lower render scale is written either.
+    let ready = post.is_ok() && layer_files_cached(settings(dir).upscaler);
+    let wanted = ue_wanted(dir, vram_mb, ready);
     if !wanted.is_empty() {
         let names: Vec<&str> = wanted.iter().map(|w| w.0).collect();
         match crate::uecvars::find_cvars(exe, &names)? {
@@ -668,11 +676,11 @@ pub fn apply_ue_cvars(dir: &Path, exe: &Path, vram_mb: u32) -> io::Result<UeCvar
     };
     // Changed while this scan ran (saves run on their own threads): the call
     // for the newer settings writes the lines, this one nothing.
-    if ue_wanted(dir, vram_mb, post.is_ok()) != wanted {
+    if ue_wanted(dir, vram_mb, ready) != wanted {
         return Ok(UeCvars::default());
     }
-    let dlss = settings(dir).upscaler == UPSCALER_DLSS;
-    if dlss {
+    let layer_upscaler = settings(dir).upscaler != 0;
+    if layer_upscaler {
         match &post {
             Ok(l) => lines.extend(l.iter().cloned()),
             Err(why) => report.skipped.push(why.clone()),
@@ -681,7 +689,7 @@ pub fn apply_ue_cvars(dir: &Path, exe: &Path, vram_mb: u32) -> io::Result<UeCvar
     let mut out = String::new();
     for line in old.lines().map(str::trim) {
         let key = line.split('=').next().unwrap_or("").trim().to_ascii_lowercase();
-        if line.is_empty() || is_ue_key(&key) || (dlss && is_upscaler_key(&key)) {
+        if line.is_empty() || is_ue_key(&key) || (layer_upscaler && is_upscaler_key(&key)) {
             continue;
         }
         out.push_str(line);

@@ -7,6 +7,7 @@
 struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct ID3D11Resource;
+struct ID3D11ShaderResourceView;
 
 namespace tessera::ngx {
 struct Inputs {
@@ -17,6 +18,7 @@ struct Inputs {
     unsigned render_w, render_h;
     float jitter_x, jitter_y;  // pixels
     bool reset;                // history is unrelated (first frame, size change, camera cut)
+    ID3D11ShaderResourceView* depth_srv;  // the depth as the game reads it (the D3D12 bridge copies it as R32_FLOAT)
 };
 
 // Loads the runtime and initialises it for dev (once; false when DLSS is unavailable, logged).

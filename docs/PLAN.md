@@ -240,8 +240,10 @@ design, the one exception to "invisible". Never in anti-cheat games (the app onl
   to a copy of the upscaler's output. Other engines later, each with its own rule.
 - **Q3 Backends:** NGX (D3D11, D3D12, Vulkan; under DXVK the Vulkan path on DXVK's own device through
   its interop interfaces, since NGX D3D11 does not accept DXVK's device on Windows), XeSS SDK
-  (D3D11/12/Vulkan), FidelityFX FSR 3.1 (D3D12/Vulkan; D3D11 through FSR 2's D3D11 backend). Loaded
-  at runtime only when the game's setting asks for them. Wrapper code is reused from OptiScaler
+  (D3D12/Vulkan) and FidelityFX FSR 3.1 (D3D12/Vulkan). D3D11 games reach both through a D3D12 bridge
+  (a D3D12 device on the game's adapter, shared textures, a shared fence, GPU waits only): XeSS's own
+  D3D11 path runs on Intel Arc only, and FSR 3.1 has none. Loaded at runtime only when the game's
+  setting asks for them. Wrapper code is reused from OptiScaler
   (GPL-3.0, compatible) where it fits; Luma (no licence file) is studied, not copied. FSR 4: later.
 
 ### Infrastructure and coexistence (C)
@@ -416,13 +418,20 @@ driver profile). Q2 in FF7R (Unreal 4.18, D3D11): DLSS replaces the TAA pass. St
 by the author in play: no grain, no blinks once all view buffers were tracked and the history resets
 only after a fallback frame or a camera cut. Step A (render scale below 100%): DLSS writes the output
 size, the post chain runs at render size on a scaled-down copy, the tone mapping is repeated at output
-size on DLSS's image plus the chain's changes, the device mapping reads it; title screen log at 67%:
-599/600 frames upscaled, tone mapped and device mapped at full size. Feature made for the largest
-render size (dynamic resolution keeps it), texture LOD bias log2(scale) on the game's samplers, DLSS
-preset, and the app writes the TAA/tone mapping hashes from the shader scan by type name. Open: the
-author's play test of step A; a check that NGX leaves the compute stage's other slots as it found them;
-FSR and XeSS backends (Q3; the app already offers the choice, the layer keeps the game's TAA); the same
-on DXVK.
+size on DLSS's image plus the chain's changes, the device mapping reads it. Author's play tests at 67%:
+a translucent ghost of the image (bloom read at render size: the boxed UpdateSubresource1 of the view
+rows was ignored; now a buffer copy) is gone; edges blinking for a frame came from the D3D11 runtime
+writing its draw methods back between a shader set and its draw, so the full-size passes were missed on
+~1-2% of frames: draw hooks are now put back after Map/Unmap/UpdateSubresource and 15 state setters,
+leaving ~1 missed frame in 600-1000 (still visible now and then; the remaining writer is not found yet).
+Grain is better with 16 jitter phases but not gone. Feature made for the largest render size (dynamic
+resolution keeps it), texture LOD bias log2(scale) on the game's samplers, DLSS preset, and the app
+writes the TAA/tone mapping hashes from the shader scan by type name. Q3: FSR 3.1 and XeSS through a
+D3D12 bridge (our D3D12 device on the game's adapter, shared textures and a shared fence, GPU waits
+only), from the official DLLs in the download cache; `upscale12_test` runs both on an RTX 4060
+(640x360 to 960x540, every frame upscaled, ~0.55 ms FSR / ~0.85 ms XeSS per frame with the copies and
+sync); not yet played in a game. Open: FSR/XeSS in FF7R; the last missed full-size frames; grain; a
+check that NGX leaves the compute stage's other slots as it found them; the same on DXVK.
 
 **What is left (in order):**
 0. Shaders, towards a first session without compilation stutter: measure how many of a game's D3D12

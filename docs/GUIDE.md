@@ -28,7 +28,7 @@ about 23% faster than MSVC `/O2`). No Visual Studio or system SDK is used.
 ```powershell
 powershell -File tools/toolchain.ps1 -AcceptLicense   # Windows x64/ARM64 host, ~2.7 GB
 powershell -File build.ps1                            # app, D3D11/DXGI/Vulkan layers, warm-up, D3D12 recorder (x64 and x86)
-powershell -File build.ps1 -Test                      # also Rust unit tests and the x64/x86 smoke tests
+powershell -File build.ps1 -Test                      # also Rust unit tests, the x64/x86 smoke tests and the upscaler bridge test
 powershell -File build.ps1 -Quality                   # adds tessera_texcomp.exe (BC7/BC6H on the high-performance GPU, CPU fallback, FLIP)
 powershell -File build.ps1 -Vulkan                    # adds the Vulkan recording layer and tessera_vulkan_replay.exe
 ```
@@ -72,7 +72,7 @@ have a switch in the app. Everything below is **off by default**, except the two
 | `d3d11_call_diagnostics=1` | Records game calls to `Map`, `GetData`, `Flush[1]` and `UpdateSubresource[1]` taking at least 1 ms. |
 | `gpu_pass_profile=1` | Diagnostics: GPU time of each pass of the D3D11 immediate context (a timestamp per render target, compute shader or copy run); a frame whose GPU time jumps is logged with the passes that grew, their target size and format, and call count. Adds GPU timestamps and per-draw work: off for play. |
 | `taa_ps=<hex,...>` | The store hashes of the engine's TAA pixel shaders (`FPostProcessTemporalAAPS*`), up to 15. With an upscaler chosen in the app, it writes this from the shader scan, where each Unreal 4 global shader is matched by its type name; otherwise lines written by hand stay. Read by `upscaler` and `taa_probe`. |
-| `upscaler=1` | DLSS in place of the game's TAA pass (Unreal 4, D3D11; NVIDIA driver with DLSS). The layer loads the driver's NGX runtime, reads the jitter from the view uniform buffer as the game writes it, builds motion vectors from Unreal's velocity and depth, and runs DLSS on the TAA pass's inputs. At full render size the output is the TAA pass's (DLAA). Below it (`upscaler_scale`), DLSS writes the output size, a scaled-down copy feeds the game's post chain at render size, the tone mapping pass (`upscaler_tonemap_ps`) is repeated at output size on DLSS's image plus the post chain's changes, and the device mapping pass reads that image. The DLSS feature is made for the largest render size, so dynamic resolution does not remake it. A TAA pass whose inputs are not the expected ones, or a frame without jitter, stays the game's; the log counts both every 600 frames. `2` (FSR) and `3` (XeSS) are kept by the app but not in the layer yet: the game's TAA stays. Default 0. |
+| `upscaler=1` | DLSS in place of the game's TAA pass (Unreal 4, D3D11; NVIDIA driver with DLSS). The layer loads the driver's NGX runtime, reads the jitter from the view uniform buffer as the game writes it, builds motion vectors from Unreal's velocity and depth, and runs DLSS on the TAA pass's inputs. At full render size the output is the TAA pass's (DLAA). Below it (`upscaler_scale`), DLSS writes the output size, a scaled-down copy feeds the game's post chain at render size, the tone mapping pass (`upscaler_tonemap_ps`) is repeated at output size on DLSS's image plus the post chain's changes, and the device mapping pass reads that image. The DLSS feature is made for the largest render size, so dynamic resolution does not remake it. A TAA pass whose inputs are not the expected ones, or a frame without jitter, stays the game's; the log counts both every 600 frames. `2` FSR 3.1 and `3` XeSS run the same way through a D3D12 device the layer makes on the game's adapter: the colour, motion vectors and depth (as R32_FLOAT) are copied into textures both APIs share, the upscaler runs on the layer's D3D12 queue from the official DLLs in `%LOCALAPPDATA%\Tessera\upscalers` (`amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll`, or `libxess.dll`), and the game's D3D11 queue waits for it on the GPU through a shared fence (the CPU never waits; with the layer's queue six frames behind, that frame stays the game's). XeSS builds its shaders in the background first; until then the game's TAA runs. 64-bit games only. Default 0. |
 | `upscaler_scale=<25-100>` | The render scale in percent the app sets with `r.ScreenPercentage` (Native 100, Quality 67, Balanced 58, Performance 50), with `r.TemporalAASamples` 16 (32 at 50%) so DLSS gets enough jitter phases. Below 100 the layer gives the game's mipmapped texture samplers a LOD bias of log2(scale/100) (-0.58 at 67), so textures keep the output's detail. Default 100. |
 | `upscaler_preset=<0-26>` | The DLSS model for every quality mode: 10 = J, 11 = K, 12 = L, 13 = M; 0 lets the runtime choose. Default 0. |
 | `upscaler_debug=1` | Diagnostics for upscaling: the full-size image is DLSS's alone, without the changes the render-size passes (motion blur) made. `2`: also without bloom in the full-size tone mapping. The log says once which texture the tone mapping reads and which shader and inputs the device mapping pass has. Off for play. |
@@ -127,9 +127,10 @@ executable and cannot be swapped.
 
 **Upscaler in place of TAA** (64-bit Unreal Engine games on the D3D11 layer) writes `upscaler`,
 `upscaler_scale` and `upscaler_preset` with its three rows (upscaler; mode Native, Quality, Balanced or
-Performance; DLSS preset), and with DLSS also `r.ScreenPercentage` and the TAA and tone mapping shader
-lists from the game's shader scan. Without a scan it writes no render scale, so the game is never left
-blurred at a lower resolution with its own TAA. FSR and XeSS can be chosen but are not in the layer yet.
+Performance; DLSS preset), and with any upscaler also `r.ScreenPercentage`, `r.TemporalAASamples` and the TAA
+and tone mapping shader lists from the game's shader scan. Without a scan it writes no render scale, so the
+game is never left blurred at a lower resolution with its own TAA. Choosing FSR or XeSS downloads the
+official DLLs (FidelityFX SDK 2.4.0, XeSS SDK 3.0.2) into the cache the layer loads them from.
 
 **DLSS preset (NVIDIA driver)** writes the game's driver profile (`NGX_DLSS_SR_OVERRIDE` and its render
 preset: Latest, J, K, L or M), like the NVIDIA app's DLSS override; nothing enters the game and it
@@ -603,12 +604,13 @@ in a sample library made of synthetic game folders.
 
 ## Testing
 
-`build.ps1 -Test` runs the Rust unit tests (`cargo test`) and the x64/x86 D3D11 smoke tests. Focused
-scripts (they do not build; run `build.ps1` first):
+`build.ps1 -Test` runs the Rust unit tests (`cargo test`), the x64/x86 D3D11 smoke tests and the upscaler bridge test.
+Focused scripts (they do not build; run `build.ps1` first):
 
 | Script | Covers |
 |---|---|
 | `tests/run_smoke.ps1` | D3D11, DXGI and Vulkan layers (x64 and x86): hooks, budget, residency, limiter, warm-up |
+| `build\<host>\x64\tests\upscale12\upscale12_test.exe 2` (or `3`) | FSR 3.1 (2) or XeSS (3) through the D3D12 bridge on this GPU, synthetic 640x360 to 960x540 frames: every frame upscaled, mean colour kept; exit 2 when the backend or its DLLs are not here |
 | `tests/run_phase4.ps1` | Prediction, dedup and I/O prefetch |
 | `tests/run_quality.ps1` | Mip feedback and BC7/BC6H recompression (needs `-Quality`) |
 | `tests/run_vulkan_replay.ps1` | Vulkan recording and replay (needs `-Vulkan`) |
