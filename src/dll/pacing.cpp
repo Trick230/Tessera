@@ -618,7 +618,6 @@ namespace {
 int64_t g_snap_last = 0;                // the last release point (g_ring_lock held by the caller)
 int64_t g_snap_expect = 0;              // the blank the last released frame is due on
 std::atomic<int64_t> g_snap_per{0};     // the refresh period at the last snap
-std::atomic<int64_t> g_snap_ref0{0};    // origin of the refresh count (pace_snap_shown)
 std::atomic<bool> g_snap_late{false};   // a frame showed a refresh late
 }  // namespace
 
@@ -649,6 +648,9 @@ uint32_t pace_snap_any(const void* chain, const VkPacing* vk) {
     if (g_snap_last && now - g_snap_last < 4 * n * per) {
         int64_t due = g_snap_last + n * per;
         due = vt + off + ((due - (vt + off) + per / 2) / per) * per;
+        // To the host: the margin this frame had before the point it was due on
+        // (negative: late), host.h.
+        session_layer_wait(static_cast<int32_t>(std::clamp<int64_t>((due - now) * 1000000 / g_qpc_freq, -50000, 50000)));
         if (due > t) t = due;
     }
     if (t > now) limiter::hold_until(t);
@@ -670,19 +672,28 @@ uint32_t pace_snap_any(const void* chain, const VkPacing* vk) {
 
 int64_t pace_snap_expected() { return g_snap_expect; }
 
-uint32_t pace_snap_shown(int64_t shown, int64_t expected) {
+uint32_t pace_snap_shown(int64_t shown, int64_t expected, int64_t* blank) {
     const int64_t per = g_snap_per.load(std::memory_order_relaxed);
     if (per <= 0) return 0;
     // Later than its blank by over half a refresh (and not a stall: those
     // restart from their own present): the next frame keeps it on screen.
     const int64_t late = shown - expected;
     if (expected && late > per / 2 && late < 3 * per) g_snap_late.store(true, std::memory_order_relaxed);
-    int64_t ref0 = g_snap_ref0.load(std::memory_order_relaxed);
-    if (!ref0) {
-        g_snap_ref0.store(shown, std::memory_order_relaxed);
-        ref0 = shown;
-    }
-    return static_cast<uint32_t>((shown - ref0 + per / 2) / per) + 1;
+    // The flip happened at a blank, the waiter wakes a varying moment after it
+    // (up to about half a refresh): a frame's blank is the one it was due on,
+    // or as many refreshes after as it came late, and the time between two
+    // frames a whole number of refreshes. (Waiter thread only.)
+    static int64_t s_prev = 0, s_time = 0;
+    static uint32_t s_refresh = 0;
+    const int64_t k_late = expected && late > per / 2 ? (late + per / 2) / per : 0;
+    const int64_t at = (expected ? expected : shown) + k_late * per;
+    int64_t steps = s_prev ? (at - s_prev + per / 2) / per : 0;
+    if (steps < 1 || steps > 240) steps = 1;  // a stall or a restart: the graph starts over anyway
+    s_prev = at;
+    s_time = s_time ? s_time + steps * per : shown;
+    s_refresh += static_cast<uint32_t>(steps);
+    if (blank) *blank = s_time;
+    return s_refresh;
 }
 
 uint32_t pace_after_present_any(const void* chain, const limiter::GpuFence* gpu) {

@@ -548,8 +548,9 @@ DWORD WINAPI show_main(void*) {
             if (r != kSuccess) continue;
             LARGE_INTEGER q;
             QueryPerformanceCounter(&q);
-            const uint32_t refresh = tessera::pace_snap_shown(q.QuadPart, it.expect);
-            g_shown_qpc.store(q.QuadPart, std::memory_order_relaxed);
+            int64_t blank = q.QuadPart;
+            const uint32_t refresh = tessera::pace_snap_shown(q.QuadPart, it.expect, &blank);
+            g_shown_qpc.store(blank, std::memory_order_relaxed);
             g_shown_refresh.store(refresh, std::memory_order_relaxed);
             g_shown_count.store(it.count, std::memory_order_release);
         }

@@ -50,8 +50,9 @@ uint32_t pace_snap_any(const void* chain, const VkPacing* vk);
 int64_t pace_snap_expected();
 // The shown-time waiter: a frame due on `expected` reached the screen at
 // `shown` (present wait). Returns the refresh it showed on (a running count).
+// `blank`: the time of that refresh (the waiter wakes after it, unevenly).
 // One a refresh or more late holds the next frame a refresh.
-uint32_t pace_snap_shown(int64_t shown, int64_t expected);
+uint32_t pace_snap_shown(int64_t shown, int64_t expected, int64_t* blank = nullptr);
 // P1 (limiter_game_sleep): the game's own frame start on its game thread
 // (Reflex, Anti-Lag 2, XeLL, VK_NV_low_latency2): holds it for the limiter
 // (limiter::game_frame_start).
