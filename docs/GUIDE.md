@@ -105,6 +105,27 @@ asking `DONOTFLUSH` and calls from other modules (overlays) never flush. The log
 `d3d11_smoke --query-spin` measures it (through the layer, over DXVK): an occlusion query during a
 creation burst waited 4.3-4.9 ms on average without it, 0.2-0.3 ms with it; without a burst, no difference.
 
+### Upscalers (app group)
+
+**Current upscaler DLLs** swaps the DLSS (`nvngx_dlss*.dll`), XeSS (`libxess*.dll`, `libxell.dll`) and
+FidelityFX FSR 3.1+ (`amd_fidelityfx_*.dll`) DLLs a game ships for the current official ones: DLSS 310.9.16
+(NVIDIA/DLSS), XeSS SDK 3.0.2 (intel/xess) and FidelityFX SDK 2.4.0 (AMD signed binaries; an FSR 3.1
+`amd_fidelityfx_dx12.dll`/`_vk.dll` becomes the SDK 2 loader with the upscaler and frame generation DLLs
+beside it). The app downloads them once into `%LOCALAPPDATA%\Tessera\upscalers` with Windows' `curl.exe`
+and checks each against a pinned SHA-256; a DLL already as new is left alone. Each original stays beside
+it as `<name>.tessera-orig`, and files added beside it are listed in `tessera-upscalers.txt`; switching
+off puts the folder back exactly. Not offered in anti-cheat games. FSR 2.x and 3.0 are compiled into the
+executable and cannot be swapped.
+
+**DLSS preset (NVIDIA driver)** writes the game's driver profile (`NGX_DLSS_SR_OVERRIDE` and its render
+preset: Latest, J, K, L or M), like the NVIDIA app's DLSS override; nothing enters the game and it
+applies at the next start. Game default puts the profile back (backup in
+`%LOCALAPPDATA%\Tessera\nvidia\<exe>.dlss.json`; the frame limit keeps its own, and a profile Tessera
+created is deleted only when neither uses it).
+
+Command line: `cargo run --release -p tessera-core --example upscalers -- [--swap | --restore] [<game root>...]`
+lists (or swaps, restores) them; `-- --dlss-preset <exe> <A..O | latest | off>` sets the preset.
+
 ## Frame limiter
 
 `fps_limit` caps the frame rate on every API the layer covers: a rate with up to three decimals
