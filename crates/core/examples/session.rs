@@ -5,7 +5,7 @@
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(path) = args.next() else {
-        eprintln!("usage: session <file.tsess> [--mips | --mip-misses | --stream-io | --trace]");
+        eprintln!("usage: session <file.tsess> [--mips | --mip-misses | --stream-io | --trace | --trace-all]");
         std::process::exit(2)
     };
     let path = std::path::Path::new(&path);
@@ -13,7 +13,8 @@ fn main() {
         Some("--mips") => Some(print_quality(path)),
         Some("--mip-misses") => Some(print_mip_misses(path)),
         Some("--stream-io") => Some(print_stream_io(path)),
-        Some("--trace") => Some(print_trace(path)),
+        Some("--trace") => Some(print_trace(path, 20)),
+        Some("--trace-all") => Some(print_trace(path, usize::MAX)),
         _ => None,
     };
     if let Some(result) = detail {
@@ -144,7 +145,7 @@ fn print_quality(path: &std::path::Path) -> Result<(), tessera_core::session::Er
     Ok(())
 }
 
-fn print_trace(path: &std::path::Path) -> Result<(), tessera_core::session::Error> {
+fn print_trace(path: &std::path::Path, rows: usize) -> Result<(), tessera_core::session::Error> {
     let data = std::fs::read(path)?;
     let Some(t) = tessera_core::session::frame_trace(&data)? else {
         println!("no frame trace");
@@ -158,7 +159,7 @@ fn print_trace(path: &std::path::Path) -> Result<(), tessera_core::session::Erro
     );
     println!("animation  error p99 {:.2} ms", t.anim_err_p99_ms);
     println!("t_s,cpu_ms,display_ms,anim_err_ms,gpu");
-    for f in t.frames.iter().take(20) {
+    for f in t.frames.iter().take(rows) {
         let e = f.anim_err_ms.map_or(String::new(), |e| format!("{e:.3}"));
         println!("{:.4},{:.3},{:.3},{e},{}", f.t_s, f.cpu_ms, f.display_ms, f.gpu as u8);
     }

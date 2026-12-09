@@ -15,7 +15,7 @@ namespace tessera {
 namespace {
 constexpr int kMax = 32;
 constexpr ULONGLONG kCheckMs = 1000;
-constexpr int kLogRestores = 3;  // per variable
+constexpr int kLogRestores = 40;  // per variable (each with its time: the game's own writes line up with hitches)
 
 struct Cvar {
     char name[96];
