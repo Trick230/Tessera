@@ -17,10 +17,13 @@
 //   OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 //   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 //
-// Changes for HDR: RCAS keeps its result inside [0, 1], where 1 is white; on the tone-mapped HDR image 1
-// is infinite brightness, so a lone highlight would blow up. The limits here also count the centre
-// pixel, the result stays within the five pixels' range widened by half of it, and never goes more
-// than halfway from their brightest to infinity (at most about twice the brightest, plus one).
+// Changes: the filter runs on luminance (Rec. 709) and the pixel's colour is scaled by the ratio, so
+// edges between colours get no fringes; with RCAS's noise term (FSR_RCAS_DENOISE) a pixel that stands
+// out from all four neighbours alike (grain, dithering) is sharpened half as much as an edge. For HDR:
+// RCAS keeps its result inside [0, 1], where 1 is white; on the tone-mapped HDR image 1 is infinite
+// brightness, so a lone highlight would blow up. The limits here also count the centre pixel, the
+// result stays within the five pixels' range widened by half of it, and never goes more than halfway
+// from their brightest to infinity (at most about twice the brightest, plus one).
 #pragma once
 
 #include <cmath>
@@ -33,27 +36,32 @@ Texture2D<float4> In : register(t0);
 RWTexture2D<float4> Out : register(u0);
 cbuffer P : register(b0) { float4 S; };
 // NaN and negative to 0, +Inf to FP16's largest (max/min return the other operand for NaN).
-float3 tm(float3 c) { c = min(max(c, 0), 65504); return c / (max(max(c.r, c.g), c.b) + 1); }
-float3 itm(float3 c) { return c / max(1 - max(max(c.r, c.g), c.b), 1.0 / 32768); }
+float3 clean(float3 c) { return min(max(c, 0), 65504); }
+// Luminance, tone-mapped into [0, 1): RCAS works there.
+float lum(float3 c) { float l = dot(c, float3(0.2126, 0.7152, 0.0722)); return l / (l + 1); }
 [numthreads(8, 8, 1)]
 void main(uint2 id : SV_DispatchThreadID) {
     int2 size = int2(S.yz), p = int2(id), hi = size - 1;
     if (p.x > hi.x || p.y > hi.y) return;
     float4 ec = In[p];
-    float3 e = tm(ec.rgb);
-    float3 b = tm(In[clamp(p + int2(0, -1), 0, hi)].rgb);
-    float3 d = tm(In[clamp(p + int2(-1, 0), 0, hi)].rgb);
-    float3 f = tm(In[clamp(p + int2(1, 0), 0, hi)].rgb);
-    float3 h = tm(In[clamp(p + int2(0, 1), 0, hi)].rgb);
-    float3 mn = min(min(min(b, d), min(f, h)), e), mx = max(max(max(b, d), max(f, h)), e);
-    float3 hit_min = mn / max(4 * mx, 1e-6);
-    float3 hit_max = (1 - mx) / min(4 * mn - 4, -1e-6);
-    float3 l = max(-hit_min, hit_max);
-    float lobe = max(-(0.25 - 1.0 / 16), min(max(max(l.r, l.g), l.b), 0)) * S.x;
-    float3 c = (lobe * (b + d + f + h) + e) / (4 * lobe + 1);
-    float3 r = mx - mn;
+    float3 rgb = clean(ec.rgb);
+    float e = lum(rgb);
+    float b = lum(clean(In[clamp(p + int2(0, -1), 0, hi)].rgb));
+    float d = lum(clean(In[clamp(p + int2(-1, 0), 0, hi)].rgb));
+    float f = lum(clean(In[clamp(p + int2(1, 0), 0, hi)].rgb));
+    float h = lum(clean(In[clamp(p + int2(0, 1), 0, hi)].rgb));
+    float mn = min(min(min(b, d), min(f, h)), e), mx = max(max(max(b, d), max(f, h)), e), r = mx - mn;
+    float hit_min = mn / max(4 * mx, 1e-6);
+    float hit_max = (1 - mx) / min(4 * mn - 4, -1e-6);
+    float lobe = max(-(0.25 - 1.0 / 16), min(max(-hit_min, hit_max), 0)) * S.x;
+    // Noise: how far the centre is from its four neighbours' mean, against the five pixels' range.
+    float nz = saturate(abs(0.25 * (b + d + f + h) - e) / max(r, 1e-6));
+    lobe *= 1 - 0.5 * nz;
+    float c = (lobe * (b + d + f + h) + e) / (4 * lobe + 1);
     c = clamp(c, max(mn - 0.5 * r, 0), min(mx + 0.5 * r, 1 - 0.5 * (1 - mx)));
-    Out[p] = float4(itm(c), ec.a);
+    // Back to linear luminance; the colour scaled by the same ratio (unchanged where there is no light).
+    float le = e / (1 - e), lc = c / (1 - c);
+    Out[p] = float4(le > 1e-6 ? rgb * (lc / le) : rgb, ec.a);
 }
 )";
 
