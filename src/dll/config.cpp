@@ -110,6 +110,7 @@ BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
     c.upscaler = clamp_int(get(L"upscaler", 0), 0, 4);  // 1 DLSS, 2 FSR 3.1, 3 XeSS, 4 FSR 4
     c.upscaler_scale = clamp_int(get(L"upscaler_scale", 100), 25, 100);
     c.upscaler_preset = clamp_int(get(L"upscaler_preset", 0), 0, 26);
+    c.upscaler_sharpness = clamp_int(get(L"upscaler_sharpness", 0), 0, 100);
     c.upscaler_debug = clamp_int(get(L"upscaler_debug", 0), 0, 2);
     {
         wchar_t ps[256];

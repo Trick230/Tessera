@@ -5,6 +5,7 @@
 //   card and DLLs have no FSR 4; the DLLs come from Tessera's download cache;
 //   inplace: the output is the bridge's own texture, as the layer reads it, with no copy;
 //   dxvk: the Vulkan backends through Tessera's Vulkan layer, run beside DXVK's d3d11.dll by build.ps1)
+//   upscale12_test.exe rcas: the sharpening after the upscalers (rcas.h) on a synthetic image
 // Exit 0: the output is the input's size x1.5 and its mean colour matches the
 // input's; 2: the backend is not available here (skipped); 1: failure.
 #include <windows.h>
@@ -14,11 +15,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 #include "log.h"
 #include "upscale12.h"
 #include "upscale_vk.h"
 #include "ngx.h"
+#include "rcas.h"
+
+#include <d3dcompiler.h>
 
 namespace {
 constexpr UINT kRw = 1288, kRh = 724, kOw = 1920, kOh = 1080;  // FF7 Remake at 67%
@@ -50,9 +55,112 @@ ID3D11Texture2D* tex(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT f, UINT bind
     ID3D11Texture2D* t = nullptr;
     return SUCCEEDED(dev->CreateTexture2D(&d, data ? &s : nullptr, &t)) ? t : nullptr;
 }
+
+// `rcas`: the sharpening every upscaler's image gets (rcas.h) on a synthetic FP16 HDR image, at 1 % and
+// 100 %: a flat half stays as it was, a step (0.2 to 4.0) gains contrast, no pixel goes past its five
+// pixels' range by more than half of it (tone-mapped), lone highlights (2 and 10 over 1) stay below twice
+// their value plus one, 1 % changes less than 100 %, and nothing is NaN or infinite.
+int rcas_test() {
+    constexpr UINT kW = 256, kH = 160, kSpikes = 128;  // rows from kSpikes: lone highlights
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    const D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+        printf("SKIP no hardware D3D11 device\n");
+        return 2;
+    }
+    HMODULE dc = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto compile = dc ? reinterpret_cast<pD3DCompile>(GetProcAddress(dc, "D3DCompile")) : nullptr;
+    ID3DBlob *code = nullptr, *errors = nullptr;
+    ID3D11ComputeShader* cs = nullptr;
+    if (!compile || FAILED(compile(tessera::kRcasCs, sizeof tessera::kRcasCs - 1, "rcas", nullptr, nullptr, "main", "cs_5_0",
+                                   D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors)) ||
+        FAILED(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &cs))) {
+        printf("FAIL rcas shader: %s\n", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "no compiler");
+        return 1;
+    }
+    // Rows 0-127: left half flat 0.5; right half: columns 128-191 at 0.2, 192-255 at 4.0 (HDR), with a
+    // 1-pixel noise pattern. Rows 128-159: 1.0 with a lone pixel every 4, at 2.0 (left half) or 10.0.
+    static float src[kW * kH * 3];
+    static uint16_t img[kW * kH * 4];
+    for (UINT y = 0; y < kH; ++y)
+        for (UINT x = 0; x < kW; ++x) {
+            const float v = y >= kSpikes ? (x % 4 == 2 && y % 4 == 2 ? (x < 128 ? 2.0f : 10.0f) : 1.0f)
+                            : x < 128 ? 0.5f : (x < 192 ? 0.2f : 4.0f) * ((x + y) % 7 == 0 ? 1.1f : 1.0f);
+            for (int ch = 0; ch < 3; ++ch) src[(y * kW + x) * 3 + ch] = v;
+            uint16_t* p = img + (y * kW + x) * 4;
+            p[0] = p[1] = p[2] = half(v), p[3] = half(1.0f);
+        }
+    ID3D11Texture2D* in = tex(dev, kW, kH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE, img, kW * 8);
+    ID3D11Texture2D* out = tex(dev, kW, kH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_UNORDERED_ACCESS, nullptr, 0);
+    ID3D11ShaderResourceView* srv = nullptr;
+    ID3D11UnorderedAccessView* uav = nullptr;
+    D3D11_BUFFER_DESC bd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    ID3D11Buffer* cb = nullptr;
+    D3D11_TEXTURE2D_DESC sd = {kW, kH, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+    ID3D11Texture2D* st = nullptr;
+    if (!in || !out || FAILED(dev->CreateShaderResourceView(in, nullptr, &srv)) ||
+        FAILED(dev->CreateUnorderedAccessView(out, nullptr, &uav)) || FAILED(dev->CreateBuffer(&bd, nullptr, &cb)) ||
+        FAILED(dev->CreateTexture2D(&sd, nullptr, &st))) {
+        printf("FAIL rcas textures\n");
+        return 1;
+    }
+    double change[2] = {};  // |out - in| summed on the step's two columns, at 1 % and 100 %
+    bool pass = true;
+    for (int run = 0; run < 2; ++run) {
+        const int percent = run ? 100 : 1;
+        const float p[4] = {tessera::rcas_amount(percent), static_cast<float>(kW), static_cast<float>(kH), 0};
+        ctx->UpdateSubresource(cb, 0, nullptr, p, 0, 0);
+        ctx->CSSetShader(cs, nullptr, 0);
+        ctx->CSSetShaderResources(0, 1, &srv);
+        ctx->CSSetConstantBuffers(0, 1, &cb);
+        ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+        ctx->Dispatch((kW + 7) / 8, (kH + 7) / 8, 1);
+        ctx->CopyResource(st, out);
+        D3D11_MAPPED_SUBRESOURCE map = {};
+        if (FAILED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &map))) return printf("FAIL rcas readback\n"), 1;
+        int bad = 0, flat = 0, halo = 0, blown = 0;
+        float worst = 0;  // overshoot past the five pixels' range, as a share of that range (tone-mapped)
+        double dark = 0, bright = 0;
+        auto at = [&](int x, int y) {
+            x = x < 0 ? 0 : x >= static_cast<int>(kW) ? kW - 1 : x, y = y < 0 ? 0 : y >= static_cast<int>(kH) ? kH - 1 : y;
+            return src[(y * kW + x) * 3];
+        };
+        for (UINT y = 0; y < kH; ++y) {
+            const uint16_t* row = reinterpret_cast<const uint16_t*>(static_cast<const char*>(map.pData) + y * map.RowPitch);
+            for (UINT x = 0; x < kW; ++x) {
+                const float o = from_half(row[x * 4]), s = at(x, y);
+                if (!(o >= 0 && o < 100)) ++bad;
+                if (y + 1 < kSpikes && x > 0 && x < 127 && fabsf(o - s) > 0.002f) ++flat;  // row 127 borders the highlights
+                float lo = s, hi = s;
+                for (float n : {at(x - 1, y), at(x + 1, y), at(x, y - 1), at(x, y + 1)}) lo = n < lo ? n : lo, hi = n > hi ? n : hi;
+                // The limits rcas.h keeps in the tone-mapped space it works in (v / (v + 1)): at most half
+                // the five pixels' range past them, and never past twice the brightest plus one.
+                auto tm = [](float v) { return v / (v + 1.0f); };
+                const float to = tm(o), tlo = tm(lo), thi = tm(hi);
+                const float past = to < tlo ? tlo - to : to > thi ? to - thi : 0.0f;
+                if (thi > tlo && past / (thi - tlo) > worst) worst = past / (thi - tlo);
+                if (past > 0.5f * (thi - tlo) + 0.002f) ++halo;
+                if (o > 2.0f * hi + 1.0f + 0.01f * hi) ++blown;
+                if (y < kSpikes && x == 191 && (x + y) % 7) dark += o, change[run] += fabsf(o - s);
+                if (y < kSpikes && x == 192 && (x + y) % 7) bright += o, change[run] += fabsf(o - s);
+            }
+        }
+        ctx->Unmap(st, 0);
+        // The step's dark side darker, bright side brighter, at 100 %.
+        const bool contrast = !run || (dark < 0.2 * 0.99 * kSpikes * 6 / 7 && bright > 4.0 * kSpikes * 6 / 7);
+        printf("rcas %d%%: %d bad, %d flat pixels changed, %d past their range by over half of it (worst %.2f), %d highlights blown, step change %.4f%s\n",
+               percent, bad, flat, halo, worst, blown, change[run], contrast ? "" : " (no added contrast)");
+        pass = pass && !bad && !flat && !halo && !blown && contrast;
+    }
+    pass = pass && change[0] < change[1];
+    printf("%s Q3 sharpening (RCAS)\n", pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "rcas") == 0) return rcas_test();
     const int backend = argc > 1 ? atoi(argv[1]) : 2;
     const bool inplace = argc > 2 && strcmp(argv[2], "inplace") == 0;
     const bool dxvk = argc > 2 && strcmp(argv[2], "dxvk") == 0;

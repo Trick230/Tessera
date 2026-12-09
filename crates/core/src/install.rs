@@ -324,11 +324,13 @@ pub struct Settings {
     pub upscale_pct: u32,
     /// Q2: the DLSS model preset (`upscaler_preset`, 1 = A ...), 0 = the runtime's choice.
     pub upscaler_preset: u32,
+    /// Q2/Q3: sharpening after any upscaler (`upscaler_sharpness`, 0 off to 100 strongest).
+    pub upscaler_sharpness: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { process: true, residency: false, fps_limit_mhz: 0, vram_budget_mb: 0, flip_model: false, rt_recycle: false, ue_streaming: false, upscaler: 0, upscale_pct: 100, upscaler_preset: 0 }
+        Settings { process: true, residency: false, fps_limit_mhz: 0, vram_budget_mb: 0, flip_model: false, rt_recycle: false, ue_streaming: false, upscaler: 0, upscale_pct: 100, upscaler_preset: 0, upscaler_sharpness: 0 }
     }
 }
 
@@ -358,9 +360,9 @@ pub fn format_fps(mhz: u32) -> String {
     format!("{}.{:03}", mhz / 1000, mhz % 1000).trim_end_matches('0').to_string()
 }
 
-const SETTING_KEYS: [&str; 10] = [
+const SETTING_KEYS: [&str; 11] = [
     "process", "residency", "fps_limit", "vram_budget_mb", "flip_model", "rt_recycle", "ue_streaming", "upscaler",
-    "upscaler_scale", "upscaler_preset",
+    "upscaler_scale", "upscaler_preset", "upscaler_sharpness",
 ];
 
 /// Q2 render scales offered, in percent (100 = DLAA, the output size).
@@ -390,6 +392,7 @@ pub fn settings(dir: &Path) -> Settings {
             "upscaler" => s.upscaler = if v <= UPSCALER_FSR4 { v } else { 0 },
             "upscaler_scale" => s.upscale_pct = if UPSCALE_PCT.contains(&v) { v } else { 100 },
             "upscaler_preset" => s.upscaler_preset = v.min(26),
+            "upscaler_sharpness" => s.upscaler_sharpness = v.min(100),
             _ => {}
         }
     }
@@ -410,7 +413,7 @@ pub fn save_settings(dir: &Path, s: &Settings) -> io::Result<()> {
         out.push('\n');
     }
     out.push_str(&format!(
-        "process={}\nresidency={}\nfps_limit={}\nvram_budget_mb={}\nflip_model={}\nrt_recycle={}\nue_streaming={}\nupscaler={}\nupscaler_scale={}\nupscaler_preset={}\n",
+        "process={}\nresidency={}\nfps_limit={}\nvram_budget_mb={}\nflip_model={}\nrt_recycle={}\nue_streaming={}\nupscaler={}\nupscaler_scale={}\nupscaler_preset={}\nupscaler_sharpness={}\n",
         s.process as u8,
         s.residency as u8,
         format_fps(s.fps_limit_mhz),
@@ -420,7 +423,8 @@ pub fn save_settings(dir: &Path, s: &Settings) -> io::Result<()> {
         s.ue_streaming as u8,
         s.upscaler,
         s.upscale_pct,
-        s.upscaler_preset
+        s.upscaler_preset,
+        s.upscaler_sharpness
     ));
     fs::write(dir.join(INI), out)
 }
@@ -928,7 +932,7 @@ mod tests {
         assert_eq!(settings(t.path()), Settings::default());
         fs::write(t.path().join(INI), "[tessera]\nnext=d3d11.next.dll\nfps_limit=30\nmax_frame_latency=1\n").unwrap();
         assert_eq!(settings(t.path()).fps_limit_mhz, 30000);
-        let s = Settings { process: false, residency: true, fps_limit_mhz: 141000, vram_budget_mb: 6144, flip_model: true, rt_recycle: true, ue_streaming: true, upscaler: 1, upscale_pct: 67, upscaler_preset: 11 };
+        let s = Settings { process: false, residency: true, fps_limit_mhz: 141000, vram_budget_mb: 6144, flip_model: true, rt_recycle: true, ue_streaming: true, upscaler: 1, upscale_pct: 67, upscaler_preset: 11, upscaler_sharpness: 40 };
         save_settings(t.path(), &s).unwrap();
         assert_eq!(settings(t.path()), s);
         let ini = fs::read_to_string(t.path().join(INI)).unwrap();

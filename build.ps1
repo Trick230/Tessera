@@ -97,6 +97,9 @@ try {
             & "$buildRoot\x64\tests\upscale12\upscale12_test.exe" $b | Select-String "^(PASS|FAIL|SKIP)"
             if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { throw "upscaler test $b failed ($LASTEXITCODE)" }
         }
+        # The sharpening every upscaler's image gets (rcas.h), on a synthetic HDR image.
+        & "$buildRoot\x64\tests\upscale12\upscale12_test.exe" rcas | Select-String "^(PASS|FAIL|SKIP)"
+        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { throw "sharpening test failed ($LASTEXITCODE)" }
         # The same under DXVK, through the Vulkan layer (vk_upscale.cpp), in a folder laid out as a game's.
         $upvk = "$buildRoot\upvk-test"
         $upvk = (New-Item -ItemType Directory -Force $upvk).FullName  # absolute: the loader reads it from the test folder
