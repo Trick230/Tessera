@@ -19,7 +19,9 @@
 #include "config.h"
 #include "log.h"
 #include "ngx.h"
+#include "host.h"
 #include "upscale12.h"
+#include "upscale_vk.h"
 #include "vtable.h"
 
 namespace tessera {
@@ -429,6 +431,10 @@ void release(T*& p) {
     p = nullptr;
 }
 
+// Which backend code runs the upscaler: NGX on D3D11, the D3D12 bridge, or the Vulkan backends under DXVK.
+enum UpPath { kPathNgx, kPathD3d12, kPathVk };
+UpPath g_path = kPathNgx;
+
 void gpu_release();
 
 void upscale_release() {
@@ -458,7 +464,9 @@ void upscale_release() {
     release(g_up.dm_copy);
     g_dm_src = nullptr;
     g_dm_written = 0;
-    if (config().upscaler == 1) ngx::release(); else up12::release();
+    if (g_path == kPathVk) upvk::release();
+    else if (config().upscaler == 1) ngx::release();
+    else up12::release();
     g_up = {};
     for (ViewWrite& v : g_views) v = {};
     for (PendingMap& p : g_pending) p = {};
@@ -532,7 +540,11 @@ bool upscale_pipeline(ID3D11Device* dev) {
     }
     upscale_pipeline_up(dev, compile);
     // 1 DLSS (the driver's NGX runtime), 2 FSR 3.1, 3 XeSS (both through the D3D12 bridge).
-    g_up.ok = config().upscaler == 1 ? ngx::init(dev) : up12::init(dev, config().upscaler);
+    // Under DXVK every upscaler runs through its Vulkan backend on DXVK's device (upscale_vk.h).
+    g_path = next_is_dxvk() ? kPathVk : config().upscaler == 1 ? kPathNgx : kPathD3d12;
+    g_up.ok = g_path == kPathVk   ? upvk::init(dev, config().upscaler)
+              : g_path == kPathNgx ? ngx::init(dev)
+                                   : up12::init(dev, config().upscaler);
     if (!g_up.ok) g_view_bytes = 0;  // no more view buffer copies at Map/Unmap
     return g_up.ok;
 }
@@ -594,7 +606,7 @@ bool upscale_up_targets(ID3D11Device* dev, UINT low_w, UINT low_h, UINT out_w, U
     constexpr UINT kUavSrv = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
     constexpr DXGI_FORMAT kHalf = DXGI_FORMAT_R16G16B16A16_FLOAT;
     // FSR and XeSS: the bridge's output texture is read in place (one output-size copy less per frame).
-    if (ID3D11Texture2D* shared = config().upscaler != 1 ? up12::shared_output(out_w, out_h, kHalf) : nullptr) {
+    if (ID3D11Texture2D* shared = g_path == kPathD3d12 ? up12::shared_output(out_w, out_h, kHalf) : nullptr) {
         shared->AddRef();
         g_up.full = shared;
         if (FAILED(dev->CreateShaderResourceView(shared, nullptr, &g_up.full_srv))) release(g_up.full);
@@ -798,7 +810,8 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
     // Upscaling: the feature is made once for the largest render size (the targets' size), the render
     // size of each frame passed as a sub-rectangle, so dynamic resolution does not remake it.
     ok = ok && rw && rh && rw <= td.Width && rh <= td.Height &&
-         (config().upscaler == 1 ? ngx::prepare(ctx, up ? td.Width : rw, up ? td.Height : rh, ow, oh)
+         (g_path == kPathVk    ? upvk::prepare(ctx, up ? td.Width : rw, up ? td.Height : rh, ow, oh)
+          : g_path == kPathNgx ? ngx::prepare(ctx, up ? td.Width : rw, up ? td.Height : rh, ow, oh)
                                  : up12::prepare(ctx, up ? td.Width : rw, up ? td.Height : rh, ow, oh));
     if (!ok && !why) why = rw && rh && rw <= td.Width && rh <= td.Height ? "feature" : "view size";
     ID3D11DeviceContext1* ctx1 = nullptr;
@@ -825,7 +838,9 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
                               // history reset after a frame of the game's own TAA, and at camera cuts
                               g_up.dirty || vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f,
                               srv[1]};
-        ok = config().upscaler == 1 ? ngx::evaluate(ctx, in_ngx) : up12::evaluate(ctx, in_ngx);
+        ok = g_path == kPathVk    ? upvk::evaluate(ctx, in_ngx)
+             : g_path == kPathNgx ? ngx::evaluate(ctx, in_ngx)
+                                  : up12::evaluate(ctx, in_ngx);
         gpu_mark(ctx, kMarkUpDone);
         if (!ok) why = "evaluate";
         if (ok && vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f) ++g_up.cuts;
