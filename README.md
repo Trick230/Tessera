@@ -25,6 +25,7 @@ Stutters come from shaders compiled the first time something appears, data loade
 - **Smoother traversal.** Learns which files the game reads together and loads them early, at low priority.
 - **Steady frame times.** A frame limiter that offers only caps dividing your display's refresh rate and lines frames up with it, plus lower input latency and per-game scheduling, in Direct3D 11, Direct3D 12 and Vulkan games.
 - **Less video memory, no pop-in.** Keeps memory close to what is on screen; removed texture detail comes back before it is drawn.
+- **Modern upscalers in older games.** DLSS, FSR 3.1, FSR 4 and XeSS can replace the built-in anti-aliasing of Unreal Engine 4 games, with one sharpening slider for all of them; games that ship an upscaler get its current version.
 - **Quality is never traded silently.** A lossy step, such as recompressing a texture, is used only if the [FLIP](https://github.com/NVlabs/flip) metric confirms the difference is invisible.
 - **Every session explained.** Frame time percentiles, stutters per minute, video memory used and the likely cause.
 
@@ -38,11 +39,14 @@ Stutters come from shaders compiled the first time something appears, data loade
 | Frame limiter (D3D11, D3D12, Vulkan), process tweaks, frame latency (D3D11) | 60 FPS at 240 Hz: 2.1% of frames off cadence (RTSS 3.6%, the game's own cap 30%) |
 | Unreal texture streaming profile | 47.8 / 51.5 → 59.8 FPS at a 60 cap; on by default in Unreal games |
 | Render target reuse | Hitches over 50 ms: 8.0 → 1.5 per minute at 4K; on by default in Unreal games |
+| Upscalers in place of Unreal 4's TAA (DLSS, FSR 3.1, XeSS; Direct3D 11 and DXVK) | All six combinations work in play; about 1 to 1.5 ms of GPU per frame at 1920x1080 |
+| FSR 4 and the sharpening slider | Built and tested on the GPU; not yet played |
+| Optional DXVK switch for Direct3D 11 games | Works with the limiter and the upscalers; uses more video memory than Direct3D 11 |
 | Texture memory saving (tiled textures, deduplication, recompression) | Tested synthetically; needs a game and GPU that qualify |
 | File prefetch and texture prediction | Prefetch works in game; stutter reduction not yet shown; not in the app (needs an earlier session) |
 | Direct3D 12 optimization layer | Not started (recording tools exist) |
 
-Game numbers: Final Fantasy VII Remake on an RTX 4060 (Direct3D 11), from Tessera's session recordings with the feature off and on; limiter cadence from PresentMon (frames whose animation error exceeds 2 ms). Findings and what is left: [`docs/PLAN.md`](docs/PLAN.md).
+Game numbers: Final Fantasy VII Remake on an RTX 4060 (Direct3D 11), from Tessera's session recordings with the feature off and on; limiter cadence from PresentMon (frames whose animation error exceeds 2 ms); upscaler GPU time from the layer's own GPU timestamps at 67% render scale. Findings and what is left: [`docs/PLAN.md`](docs/PLAN.md).
 
 ## Installation
 
@@ -106,6 +110,7 @@ CI builds and tests on Windows, and cross-builds from Linux, on every push. Desi
 ## Limitations
 
 - Memory, texture and presentation optimizations are Direct3D 11 only.
+- Upscalers replace the anti-aliasing only in Unreal Engine 4 games (checked in Final Fantasy VII Remake). FSR 4 needs a Radeon RX 9000 card, or an FSR 4 DLL you supply yourself; elsewhere FSR 3.1 runs.
 - Games with anti-cheat get no layer: only shader preparation and, on NVIDIA GPUs, an FPS limit set in the driver profile apply.
 - No prebuilt release yet; Windows on ARM is untested.
 
