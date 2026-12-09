@@ -59,9 +59,10 @@ ID3D11Texture2D* tex(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT f, UINT bind
 // `rcas`: the sharpening every upscaler's image gets (rcas.h) on a synthetic FP16 HDR image, at 1 % and
 // 100 %: a flat half stays as it was, a step (0.2 to 4.0) gains contrast, no pixel goes past its five
 // pixels' range by more than half of it (tone-mapped), lone highlights (2 and 10 over 1) stay below twice
-// their value plus one, 1 % changes less than 100 %, and nothing is NaN or infinite.
+// their value plus one, a red-blue edge keeps each pixel's colour (no fringes), 1 % changes less than
+// 100 %, and nothing is NaN or infinite.
 int rcas_test() {
-    constexpr UINT kW = 256, kH = 160, kSpikes = 128;  // rows from kSpikes: lone highlights
+    constexpr UINT kW = 256, kH = 192, kSpikes = 128, kColour = 160;  // rows: lone highlights, then colours
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
     const D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
@@ -81,15 +82,21 @@ int rcas_test() {
     }
     // Rows 0-127: left half flat 0.5; right half: columns 128-191 at 0.2, 192-255 at 4.0 (HDR), with a
     // 1-pixel noise pattern. Rows 128-159: 1.0 with a lone pixel every 4, at 2.0 (left half) or 10.0.
+    // Rows 160-191: red (0.8, 0.2, 0.2) on the left, blue (0.2, 0.2, 3.0) on the right.
     static float src[kW * kH * 3];
     static uint16_t img[kW * kH * 4];
     for (UINT y = 0; y < kH; ++y)
         for (UINT x = 0; x < kW; ++x) {
             const float v = y >= kSpikes ? (x % 4 == 2 && y % 4 == 2 ? (x < 128 ? 2.0f : 10.0f) : 1.0f)
                             : x < 128 ? 0.5f : (x < 192 ? 0.2f : 4.0f) * ((x + y) % 7 == 0 ? 1.1f : 1.0f);
-            for (int ch = 0; ch < 3; ++ch) src[(y * kW + x) * 3 + ch] = v;
+            const float red[3] = {0.8f, 0.2f, 0.2f}, blue[3] = {0.2f, 0.2f, 3.0f};
             uint16_t* p = img + (y * kW + x) * 4;
-            p[0] = p[1] = p[2] = half(v), p[3] = half(1.0f);
+            for (int ch = 0; ch < 3; ++ch) {
+                const float c = y < kColour ? v : x < 128 ? red[ch] : blue[ch];
+                src[(y * kW + x) * 3 + ch] = c;
+                p[ch] = half(c);
+            }
+            p[3] = half(1.0f);
         }
     ID3D11Texture2D* in = tex(dev, kW, kH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE, img, kW * 8);
     ID3D11Texture2D* out = tex(dev, kW, kH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_UNORDERED_ACCESS, nullptr, 0);
@@ -119,7 +126,7 @@ int rcas_test() {
         ctx->CopyResource(st, out);
         D3D11_MAPPED_SUBRESOURCE map = {};
         if (FAILED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &map))) return printf("FAIL rcas readback\n"), 1;
-        int bad = 0, flat = 0, halo = 0, blown = 0;
+        int bad = 0, flat = 0, halo = 0, blown = 0, hue = 0;
         float worst = 0;  // overshoot past the five pixels' range, as a share of that range (tone-mapped)
         double dark = 0, bright = 0;
         auto at = [&](int x, int y) {
@@ -130,6 +137,15 @@ int rcas_test() {
             const uint16_t* row = reinterpret_cast<const uint16_t*>(static_cast<const char*>(map.pData) + y * map.RowPitch);
             for (UINT x = 0; x < kW; ++x) {
                 const float o = from_half(row[x * 4]), s = at(x, y);
+                if (y >= kColour) {
+                    // Luminance sharpening: each channel scaled alike, so the pixel keeps its colour.
+                    const float* in_c = src + (y * kW + x) * 3;
+                    const float k = o / in_c[0];
+                    for (int ch = 1; ch < 3; ++ch)
+                        if (fabsf(from_half(row[x * 4 + ch]) / in_c[ch] - k) > 0.004f * k + 0.002f) ++hue;
+                    if (!(o >= 0 && o < 100)) ++bad;
+                    continue;
+                }
                 if (!(o >= 0 && o < 100)) ++bad;
                 if (y + 1 < kSpikes && x > 0 && x < 127 && fabsf(o - s) > 0.002f) ++flat;  // row 127 borders the highlights
                 float lo = s, hi = s;
@@ -139,8 +155,8 @@ int rcas_test() {
                 auto tm = [](float v) { return v / (v + 1.0f); };
                 const float to = tm(o), tlo = tm(lo), thi = tm(hi);
                 const float past = to < tlo ? tlo - to : to > thi ? to - thi : 0.0f;
-                if (thi > tlo && past / (thi - tlo) > worst) worst = past / (thi - tlo);
-                if (past > 0.5f * (thi - tlo) + 0.002f) ++halo;
+                if (y + 1 < kColour && thi > tlo && past / (thi - tlo) > worst) worst = past / (thi - tlo);
+                if (y + 1 < kColour && past > 0.5f * (thi - tlo) + 0.002f) ++halo;  // row 159 borders the colours
                 if (o > 2.0f * hi + 1.0f + 0.01f * hi) ++blown;
                 if (y < kSpikes && x == 191 && (x + y) % 7) dark += o, change[run] += fabsf(o - s);
                 if (y < kSpikes && x == 192 && (x + y) % 7) bright += o, change[run] += fabsf(o - s);
@@ -149,9 +165,9 @@ int rcas_test() {
         ctx->Unmap(st, 0);
         // The step's dark side darker, bright side brighter, at 100 %.
         const bool contrast = !run || (dark < 0.2 * 0.99 * kSpikes * 6 / 7 && bright > 4.0 * kSpikes * 6 / 7);
-        printf("rcas %d%%: %d bad, %d flat pixels changed, %d past their range by over half of it (worst %.2f), %d highlights blown, step change %.4f%s\n",
-               percent, bad, flat, halo, worst, blown, change[run], contrast ? "" : " (no added contrast)");
-        pass = pass && !bad && !flat && !halo && !blown && contrast;
+        printf("rcas %d%%: %d bad, %d flat pixels changed, %d past their range by over half of it (worst %.2f), %d highlights blown, %d colours changed, step change %.4f%s\n",
+               percent, bad, flat, halo, worst, blown, hue, change[run], contrast ? "" : " (no added contrast)");
+        pass = pass && !bad && !flat && !halo && !blown && !hue && contrast;
     }
     pass = pass && change[0] < change[1];
     printf("%s Q3 sharpening (RCAS)\n", pass ? "PASS" : "FAIL");
