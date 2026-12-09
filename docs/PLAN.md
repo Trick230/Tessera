@@ -430,14 +430,17 @@ writes the TAA/tone mapping hashes from the shader scan by type name. Q3: FSR 3.
 D3D12 bridge (our D3D12 device on the game's adapter, shared textures and a shared fence, GPU waits
 only), from the official DLLs in the download cache; `upscale12_test` runs both on an RTX 4060
 (640x360 to 960x540, every frame upscaled, ~0.55 ms FSR / ~0.85 ms XeSS per frame with the copies and
-sync); not yet played in a game. Under DXVK all three run through their Vulkan backends on DXVK's
+sync). Under DXVK all three run through their Vulkan backends on DXVK's
 device from the Vulkan layer: the D3D11 layer copies the inputs, tags DXVK's command buffer with a
 1x1 marker copy and flushes; the Vulkan layer submits its own command buffer (barrier, upscaler,
 barrier) right after DXVK's on the same queue, with a fence ring and no CPU waits per frame (a request it has to drop keeps the last output; 8 in a row give the game its TAA back). DLSS there needs
 NGX's device extensions and DXVK without `VK_EXT_descriptor_heap` (output all zero otherwise; the
 layer hides it with DLSS chosen). `upscale12_test ... dxvk` passes all three on an RTX 4060 (1288x724
-to 1920x1080: FSR ~0.8 ms, XeSS ~1.3 ms per frame with the copies). Open: the three in FF7R (D3D11
-and DXVK); the last missed full-size frames; grain; a check that NGX leaves the compute stage's
+to 1920x1080: FSR ~0.8 ms, XeSS ~1.3 ms per frame with the copies). Played in FF7R 2026-12-09
+(67%, 1288x724 to 1920x1080, RTX 4060): all six work, no frame left to the game in steady play;
+upscale GPU ms per frame, D3D11 / DXVK: DLSS (preset K) 1.20 / 1.26, FSR 1.05 / 0.89, XeSS 1.49 / 1.45.
+All three show the same light grain on dithered hair (Cloud), so it comes from the inputs, not one
+upscaler (DLAA at 100% has none). Open: that grain; the last missed full-size frames; a check that NGX leaves the compute stage's
 other slots as it found them; native Vulkan games (needs a game and a TAA rule per engine).
 
 **What is left (in order):**
