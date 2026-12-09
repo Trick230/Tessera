@@ -163,6 +163,8 @@ export struct GameSettings {
     upscaler-index: int,
     upscale-index: int,
     upscaler-preset-index: int,
+    // Sharpening after any upscaler, 0 (off) to 100 (`upscaler_sharpness`).
+    upscaler-sharpness: int,
     // The D3D11 layer: memory, presentation and texture options apply (not on dxgi.dll or vulkan-1.dll).
     d3d11: bool,
     // Bundled DXVK + Tessera's Vulkan layer in the game folder; `dxvk-enabled`: it can be switched now.
@@ -418,6 +420,67 @@ component StepArrow inherits Rectangle {
     ta := TouchArea {
         enabled: root.enabled;
         clicked => { root.clicked(); }
+    }
+}
+
+// A 0-100 % slider in steps of 5: drag or click the track; `committed` fires once, on release.
+component PercentSlider inherits Rectangle {
+    in property <int> value;
+    in property <bool> enabled: true;
+    callback committed(int);
+    property <int> shown: area.pressed ? root.drag-value : root.value;
+    property <int> drag-value;
+    property <length> track-w: root.width - 52px;
+    function at(x: length) -> int {
+        return Math.round(Math.clamp(x / root.track-w, 0, 1) * 20) * 5;
+    }
+    height: 34px;
+    track := Rectangle {
+        x: 0;
+        y: (parent.height - 4px) / 2;
+        width: root.track-w;
+        height: 4px;
+        border-radius: 2px;
+        background: area.has-hover ? Theme.track-hover : Theme.track;
+        Rectangle {
+            x: 0;
+            width: parent.width * root.shown / 100;
+            height: parent.height;
+            border-radius: 2px;
+            background: root.enabled ? Theme.accent : Theme.faint;
+        }
+    }
+    Rectangle {
+        x: root.track-w * root.shown / 100 - 7px;
+        y: (parent.height - 14px) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: root.enabled ? Theme.accent : Theme.faint;
+        border-width: 2px;
+        border-color: Theme.surface;
+    }
+    area := TouchArea {
+        x: 0;
+        width: root.track-w;
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) { root.drag-value = root.at(self.mouse-x); }
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) { root.committed(root.at(self.mouse-x)); }
+        }
+        moved => { root.drag-value = root.at(self.mouse-x); }
+    }
+    Text {
+        x: root.width - 44px;
+        width: 44px;
+        height: parent.height;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        text: root.shown == 0 ? "Off" : root.shown + "%";
+        font-family: Theme.display;
+        font-weight: 600;
+        color: Theme.text;
     }
 }
 
@@ -1057,6 +1120,7 @@ component Detail inherits Rectangle {
     callback upscalers-changed(bool);
     callback dlss-preset-changed(int);
     callback upscaler-changed(int, int, int);
+    callback upscaler-sharpness-changed(int);
     // Header actions: the API to prepare shaders for, install, prepare, uninstall.
     in property <[string]> shader-apis;
     in-out property <int> shader-api-index;
@@ -1606,6 +1670,15 @@ component Detail inherits Rectangle {
                             selected => { root.upscaler-changed(root.settings.upscaler-index, root.settings.upscale-index, self.current-index); }
                         }
                     }
+                    if root.game.unreal && root.settings.d3d11 && root.settings.upscale-available && root.settings.upscaler-index > 0: PropRow {
+                        label: "Upscaler sharpening";
+                        help: "Sharpens the upscaler's image the same way for DLSS, FSR and XeSS (AMD's contrast-adaptive sharpening): 0% is off, 100% the strongest.";
+                        PercentSlider {
+                            width: 170px;
+                            value: root.settings.upscaler-sharpness;
+                            committed(v) => { root.upscaler-sharpness-changed(v); }
+                        }
+                    }
                         }
                         if root.show-advanced && root.settings.d3d11: Group {
                             title: "Diagnostics";
@@ -1840,6 +1913,7 @@ export component MainWindow inherits Window {
     callback upscalers-changed(int, bool);
     callback dlss-preset-changed(int, int);
     callback upscaler-changed(int, int, int, int);
+    callback upscaler-sharpness-changed(int, int);
 
     property <length> row-h: 40px;
     property <bool> has-sel: root.selected >= 0 && root.selected < root.games.length;
@@ -2021,6 +2095,7 @@ export component MainWindow inherits Window {
                     upscalers-changed(on) => { root.upscalers-changed(root.selected, on); }
                     dlss-preset-changed(index) => { root.dlss-preset-changed(root.selected, index); }
                     upscaler-changed(kind, mode, preset) => { root.upscaler-changed(root.selected, kind, mode, preset); }
+                    upscaler-sharpness-changed(value) => { root.upscaler-sharpness-changed(root.selected, value); }
                 }
                 if !root.has-sel: VerticalLayout {
                     vertical-stretch: 1;

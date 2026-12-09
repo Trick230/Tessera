@@ -887,6 +887,7 @@ fn game_settings(
         upscaler_index: cur.upscaler as i32,
         upscale_index: upscale_index(cur.upscale_pct),
         upscaler_preset_index: UPSCALER_PRESETS.iter().position(|&p| p == cur.upscaler_preset).unwrap_or(0) as i32,
+        upscaler_sharpness: cur.upscaler_sharpness as i32,
         d3d11,
         dxvk,
         dxvk_enabled: d3d11 && (dxvk || blocked.is_none()),
@@ -2161,6 +2162,26 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.set_status_text(msg.into());
                 });
             });
+        });
+    }
+    {
+        // Q2/Q3: sharpening after any upscaler; only tessera.ini changes.
+        let w = ui.as_weak();
+        ui.on_upscaler_sharpness_changed(move |_i, value| {
+            let ui = w.unwrap();
+            let slot = SETTINGS.lock().unwrap();
+            let Some(l) = slot.as_ref() else { return };
+            let new = install::Settings { upscaler_sharpness: value.clamp(0, 100) as u32, ..install::settings(&l.dir) };
+            let msg = match install::save_settings(&l.dir, &new) {
+                Ok(()) => {
+                    let mut view = ui.get_settings();
+                    view.upscaler_sharpness = new.upscaler_sharpness as i32;
+                    ui.set_settings(view);
+                    "Saved. Applies the next time the game starts".to_string()
+                }
+                Err(e) => format!("Could not save tessera.ini: {e}"),
+            };
+            ui.set_status_text(msg.into());
         });
     }
     {

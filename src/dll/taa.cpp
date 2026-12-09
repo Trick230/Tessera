@@ -21,6 +21,7 @@
 #include "ngx.h"
 #include "host.h"
 #include "upscale12.h"
+#include "rcas.h"
 #include "upscale_vk.h"
 #include "vtable.h"
 
@@ -370,6 +371,15 @@ void main(uint2 id : SV_DispatchThreadID) {
 struct Upscale {
     bool tried, ok;                  // pipeline made (once per device)
     ID3D11ComputeShader* cs;
+    // Sharpening (upscaler_sharpness > 0): its shader, constants and output, remade when the size changes.
+    ID3D11ComputeShader* rcas_cs;
+    ID3D11Buffer* rcas_params;
+    ID3D11Texture2D* sharp;
+    ID3D11UnorderedAccessView* sharp_uav;
+    ID3D11ShaderResourceView* sharp_srv;
+    UINT sharp_w, sharp_h;
+    ID3D11ShaderResourceView* out_srv;    // out, read by the sharpening at native size
+    ID3D11ShaderResourceView* final_srv;  // this frame's output-size image: full_srv, or sharp_srv sharpened
     ID3D11Texture2D* motion;
     ID3D11UnorderedAccessView* motion_uav;
     ID3D11Texture2D* out;
@@ -440,6 +450,12 @@ void gpu_release();
 void upscale_release() {
     gpu_release();
     release(g_up.cs);
+    release(g_up.rcas_cs);
+    release(g_up.rcas_params);
+    release(g_up.sharp_uav);
+    release(g_up.sharp_srv);
+    release(g_up.sharp);
+    release(g_up.out_srv);
     release(g_up.motion_uav);
     release(g_up.motion);
     release(g_up.out);
@@ -539,6 +555,19 @@ bool upscale_pipeline(ID3D11Device* dev) {
         return false;
     }
     upscale_pipeline_up(dev, compile);
+    if (config().upscaler_sharpness > 0) {
+        D3D11_BUFFER_DESC bd = {};
+        bd.ByteWidth = 16;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        g_up.rcas_cs = compile_cs(dev, compile, kRcasCs, sizeof kRcasCs - 1, "tessera_rcas");
+        if (!g_up.rcas_cs || FAILED(dev->CreateBuffer(&bd, nullptr, &g_up.rcas_params))) {
+            release(g_up.rcas_cs);
+            logf("upscaler: no sharpening shader; the upscaler's image is used as it is");
+        } else {
+            logf("upscaler: sharpening %d%%", config().upscaler_sharpness);
+        }
+    }
     // 1 DLSS (the driver's NGX runtime), 2 FSR 3.1, 3 XeSS, 4 FSR 4 (those three through the D3D12 bridge).
     // Under DXVK every upscaler runs through its Vulkan backend on DXVK's device (upscale_vk.h); FSR 4 has
     // none, so FSR 3.1 runs there.
@@ -556,6 +585,7 @@ bool upscale_pipeline(ID3D11Device* dev) {
 bool upscale_targets(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT fmt) {
     if (g_up.out && g_up.w == w && g_up.h == h && g_up.fmt == fmt) return true;
     release(g_up.motion_uav);
+    release(g_up.out_srv);
     release(g_up.motion);
     release(g_up.out);
     D3D11_TEXTURE2D_DESC d = {};
@@ -567,6 +597,7 @@ bool upscale_targets(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT fmt) {
               SUCCEEDED(dev->CreateUnorderedAccessView(g_up.motion, nullptr, &g_up.motion_uav));
     d.Format = fmt;
     ok = ok && SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &g_up.out));  // DLSS writes it as a UAV itself
+    ok = ok && SUCCEEDED(dev->CreateShaderResourceView(g_up.out, nullptr, &g_up.out_srv));
     g_up.w = w, g_up.h = h, g_up.fmt = fmt;
     if (!ok) {
         // Not retried every frame: the upscaler stays off for this device.
@@ -758,6 +789,42 @@ void gpu_release() {
     g_gt = {};
 }
 
+// The upscaler's image (src, w x h) sharpened into g_up.sharp; null when sharpening is off or its
+// texture cannot be made (then the image is used as it is). The caller has saved the compute stage.
+ID3D11ShaderResourceView* sharpen(ID3D11DeviceContext* ctx, ID3D11Device* dev, ID3D11ShaderResourceView* src,
+                                  UINT w, UINT h, UINT tex_w, UINT tex_h) {
+    if (!g_up.rcas_cs || !src) return nullptr;
+    if (!g_up.sharp || g_up.sharp_w != tex_w || g_up.sharp_h != tex_h) {
+        release(g_up.sharp_uav);
+        release(g_up.sharp_srv);
+        release(g_up.sharp);
+        g_up.sharp_w = tex_w, g_up.sharp_h = tex_h;
+        if (!make_tex(dev, tex_w, tex_h, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                      D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &g_up.sharp, &g_up.sharp_uav,
+                      &g_up.sharp_srv, nullptr)) {
+            logf("upscaler: %ux%u sharpening texture not made; no sharpening", tex_w, tex_h);
+            release(g_up.sharp_uav);
+            release(g_up.sharp_srv);
+            release(g_up.sharp);
+            release(g_up.rcas_cs);
+            return nullptr;
+        }
+    }
+    const float amount = rcas_amount(config().upscaler_sharpness);
+    const float p[4] = {amount, static_cast<float>(w), static_cast<float>(h), 0};
+    ctx->UpdateSubresource(g_up.rcas_params, 0, nullptr, p, 0, 0);
+    ID3D11UnorderedAccessView* no_uav = nullptr;
+    ID3D11ShaderResourceView* no_srv = nullptr;
+    ctx->CSSetShader(g_up.rcas_cs, nullptr, 0);
+    ctx->CSSetShaderResources(0, 1, &src);
+    ctx->CSSetConstantBuffers(0, 1, &g_up.rcas_params);
+    ctx->CSSetUnorderedAccessViews(0, 1, &g_up.sharp_uav, nullptr);
+    ctx->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+    ctx->CSSetUnorderedAccessViews(0, 1, &no_uav, nullptr);
+    ctx->CSSetShaderResources(0, 1, &no_srv);
+    return g_up.sharp_srv;
+}
+
 // At the TAA draw: the upscaler writes the pass's output instead. False
 // leaves the draw to the game (inputs not as expected, no jitter this frame,
 // DLSS unavailable).
@@ -866,12 +933,17 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
         gpu_mark(ctx, kMarkUpDone);
         if (!ok) why = "evaluate";
         if (ok && vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f) ++g_up.cuts;
+        // Sharpening, the same for every upscaler: what the later passes read in place of its image.
+        ID3D11ShaderResourceView* sharp = !ok ? nullptr
+                                          : up ? sharpen(ctx, dev, g_up.full_srv, ow, oh, g_up.full_w, g_up.full_h)
+                                               : sharpen(ctx, dev, g_up.out_srv, rw, rh, td.Width, td.Height);
+        g_up.final_srv = up && sharp ? sharp : g_up.full_srv;
         if (ok && up) {
             // The render-size copy the game's later passes read, in its TAA target.
             set_params(ctx, static_cast<float>(rw), static_cast<float>(rh), static_cast<float>(td.Width),
                        static_cast<float>(td.Height), 0, 0);
             ctx->CSSetShader(g_up.down_cs, nullptr, 0);
-            ctx->CSSetShaderResources(0, 1, &g_up.full_srv);
+            ctx->CSSetShaderResources(0, 1, &g_up.final_srv);
             ctx->CSSetSamplers(0, 1, &g_up.linear);
             ctx->CSSetConstantBuffers(0, 1, &g_up.params);
             ctx->CSSetUnorderedAccessViews(0, 1, &g_up.low_uav, nullptr);
@@ -885,7 +957,7 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
             g_up.up_frame = g_frame + 1;
             g_up.rw = rw, g_up.rh = rh;
         } else if (ok) {
-            ctx->CopyResource(target, g_up.out);
+            ctx->CopyResource(target, sharp ? static_cast<ID3D11Resource*>(g_up.sharp) : g_up.out);
         }
         cs_restore(ctx, cs);
         ctx1->Release();
@@ -994,7 +1066,7 @@ bool tone_begin(ID3D11DeviceContext* ctx) {
         set_params(ctx, fw, fh, static_cast<float>(g_up.rw), static_cast<float>(g_up.rh),
                    1.0f / static_cast<float>(g_up.low_w), 1.0f / static_cast<float>(g_up.low_h),
                    config().upscaler_debug >= 1 ? 1.0f : 0.0f);
-        ID3D11ShaderResourceView* in[3] = {g_up.full_srv, scene, g_up.low_srv};
+        ID3D11ShaderResourceView* in[3] = {g_up.final_srv, scene, g_up.low_srv};
         ctx->CSSetShader(g_up.resid_cs, nullptr, 0);
         ctx->CSSetShaderResources(0, 3, in);
         ctx->CSSetSamplers(0, 1, &g_up.linear);
@@ -1607,7 +1679,7 @@ void taa_present(IDXGISwapChain* chain) {
         g_up.miss_tone = g_up.miss_dm = 0;
         if (g_gt.n[0]) {
             auto avg = [](int i) { return g_gt.n[i] ? g_gt.ms[i] / g_gt.n[i] : 0.0; };
-            logf("upscaler: GPU ms per frame: upscale %.3f (%d), scale-down copy %.3f, full-size tone mapping %.3f (%d); %d frames not read",
+            logf("upscaler: GPU ms per frame: upscale %.3f (%d), sharpening and scale-down copy %.3f, full-size tone mapping %.3f (%d); %d frames not read",
                  avg(0), g_gt.n[0], avg(1), avg(2), g_gt.n[2], g_gt.dropped);
         }
         for (int i = 0; i < 3; ++i) g_gt.ms[i] = 0, g_gt.n[i] = 0;

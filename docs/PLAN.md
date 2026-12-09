@@ -445,7 +445,8 @@ All three show the same light grain on dithered hair (Cloud), so it comes from t
 upscaler (DLAA at 100% has none). Open: that grain; the last missed full-size frames; a check that NGX leaves the compute stage's
 other slots as it found them; native Vulkan games (needs a game and a TAA rule per engine); FSR 4 on an RDNA4
 card or with an INT8 DLL (built; on the RTX 4060 the test falls back to FSR 3.1 and passes, with a copied DLL in
-`fsr4` loaded from there).
+`fsr4` loaded from there). Sharpening for every upscaler (`upscaler_sharpness`, an RCAS compute pass
+of the layer; app slider): built, the shader passes its test; not yet seen in a game.
 
 **What is left (in order):**
 0. Shaders, towards a first session without compilation stutter: measure how many of a game's D3D12
