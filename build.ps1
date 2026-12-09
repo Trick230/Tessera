@@ -91,9 +91,9 @@ try {
         if ($LASTEXITCODE) { throw "smoke test failed" }
         powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_smoke.ps1 -X86
         if ($LASTEXITCODE) { throw "x86 smoke test failed" }
-        # Q3 upscalers on this GPU (DLSS on D3D11, FSR and XeSS through the D3D12 bridge);
-        # exit 2 = not available here (no GPU, DLLs not downloaded).
-        foreach ($b in 1, 2, 3) {
+        # Q3 upscalers on this GPU (DLSS on D3D11, FSR 3.1, XeSS and FSR 4 through the D3D12 bridge; FSR 4
+        # falls back to FSR 3.1 where the card and DLLs have none); exit 2 = not available here.
+        foreach ($b in 1, 2, 3, 4) {
             & "$buildRoot\x64\tests\upscale12\upscale12_test.exe" $b | Select-String "^(PASS|FAIL|SKIP)"
             if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { throw "upscaler test $b failed ($LASTEXITCODE)" }
         }

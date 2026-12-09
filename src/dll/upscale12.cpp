@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Q3: FSR 3.1 and XeSS through a D3D12 bridge (see upscale12.h).
+// Q3: FSR 3.1, FSR 4 and XeSS through a D3D12 bridge (see upscale12.h).
 //
 // Per frame, on the game's D3D11 immediate context: the colour and motion
 // vectors are copied into shared textures and the depth is converted into one
@@ -22,6 +22,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <initializer_list>
 
@@ -110,7 +112,9 @@ HMODULE g_ffx_dll = nullptr, g_xess_dll = nullptr;
 FfxCreateFn g_ffx_create = nullptr;
 FfxDestroyFn g_ffx_destroy = nullptr;
 FfxDispatchFn g_ffx_dispatch = nullptr;
+FfxQueryFn g_ffx_query = nullptr;
 FfxContext g_ffx = nullptr;
+char g_ffx_version[32] = "";  // the FidelityFX upscaler version in use (logged)
 XessCreateFn g_xess_create = nullptr;
 XessBuildFn g_xess_build = nullptr;
 XessInitFn g_xess_init = nullptr;
@@ -130,7 +134,11 @@ constexpr int kMaxRunFailures = 60;
 Xess2d g_xess_lo = {}, g_xess_hi = {};  // the render sizes XeSS takes at its quality setting
 uint64_t g_last_qpc = 0;
 
-const char* name() { return g_backend == kFsr ? "FSR" : "XeSS"; }
+HMODULE g_ffx_upscaler = nullptr;  // the upscaler DLL we loaded (official, or the player's for FSR 4)
+
+bool ffx() { return g_backend == kFsr || g_backend == kFsr4; }  // FidelityFX: FSR 3.1 or FSR 4
+// "FSR" until a 4.x version is in use: with FSR 4 chosen but not available, FSR 3.1 is what runs.
+const char* name() { return ffx() ? (g_ffx_version[0] ? "FSR 4" : "FSR") : "XeSS"; }
 
 template <class T>
 void release_ptr(T*& p) {
@@ -174,24 +182,81 @@ bool files_present_in(const wchar_t* dir, int backend) {
     static const wchar_t* const kFsrFiles[] = {L"amd_fidelityfx_loader_dx12.dll", L"amd_fidelityfx_upscaler_dx12.dll",
                                                L"amd_fidelityfx_loader_vk.dll", L"amd_fidelityfx_upscaler_vk.dll", nullptr};
     static const wchar_t* const kXessFiles[] = {L"libxess.dll", nullptr};
-    for (const wchar_t* const* f = backend == kFsr ? kFsrFiles : kXessFiles; *f; ++f) {
+    for (const wchar_t* const* f = backend == kFsr || backend == kFsr4 ? kFsrFiles : kXessFiles; *f; ++f) {
         wchar_t path[MAX_PATH];
         if (swprintf_s(path, L"%s\\%s", dir, *f) < 0 || GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return false;
     }
     return true;
 }
 
+// FSR 4: the id of the newest upscaler version with major 4 or more the loader offers on our device
+// (its names read "4.0.2", "3.1.5", ...), 0 when none (logged once with what it offers).
+uint64_t fsr4_version() {
+    g_ffx_version[0] = 0;
+    if (!g_ffx_query) {
+        logf("upscaler: the FidelityFX loader cannot list its versions; FSR 3.1 in place of FSR 4");
+        return 0;
+    }
+    constexpr int kMax = 16;
+    uint64_t count = kMax, ids[kMax] = {};
+    const char* names[kMax] = {};
+    FfxQueryVersions q = {{kFfxQueryVersions, nullptr}, kFfxCreateUpscale, g_dev12, &count, ids, names};
+    if (g_ffx_query(nullptr, &q.header) != 0) count = 0;
+    if (count > kMax) count = kMax;
+    uint64_t best = 0;
+    int best_major = 0, best_minor = -1, best_patch = -1;
+    char list[160] = "";
+    for (uint64_t i = 0; i < count; ++i) {
+        const char* n = names[i] ? names[i] : "?";
+        size_t used = strlen(list);
+        if (used + 2 < sizeof list) snprintf(list + used, sizeof list - used, "%s%s", used ? ", " : "", n);
+        int major = 0, minor = 0, patch = 0;
+        const char* p = n;
+        while (*p && (*p < '0' || *p > '9')) ++p;
+        if (sscanf_s(p, "%d.%d.%d", &major, &minor, &patch) < 1 || major < 4) continue;
+        if (major > best_major || (major == best_major && (minor > best_minor || (minor == best_minor && patch > best_patch)))) {
+            best = ids[i], best_major = major, best_minor = minor, best_patch = patch;
+            snprintf(g_ffx_version, sizeof g_ffx_version, "%s", n);
+        }
+    }
+    static int s_logs = 0;  // at each (re)creation; a few are enough
+    if (s_logs++ >= 3) return best;
+    // Which module the versions come from: the upscaler DLL we loaded, or (logged) another copy the
+    // loader found by itself, in which case a player's own DLL would not be the one in use.
+    HMODULE owner = nullptr;
+    wchar_t owner_path[MAX_PATH] = L"?";
+    if (count && names[0] &&
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(names[0]), &owner))
+        GetModuleFileNameW(owner, owner_path, MAX_PATH);
+    if (count && owner != g_ffx_upscaler) logf("upscaler: the FidelityFX versions come from %ls, not the upscaler DLL loaded", owner_path);
+    if (!best) logf("upscaler: no FSR 4 on this card with these DLLs (versions: %s); FSR 3.1 runs instead", count ? list : "none listed");
+    else logf("upscaler: FSR %s (versions: %s)", g_ffx_version, list);
+    return best;
+}
+
 bool load_backend() {
     wchar_t dir[MAX_PATH];
     if (!cache_dir(dir, MAX_PATH)) return false;
-    if (g_backend == kFsr) {
-        // The upscaler first, by full path: the loader then finds it loaded by name.
-        if (!load_cached(dir, L"amd_fidelityfx_upscaler_dx12.dll")) return false;
+    if (ffx()) {
+        // The upscaler first, by full path: the loader then finds it loaded by name. For FSR 4 a
+        // player's own upscaler DLL (an INT8 build) in the fsr4 folder goes in place of the official one.
+        wchar_t own[MAX_PATH];
+        wchar_t own_dll[MAX_PATH];
+        const bool mine = g_backend == kFsr4 && swprintf_s(own, L"%s\\fsr4", dir) >= 0 &&
+                          swprintf_s(own_dll, L"%s\\amd_fidelityfx_upscaler_dx12.dll", own) >= 0 &&
+                          GetFileAttributesW(own_dll) != INVALID_FILE_ATTRIBUTES;
+        HMODULE up = mine ? load_cached(own, L"amd_fidelityfx_upscaler_dx12.dll") : nullptr;
+        if (mine) logf(up ? "upscaler: FSR 4 from the upscaler DLL in %ls (supplied by the player)"
+                          : "upscaler: the upscaler DLL in %ls did not load; the official one instead", own);
+        if (!up && !(up = load_cached(dir, L"amd_fidelityfx_upscaler_dx12.dll"))) return false;
+        g_ffx_upscaler = up;
         g_ffx_dll = load_cached(dir, L"amd_fidelityfx_loader_dx12.dll");
         if (!g_ffx_dll) return false;
         g_ffx_create = reinterpret_cast<FfxCreateFn>(GetProcAddress(g_ffx_dll, "ffxCreateContext"));
         g_ffx_destroy = reinterpret_cast<FfxDestroyFn>(GetProcAddress(g_ffx_dll, "ffxDestroyContext"));
         g_ffx_dispatch = reinterpret_cast<FfxDispatchFn>(GetProcAddress(g_ffx_dll, "ffxDispatch"));
+        g_ffx_query = reinterpret_cast<FfxQueryFn>(GetProcAddress(g_ffx_dll, "ffxQuery"));
         if (!g_ffx_create || !g_ffx_destroy || !g_ffx_dispatch) {
             logf("upscaler: the FidelityFX loader lacks its entry points");
             return false;
@@ -386,9 +451,11 @@ ID3D11Texture2D* shared_output(unsigned w, unsigned h, DXGI_FORMAT fmt) {
     return g_ok && make_shared(g_out, w, h, fmt, true) ? g_out.t11 : nullptr;
 }
 
+const char* ffx_version() { return g_ffx_version; }
+
 bool files_present(int backend) {
     wchar_t dir[MAX_PATH];
-    return (backend == kFsr || backend == kXess) && cache_dir(dir, MAX_PATH) && files_present_in(dir, backend);
+    return (backend == kFsr || backend == kFsr4 || backend == kXess) && cache_dir(dir, MAX_PATH) && files_present_in(dir, backend);
 }
 
 bool init(ID3D11Device* dev, int backend) {
@@ -427,16 +494,28 @@ bool prepare(ID3D11DeviceContext*, unsigned max_render_w, unsigned max_render_h,
     destroy_upscaler();
     bool ok = false;
     const float ratio = static_cast<float>(out_w) / static_cast<float>(max_render_w);
-    if (g_backend == kFsr) {
+    if (ffx()) {
         FfxBackendDx12 be = {{kFfxBackendDx12, nullptr}, g_dev12};
+        // FSR 4: the newest 4.x version the loader offers on this device, else its default (FSR 3.1).
+        FfxOverrideVersion ov = {{kFfxOverrideVersion, &be.header}, 0};
+        const bool fsr4 = g_backend == kFsr4 && (ov.id = fsr4_version()) != 0;
         FfxCreateUpscale cd = {};
-        cd.header = {kFfxCreateUpscale, &be.header};
+        cd.header = {kFfxCreateUpscale, fsr4 ? &ov.header : &be.header};
         cd.flags = kFfxHdr | kFfxDepthInverted | kFfxDepthInfinite | kFfxAutoExposure | kFfxDynamicResolution;
         cd.max_render = {max_render_w, max_render_h};
         cd.max_upscale = {out_w, out_h};
         cd.message = &on_ffx_message;
-        const uint32_t r = g_ffx_create(&g_ffx, &cd.header, nullptr);
+        uint32_t r = g_ffx_create(&g_ffx, &cd.header, nullptr);
         ok = r == 0 && g_ffx;
+        if (!ok && fsr4) {
+            // An FSR 4 the device cannot run (a player's DLL that does not fit this card): FSR 3.1 instead.
+            logf("upscaler: FSR %s not created on this card (%u); FSR 3.1 instead", g_ffx_version, r);
+            g_ffx = nullptr;
+            g_ffx_version[0] = 0;
+            cd.header.next = &be.header;
+            r = g_ffx_create(&g_ffx, &cd.header, nullptr);
+            ok = r == 0 && g_ffx;
+        }
         if (!ok) {
             logf("upscaler: FSR %ux%u -> %ux%u not created (%u)", max_render_w, max_render_h, out_w, out_h, r);
             g_ffx = nullptr;
@@ -534,7 +613,7 @@ bool evaluate(ID3D11DeviceContext* ctx, const ngx::Inputs& in) {
     g_last_qpc = now;
 
     bool ok = SUCCEEDED(slot.alloc->Reset()) && SUCCEEDED(g_list->Reset(slot.alloc, nullptr));
-    if (ok && g_backend == kFsr) {
+    if (ok && ffx()) {
         FfxDispatchUpscale d = {};
         d.header = {kFfxDispatchUpscale, nullptr};
         d.command_list = g_list;

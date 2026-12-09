@@ -539,10 +539,13 @@ bool upscale_pipeline(ID3D11Device* dev) {
         return false;
     }
     upscale_pipeline_up(dev, compile);
-    // 1 DLSS (the driver's NGX runtime), 2 FSR 3.1, 3 XeSS (both through the D3D12 bridge).
-    // Under DXVK every upscaler runs through its Vulkan backend on DXVK's device (upscale_vk.h).
+    // 1 DLSS (the driver's NGX runtime), 2 FSR 3.1, 3 XeSS, 4 FSR 4 (those three through the D3D12 bridge).
+    // Under DXVK every upscaler runs through its Vulkan backend on DXVK's device (upscale_vk.h); FSR 4 has
+    // none, so FSR 3.1 runs there.
     g_path = next_is_dxvk() ? kPathVk : config().upscaler == 1 ? kPathNgx : kPathD3d12;
-    g_up.ok = g_path == kPathVk   ? upvk::init(dev, config().upscaler)
+    const int vk_backend = config().upscaler == up12::kFsr4 ? up12::kFsr : config().upscaler;
+    if (g_path == kPathVk && vk_backend != config().upscaler) logf("upscaler: FSR 4 has no Vulkan backend; FSR 3.1 on DXVK");
+    g_up.ok = g_path == kPathVk   ? upvk::init(dev, vk_backend)
               : g_path == kPathNgx ? ngx::init(dev)
                                    : up12::init(dev, config().upscaler);
     if (!g_up.ok) g_view_bytes = 0;  // no more view buffer copies at Map/Unmap

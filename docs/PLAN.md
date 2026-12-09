@@ -244,7 +244,9 @@ design, the one exception to "invisible". Never in anti-cheat games (the app onl
   (a D3D12 device on the game's adapter, shared textures, a shared fence, GPU waits only): XeSS's own
   D3D11 path runs on Intel Arc only, and FSR 3.1 has none. Loaded at runtime only when the game's
   setting asks for them. Wrapper code is reused from OptiScaler
-  (GPL-3.0, compatible) where it fits; Luma (no licence file) is studied, not copied. FSR 4: later.
+  (GPL-3.0, compatible) where it fits; Luma (no licence file) is studied, not copied. FSR 4 (`upscaler=4`) through the same
+  loader: the newest 4.x version it offers on the device (official FP8 on Radeon RX 9000), or a
+  player's own upscaler DLL (INT8, never shipped) in the cache's `fsr4` folder; FSR 3.1 otherwise.
 
 ### Infrastructure and coexistence (C)
 
@@ -441,7 +443,9 @@ to 1920x1080: FSR ~0.8 ms, XeSS ~1.3 ms per frame with the copies). Played in FF
 upscale GPU ms per frame, D3D11 / DXVK: DLSS (preset K) 1.20 / 1.26, FSR 1.05 / 0.89, XeSS 1.49 / 1.45.
 All three show the same light grain on dithered hair (Cloud), so it comes from the inputs, not one
 upscaler (DLAA at 100% has none). Open: that grain; the last missed full-size frames; a check that NGX leaves the compute stage's
-other slots as it found them; native Vulkan games (needs a game and a TAA rule per engine).
+other slots as it found them; native Vulkan games (needs a game and a TAA rule per engine); FSR 4 on an RDNA4
+card or with an INT8 DLL (built; on the RTX 4060 the test falls back to FSR 3.1 and passes, with a copied DLL in
+`fsr4` loaded from there).
 
 **What is left (in order):**
 0. Shaders, towards a first session without compilation stutter: measure how many of a game's D3D12

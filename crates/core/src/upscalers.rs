@@ -226,6 +226,19 @@ pub fn cache_dir() -> PathBuf {
     crate::paths::data_dir().join("upscalers")
 }
 
+/// FSR 4: the folder where a player may put an FSR 4 upscaler DLL of their own
+/// (`amd_fidelityfx_upscaler_dx12.dll`, such as an INT8 build for cards without FP8). Tessera never
+/// downloads or ships one; the layer loads it in place of the official upscaler DLL when present.
+pub fn fsr4_dir() -> PathBuf {
+    cache_dir().join("fsr4")
+}
+
+/// FSR 4: the player's own upscaler DLL in [`fsr4_dir`], if there is one.
+pub fn own_fsr4() -> Option<PathBuf> {
+    let p = fsr4_dir().join("amd_fidelityfx_upscaler_dx12.dll");
+    p.is_file().then_some(p)
+}
+
 /// The cached official file, if it was downloaded and still hashes right.
 pub fn cached(d: &Download) -> Option<PathBuf> {
     cached_in(&cache_dir(), d)
@@ -407,8 +420,9 @@ pub fn version_text(v: Option<[u16; 4]>) -> String {
 /// 3 XeSS; DLSS runs from the driver's NGX runtime and needs none).
 pub fn layer_downloads(upscaler: u32) -> Vec<&'static Download> {
     match upscaler {
-        // D3D11 games run FSR through the D3D12 bridge, DXVK games through its Vulkan backend.
-        2 => vec![
+        // D3D11 games run FSR through the D3D12 bridge, DXVK games through its Vulkan backend. FSR 4 runs
+        // from the same loader (and FSR 3.1 under DXVK, or where the card has no FSR 4).
+        2 | 4 => vec![
             download("amd_fidelityfx_loader_dx12.dll"),
             download("amd_fidelityfx_upscaler_dx12.dll"),
             download("amd_fidelityfx_loader_vk.dll"),
@@ -430,6 +444,7 @@ mod tests {
             names(2),
             ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll"]
         );
+        assert_eq!(names(4), names(2));
         assert_eq!(names(3), ["libxess.dll"]);
         assert!(names(1).is_empty() && names(0).is_empty());
     }

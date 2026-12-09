@@ -365,10 +365,13 @@ const SETTING_KEYS: [&str; 10] = [
 
 /// Q2 render scales offered, in percent (100 = DLAA, the output size).
 pub const UPSCALE_PCT: [u32; 4] = [100, 67, 58, 50];
-/// Q2/Q3 `upscaler` values: 0 off, then DLSS (the driver's NGX), FSR 3.1 and XeSS (the layer's D3D12 bridge).
+/// Q2/Q3 `upscaler` values: 0 off, then DLSS (the driver's NGX), FSR 3.1, XeSS and FSR 4 (the layer's D3D12
+/// bridge; FSR 4 from the same official DLLs on cards that have it, or from a player's own upscaler DLL in
+/// [`crate::upscalers::fsr4_dir`]; elsewhere, and under DXVK, FSR 3.1 runs).
 pub const UPSCALER_DLSS: u32 = 1;
 pub const UPSCALER_FSR: u32 = 2;
 pub const UPSCALER_XESS: u32 = 3;
+pub const UPSCALER_FSR4: u32 = 4;
 
 pub fn settings(dir: &Path) -> Settings {
     let mut s = Settings::default();
@@ -384,7 +387,7 @@ pub fn settings(dir: &Path) -> Settings {
             "flip_model" => s.flip_model = v != 0,
             "rt_recycle" => s.rt_recycle = v != 0,
             "ue_streaming" => s.ue_streaming = v != 0,
-            "upscaler" => s.upscaler = if v <= UPSCALER_XESS { v } else { 0 },
+            "upscaler" => s.upscaler = if v <= UPSCALER_FSR4 { v } else { 0 },
             "upscaler_scale" => s.upscale_pct = if UPSCALE_PCT.contains(&v) { v } else { 100 },
             "upscaler_preset" => s.upscaler_preset = v.min(26),
             _ => {}
