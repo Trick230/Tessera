@@ -716,5 +716,6 @@ bool evaluate(ID3D11DeviceContext*, const ngx::Inputs&) { return false; }
 bool files_present(int) { return false; }
 ID3D11Texture2D* shared_output(unsigned, unsigned, DXGI_FORMAT) { return nullptr; }
 void release() {}
+const char* ffx_version() { return ""; }
 #endif
 }  // namespace tessera::up12
