@@ -838,6 +838,25 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
                               // history reset after a frame of the game's own TAA, and at camera cuts
                               g_up.dirty || vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f,
                               srv[1]};
+        // Once: how the game's jitter covers a pixel (upscalers want it uniform over [-0.5, 0.5]^2;
+        // uniform puts 75% of the samples outside the centre half and a mean |offset| of 0.25).
+        static int s_jn = 0;
+        static float s_jx[64], s_jy[64];
+        if (s_jn < 64) {
+            s_jx[s_jn] = in_ngx.jitter_x, s_jy[s_jn] = in_ngx.jitter_y;
+            if (++s_jn == 64) {
+                float mx = 0, my = 0, ax = 0, ay = 0;
+                int outer = 0;
+                for (int i = 0; i < 64; ++i) {
+                    const float x = fabsf(s_jx[i]), y = fabsf(s_jy[i]);
+                    mx = x > mx ? x : mx, my = y > my ? y : my, ax += x, ay += y;
+                    outer += x > 0.25f || y > 0.25f;
+                }
+                logf("upscaler: jitter over 64 frames: max |x| %.3f |y| %.3f, mean |x| %.3f |y| %.3f, %d/64 outside the centre half; first 8: (%.3f,%.3f) (%.3f,%.3f) (%.3f,%.3f) (%.3f,%.3f) (%.3f,%.3f) (%.3f,%.3f) (%.3f,%.3f) (%.3f,%.3f)",
+                     mx, my, ax / 64, ay / 64, outer, s_jx[0], s_jy[0], s_jx[1], s_jy[1], s_jx[2], s_jy[2], s_jx[3],
+                     s_jy[3], s_jx[4], s_jy[4], s_jx[5], s_jy[5], s_jx[6], s_jy[6], s_jx[7], s_jy[7]);
+            }
+        }
         ok = g_path == kPathVk    ? upvk::evaluate(ctx, in_ngx)
              : g_path == kPathNgx ? ngx::evaluate(ctx, in_ngx)
                                   : up12::evaluate(ctx, in_ngx);
