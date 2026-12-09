@@ -441,6 +441,11 @@ pub const VARIANTS: &[(&str, &[(&str, f64)])] = &[
             ("s.UnregisterComponentsTimeLimit", 0.5),
         ],
     ),
+    // The game thread's tick work: dispatched and cleaned up by the task graph's worker threads
+    // instead of in the game thread (UE4 defaults 0, 0). FF7R's late frames are its game thread.
+    ("ue_async_ticks", &[("tick.AllowAsyncTickDispatch", 1.0), ("tick.AllowAsyncTickCleanup", 1.0)]),
+    // Every animation updated on worker threads, also those whose blueprint does not ask for it.
+    ("ue_parallel_anim", &[("a.ForceParallelAnimUpdate", 1.0)]),
 ];
 
 /// tessera.ini lines (src/dll/uecvars.cpp) for `wanted` on the scanned image,

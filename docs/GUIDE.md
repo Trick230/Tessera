@@ -81,7 +81,7 @@ have a switch in the app. Everything below is **off by default**, except the two
 | `taa_probe=1` | Diagnostics for upscaler work: from 300 frames after the first `taa_ps` draw, a pair of frames every 1800 (10 pairs) logs that draw's textures, render targets, viewport and constant buffers (read back with a CPU wait), then every later draw of the frame with its shader hash, viewport, target and inputs. Off for play. |
 | `taa_probe_dump=<hex,...>` | With `taa_probe=1`: pixel shader hashes of passes after the TAA whose constant buffers are logged in full. |
 | `ue_streaming=1` | Unreal texture streaming profile: pool from the VRAM budget (2850 MB on 6-8 GB cards, 2300 MB there when the app's DXVK is on, since DXVK holds ~0.6 GB more; 5700 MB from 9 GB, 5150 MB there with DXVK below 13 GB), `MaxNumTexturesToStreamPerFrame=3` as in the common community fix (the engine applies that cap only with `r.Streaming.AmortizeCPUToGPUCopy=1`, which is left off: it makes sharp textures arrive late enough to see). Set by the app when it installs the layer in a 64-bit Unreal game. |
-| `ue_drs_off`, `ue_rt_grow`, `ue_pool_vram`, `ue_shaders_on_load`, `ue_load_limits` | Unreal test variants under measurement. |
+| `ue_drs_off`, `ue_rt_grow`, `ue_pool_vram`, `ue_shaders_on_load`, `ue_load_limits`, `ue_async_ticks`, `ue_parallel_anim` | Unreal test variants under measurement (`ue_async_ticks`: tick dispatch and cleanup on worker threads, `tick.AllowAsyncTickDispatch` and `tick.AllowAsyncTickCleanup`; `ue_parallel_anim`: `a.ForceParallelAnimUpdate`). |
 
 Always on unless set to 0: `process` (timer resolution, EcoQoS off) and `workset` (working-set meter).
 Other values: `fps_limit`, `limiter_mode`, `max_frame_latency`, `vram_budget_mb`, `mip_ram_mb`, `next`
