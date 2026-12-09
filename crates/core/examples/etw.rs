@@ -590,8 +590,13 @@ mod win {
         // Across slow frames: where each thread's samples sat (first frame
         // outside system modules), with the chain of callers.
         let mut total: HashMap<(String, String), u32> = HashMap::new();
+        // ETW_INCLUSIVE=<tid>: that thread's functions by inclusive samples over the slow frames.
+        let inclusive_tid = std::env::var("ETW_INCLUSIVE").ok().and_then(|v| v.parse::<u32>().ok());
+        let mut inclusive: HashMap<String, u32> = HashMap::new();
+        let mut inclusive_n = 0u32;
         for (i, f) in s.frames.iter().enumerate() {
             let w = &s.win[i];
+            let at_s = (f.start - s.frames[0].start) as f64 / freq;
             println!("\n== slow frame {} at +{:.2} s: {:.1} ms", i + 1, (f.start - s.frames[0].start) as f64 / freq, f.ms);
             let mut threads: Vec<_> = w.iter().filter(|(_, t)| t.samples >= 3 || ms(t.wait_ticks) >= 10.0).collect();
             threads.sort_by(|a, b| b.1.samples.cmp(&a.1.samples));
@@ -615,6 +620,21 @@ mod win {
                 );
                 if t.samples < 3 {
                     continue;
+                }
+                // ETW_FROM=<s>: only slow frames from then (past start-up and loading).
+                let from_s = std::env::var("ETW_FROM").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                if inclusive_tid == Some(**tid) && at_s >= from_s {
+                    for st in &t.stacks {
+                        inclusive_n += 1;
+                        let mut seen: Vec<String> = Vec::new();
+                        for &(m, ip) in st.iter() {
+                            let n = namer.name(s, m, ip);
+                            if !seen.contains(&n) {
+                                *inclusive.entry(n.clone()).or_default() += 1;
+                                seen.push(n);
+                            }
+                        }
+                    }
                 }
                 let mut chains: HashMap<Vec<String>, u32> = HashMap::new();
                 for st in &t.stacks {
@@ -647,6 +667,14 @@ mod win {
                         *total.entry((tname(**tid), leaf.clone())).or_default() += n;
                     }
                 }
+            }
+        }
+        if inclusive_n > 0 {
+            println!("\n== thread {} over slow frames: functions by inclusive samples (of {inclusive_n})", inclusive_tid.unwrap_or(0));
+            let mut v: Vec<_> = inclusive.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            for (name, n) in v.iter().take(60) {
+                println!("  {n:>5}  {name}");
             }
         }
         println!("\n== across slow frames: where the time went (thread, first non-system function), samples");
