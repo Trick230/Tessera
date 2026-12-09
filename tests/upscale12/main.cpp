@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Q3 upscaler test: FSR 3.1 or XeSS through upscale12.cpp (D3D12 bridge), or any upscaler through
+// Q3 upscaler test: FSR 3.1, FSR 4 or XeSS through upscale12.cpp (D3D12 bridge), or any upscaler through
 // upscale_vk.cpp under DXVK, on this machine's GPU and synthetic inputs (a gradient, moving jitter).
-//   upscale12_test.exe 1|2|3 [inplace|dxvk]   (1 DLSS, 2 FSR, 3 XeSS; the DLLs come from Tessera's download cache;
+//   upscale12_test.exe 1|2|3|4 [inplace|dxvk]   (1 DLSS, 2 FSR 3.1, 3 XeSS, 4 FSR 4: bridge only, FSR 3.1 where this
+//   card and DLLs have no FSR 4; the DLLs come from Tessera's download cache;
 //   inplace: the output is the bridge's own texture, as the layer reads it, with no copy;
 //   dxvk: the Vulkan backends through Tessera's Vulkan layer, run beside DXVK's d3d11.dll by build.ps1)
 // Exit 0: the output is the input's size x1.5 and its mean colour matches the
@@ -107,7 +108,8 @@ int main(int argc, char** argv) {
         printf("FAIL test textures\n");
         return 1;
     }
-    if (!init(dev, backend)) {
+    // FSR 4 has no Vulkan backend: under DXVK the layer runs FSR 3.1 (taa.cpp), and so does this test.
+    if (!init(dev, dxvk && backend == up12::kFsr4 ? up12::kFsr : backend)) {
         printf("SKIP backend %d not available on this machine\n", backend);
         return 2;
     }
@@ -196,6 +198,7 @@ int main(int argc, char** argv) {
     release();
     if (dxvk) printf("Vulkan layer: %u/%d upscales submitted\n", ran, kFrames);
     const bool pass = ok_frames == kFrames && ran == kFrames && bad == 0 && fabs(out_mean - in_mean) < 0.05 * in_mean;
+    if (backend == 4 && !dxvk) printf("FSR 4: %s\n", *up12::ffx_version() ? up12::ffx_version() : "not on this card with these DLLs, FSR 3.1 ran");
     printf("%s Q3 %s, backend %d\n", pass ? "PASS" : "FAIL", dxvk ? "DXVK" : native_dlss ? "D3D11" : "bridge", backend);
     return pass ? 0 : 1;
 }

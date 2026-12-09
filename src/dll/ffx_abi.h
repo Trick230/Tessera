@@ -51,12 +51,28 @@ struct FfxDispatchUpscale {
 static_assert(sizeof(FfxResource) == 48, "FfxApiResource layout");  // the runtimes are 64-bit only
 #endif
 
+// The upscaler versions a loader offers (FSR 3.1 and, where the runtime has it, FSR 4), and the one to use.
+struct FfxQueryVersions {  // ffxQueryDescGetVersions
+    FfxHeader header;
+    uint64_t create_type;  // kFfxCreateUpscale
+    void* device;          // ID3D12Device*
+    uint64_t* count;       // in: capacity; out: versions
+    uint64_t* ids;
+    const char** names;
+};
+struct FfxOverrideVersion {  // ffxOverrideVersion, chained to the create description
+    FfxHeader header;
+    uint64_t id;
+};
+
 using FfxContext = void*;
 using FfxCreateFn = uint32_t (*)(FfxContext* ctx, FfxHeader* desc, const void* mem);
 using FfxDestroyFn = uint32_t (*)(FfxContext* ctx, const void* mem);
 using FfxDispatchFn = uint32_t (*)(FfxContext* ctx, const FfxHeader* desc);
+using FfxQueryFn = uint32_t (*)(FfxContext* ctx, FfxHeader* desc);
 
 constexpr uint64_t kFfxCreateUpscale = 0x00010000u, kFfxDispatchUpscale = 0x00010001u, kFfxBackendDx12 = 0x2u;
+constexpr uint64_t kFfxQueryVersions = 4u, kFfxOverrideVersion = 5u;
 constexpr uint32_t kFfxHdr = 1u << 0, kFfxDepthInverted = 1u << 3, kFfxDepthInfinite = 1u << 4,
                    kFfxAutoExposure = 1u << 5, kFfxDynamicResolution = 1u << 6;
 constexpr uint32_t kFfxTexture2d = 2, kFfxStateCommon = 1u << 0, kFfxUsageUav = 1u << 1;

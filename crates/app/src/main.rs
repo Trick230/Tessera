@@ -2172,7 +2172,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(l) = slot.as_ref() else { return };
             let Some(exe) = l.ue_exe.clone() else { return };
             let mut new = install::settings(&l.dir);
-            new.upscaler = (kind.max(0) as u32).min(install::UPSCALER_XESS);
+            new.upscaler = (kind.max(0) as u32).min(install::UPSCALER_FSR4);
             new.upscale_pct = install::UPSCALE_PCT.get(mode.max(0) as usize).copied().unwrap_or(100);
             new.upscaler_preset = UPSCALER_PRESETS.get(preset.max(0) as usize).copied().unwrap_or(0);
             if let Err(e) = install::save_settings(&l.dir, &new) {
@@ -2188,6 +2188,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 install::UPSCALER_DLSS if !has_nvidia() => Some("DLSS needs an NVIDIA card: the game keeps its TAA"),
                 _ => None,
             };
+            // FSR 4: where it comes from, added to the save's own result.
+            let fsr4_note = (new.upscaler == install::UPSCALER_FSR4).then(|| match tessera_core::upscalers::own_fsr4() {
+                Some(p) => format!(" FSR 4 from your own DLL ({}); with DXVK, FSR 3.1.", p.display()),
+                None => format!(
+                    " FSR 4 runs on Radeon RX 9000 cards; elsewhere, and with DXVK, FSR 3.1 runs, unless you put an FSR 4 upscaler DLL of your own in {}.",
+                    tessera_core::upscalers::fsr4_dir().display()
+                ),
+            });
             let (dir, vram, weak) = (l.dir.clone(), l.ue_vram_mb, ui.as_weak());
             let upscaler = new.upscaler;
             std::thread::spawn(move || {
@@ -2206,6 +2214,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     Ok(r) => format!("Saved, but not everything applies: {}", r.skipped.join(", ")),
                     Err(e) => format!("Could not set the upscaler: {e}"),
                 };
+                let msg = msg + fsr4_note.as_deref().unwrap_or_default();
                 let _ = weak.upgrade_in_event_loop(move |ui| ui.set_status_text(msg.into()));
             });
         });

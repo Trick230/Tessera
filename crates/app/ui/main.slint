@@ -1578,10 +1578,10 @@ component Detail inherits Rectangle {
                     }
                     if root.game.unreal && root.settings.d3d11 && root.settings.upscale-available: PropRow {
                         label: "Upscaler in place of TAA";
-                        help: "Unreal Engine 4 games. Replaces the engine's TAA with an upscaler. DLSS needs an NVIDIA card; FSR 3.1 and XeSS run on most D3D12 cards (64-bit games; downloaded when chosen). Needs the game's shaders scanned. Experimental.";
+                        help: "Unreal Engine 4 games. Replaces the engine's TAA with an upscaler. DLSS needs an NVIDIA card; FSR 3.1 and XeSS run on most D3D12 cards (64-bit games; downloaded when chosen). FSR 4 needs a Radeon RX 9000 card, or an FSR 4 upscaler DLL of your own in Tessera's upscalers\\fsr4 folder; elsewhere, and with DXVK, FSR 3.1 runs. Needs the game's shaders scanned. Experimental.";
                         Stepper {
                             width: 170px;
-                            model: ["Off", "DLSS", "FSR", "XeSS"];
+                            model: ["Off", "DLSS", "FSR 3.1", "XeSS", "FSR 4"];
                             current-index: root.settings.upscaler-index;
                             selected => { root.upscaler-changed(self.current-index, root.settings.upscale-index, root.settings.upscaler-preset-index); }
                         }
