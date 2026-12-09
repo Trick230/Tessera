@@ -91,10 +91,32 @@ try {
         if ($LASTEXITCODE) { throw "smoke test failed" }
         powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_smoke.ps1 -X86
         if ($LASTEXITCODE) { throw "x86 smoke test failed" }
-        # Q3 bridge (FSR, XeSS) on this GPU; exit 2 = not available here (no GPU, DLLs not downloaded).
-        foreach ($b in 2, 3) {
-            & "$buildRoot\x64\tests\upscale12\upscale12_test.exe" $b | Select-Object -Last 2
-            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { throw "upscaler bridge test $b failed ($LASTEXITCODE)" }
+        # Q3 upscalers on this GPU (DLSS on D3D11, FSR and XeSS through the D3D12 bridge);
+        # exit 2 = not available here (no GPU, DLLs not downloaded).
+        foreach ($b in 1, 2, 3) {
+            & "$buildRoot\x64\tests\upscale12\upscale12_test.exe" $b | Select-String "^(PASS|FAIL|SKIP)"
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { throw "upscaler test $b failed ($LASTEXITCODE)" }
+        }
+        # The same under DXVK, through the Vulkan layer (vk_upscale.cpp), in a folder laid out as a game's.
+        $upvk = "$buildRoot\upvk-test"
+        $upvk = (New-Item -ItemType Directory -Force $upvk).FullName  # absolute: the loader reads it from the test folder
+        Copy-Item "$buildRoot\x64\tests\upscale12\upscale12_test.exe", "$tc\dxvk\x64\d3d11.dll", "$tc\dxvk\x64\dxgi.dll",
+            "$x64Dir\src\dll\tessera_vklayer.dll", "$root\src\dll\tessera_vklayer.json" $upvk -Force
+        $vkEnv = @{ VK_ADD_LAYER_PATH = $upvk; VK_INSTANCE_LAYERS = "VK_LAYER_TESSERA_limiter"; DXVK_LOG_PATH = "none" }
+        $vkSaved = @{}
+        foreach ($k in $vkEnv.Keys) {
+            $vkSaved[$k] = [Environment]::GetEnvironmentVariable($k)
+            [Environment]::SetEnvironmentVariable($k, $vkEnv[$k])
+        }
+        try {
+            foreach ($b in 1, 2, 3) {
+                [IO.File]::WriteAllText("$upvk\tessera.ini", "[tessera]`r`nupscaler=$b`r`n")
+                Push-Location $upvk
+                try { & ".\upscale12_test.exe" $b dxvk | Select-String "^(PASS|FAIL|SKIP)" } finally { Pop-Location }
+                if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { throw "upscaler DXVK test $b failed ($LASTEXITCODE)" }
+            }
+        } finally {
+            foreach ($k in $vkEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $vkSaved[$k]) }
         }
     }
     "built: $out\tessera.exe + x64 and x86 D3D11 payloads"

@@ -22,6 +22,7 @@
 #include "pacing.h"
 #include "session.h"
 #include "host.h"
+#include "vk_upscale.h"
 
 extern "C" void* tessera_real[];
 void* resolve_export(unsigned idx);
@@ -99,6 +100,20 @@ void queue_record(VkHandle device, VkHandle queue, uint32_t family) {
     if (!known && free_slot) *free_slot = {queue, device, family};
     ReleaseSRWLockExclusive(&g_queue_lock);
 }
+
+#ifdef TESSERA_VULKAN_LAYER
+uint32_t queue_family(VkHandle queue) {
+    uint32_t f = UINT32_MAX;
+    AcquireSRWLockShared(&g_queue_lock);
+    for (const QueueOwner& q : g_queues)
+        if (q.queue == queue) {
+            f = q.family;
+            break;
+        }
+    ReleaseSRWLockShared(&g_queue_lock);
+    return f;
+}
+#endif
 
 VkHandle queue_device(VkHandle queue) {
     VkHandle d = nullptr;
@@ -1023,6 +1038,9 @@ static void forget_sleep_device(VkHandle device);
 // The game has waited for its queues to go idle, which covers our submits.
 extern "C" void VKAPI Tessera_vkDestroyDevice(VkHandle device, const void* allocator) {
     async_flush();
+#ifdef TESSERA_VULKAN_LAYER
+    if (device) tessera::vkup::layer_device_gone(device);  // our pool, fences and upscaler first
+#endif
     g_own_queue.store(nullptr, std::memory_order_release);
     if (device) {
         AcquireSRWLockExclusive(&g_ring_lock);
@@ -2171,6 +2189,53 @@ extern "C" VkResult VKAPI Layer_vkCreateInstance(const VkInstanceCreateInfo* ci,
     return r;
 }
 
+// Q3, DLSS on DXVK: NGX's kernels read and write nothing through image views on a device that uses
+// VK_EXT_descriptor_heap (all-zero output), so with DLSS chosen DXVK is not offered that extension
+// and keeps its descriptor sets (as with dxvk.enableDescriptorHeap = False).
+extern "C" VkResult VKAPI Layer_vkEnumerateDeviceExtensionProperties(VkHandle phys, const char* layer, uint32_t* count,
+                                                                     VkExtensionProperties* props) {
+    AcquireSRWLockShared(&g_layer_lock);
+    const InstanceSlot* s = slot_for(g_instances, dispatch_key(phys), false);
+    const PFN_GetInstanceProcAddr gipa = s ? s->gipa : nullptr;
+    const VkHandle instance = s ? s->instance : nullptr;
+    ReleaseSRWLockShared(&g_layer_lock);
+    using PFN_EnumExt = VkResult(VKAPI*)(VkHandle, const char*, uint32_t*, VkExtensionProperties*);
+    const auto next = gipa ? reinterpret_cast<PFN_EnumExt>(gipa(instance, "vkEnumerateDeviceExtensionProperties")) : nullptr;
+    if (!next) return -3;  // VK_ERROR_INITIALIZATION_FAILED
+    tessera::config_load();
+    if (layer || !count || tessera::config().upscaler != 1) return next(phys, layer, count, props);
+    // Only on NVIDIA's GPUs, where DLSS can run.
+    const auto props_fn = reinterpret_cast<PFN_GetPhysProps>(gipa(instance, "vkGetPhysicalDeviceProperties"));
+    alignas(8) uint8_t dev_props[1024] = {};  // VkPhysicalDeviceProperties (824 bytes): vendorID at byte 8
+    if (props_fn) props_fn(phys, dev_props);
+    uint32_t vendor = 0;
+    memcpy(&vendor, dev_props + 8, sizeof vendor);
+    if (vendor != 0x10DE) return next(phys, layer, count, props);
+    uint32_t n = 0;
+    VkResult r = next(phys, nullptr, &n, nullptr);
+    if (r != kSuccess) return r;
+    auto* all = n ? static_cast<VkExtensionProperties*>(HeapAlloc(GetProcessHeap(), 0, n * sizeof(VkExtensionProperties))) : nullptr;
+    if (n && !all) return -1;  // VK_ERROR_OUT_OF_HOST_MEMORY
+    if (n && (r = next(phys, nullptr, &n, all)) < 0) {
+        HeapFree(GetProcessHeap(), 0, all);
+        return r;
+    }
+    r = kSuccess;
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < n; ++i)
+        if (strcmp(all[i].extensionName, "VK_EXT_descriptor_heap")) all[kept++] = all[i];
+    if (!props) {
+        *count = kept;
+    } else {
+        const uint32_t out = *count < kept ? *count : kept;
+        for (uint32_t i = 0; i < out; ++i) props[i] = all[i];
+        *count = out;
+        if (out < kept) r = 5;  // VK_INCOMPLETE
+    }
+    if (all) HeapFree(GetProcessHeap(), 0, all);
+    return r;
+}
+
 extern "C" VkResult VKAPI Layer_vkCreateDevice(VkHandle phys, const VkDeviceCreateInfo* ci, const void* alloc,
                                                 VkHandle* out) {
     auto* li = ci ? link_info<LayerDeviceLink>(ci->pNext, kStLoaderDeviceInfo) : nullptr;
@@ -2240,6 +2305,34 @@ extern "C" VkResult VKAPI Layer_vkCreateDevice(VkHandle phys, const VkDeviceCrea
             ++q.count;
             with.pQueueCreateInfos = infos;
         }
+        // Q3, DLSS on DXVK: NGX's Vulkan path needs these device extensions, which DXVK does not
+        // enable by itself; added when the device has them (vk_upscale.h).
+        const char* ext_names[256];
+        if (tessera::config().upscaler == 1 && with.enabledExtensionCount + 3 <= 256) {
+            using PFN_EnumExt = VkResult(VKAPI*)(VkHandle, const char*, uint32_t*, VkExtensionProperties*);
+            const auto enum_fn = reinterpret_cast<PFN_EnumExt>(gipa(owner.instance, "vkEnumerateDeviceExtensionProperties"));
+            uint32_t n_ext = 0;
+            VkExtensionProperties* props = nullptr;
+            if (enum_fn && enum_fn(phys, nullptr, &n_ext, nullptr) == kSuccess && n_ext &&
+                (props = static_cast<VkExtensionProperties*>(HeapAlloc(GetProcessHeap(), 0, n_ext * sizeof *props))) &&
+                enum_fn(phys, nullptr, &n_ext, props) >= 0) {
+                uint32_t count = 0;
+                for (uint32_t i = 0; i < with.enabledExtensionCount; ++i) ext_names[count++] = with.ppEnabledExtensionNames[i];
+                static const char* const kNgxExt[] = {"VK_NVX_binary_import", "VK_NVX_image_view_handle", "VK_KHR_push_descriptor"};
+                for (const char* e : kNgxExt) {
+                    bool has = false, on = false;
+                    for (uint32_t i = 0; i < n_ext; ++i) has = has || !strcmp(props[i].extensionName, e);
+                    for (uint32_t i = 0; i < count; ++i) on = on || !strcmp(ext_names[i], e);
+                    if (has && !on) ext_names[count++] = e;
+                }
+                if (count != with.enabledExtensionCount) {
+                    tessera::logf("vulkan layer: %u device extensions added for DLSS", count - with.enabledExtensionCount);
+                    with.enabledExtensionCount = count;
+                    with.ppEnabledExtensionNames = ext_names;
+                }
+            }
+            if (props) HeapFree(GetProcessHeap(), 0, props);
+        }
         r = Tessera_vkCreateDevice(phys, &with, alloc, out);
         if (r == kSuccess && add >= 0) {
             // A queue the layer gets itself: the loader's dispatch pointer is set
@@ -2270,6 +2363,9 @@ extern "C" VkResult VKAPI Layer_vkCreateDevice(VkHandle phys, const VkDeviceCrea
     if (mine) g_owned = r == kSuccess && *out ? dispatch_key(*out) : nullptr;
     ReleaseSRWLockExclusive(&g_layer_lock);
     if (mine && r == kSuccess) tessera::logf("vulkan layer: device %p paced", *out);
+    if (mine && r == kSuccess && tessera::config().upscaler)
+        tessera::vkup::layer_device(owner.instance, phys, *out, reinterpret_cast<tessera::vkup::Fn>(gipa),
+                                    reinterpret_cast<tessera::vkup::Fn>(gdpa));
     return r;
 }
 
@@ -2332,11 +2428,14 @@ std::atomic<PFN_QueueSubmitAny> g_next_submit{nullptr}, g_next_submit2{nullptr},
 std::atomic<PFN_WaitIdle> g_next_queue_idle{nullptr}, g_next_device_idle{nullptr};
 
 VkResult locked_submit(const std::atomic<PFN_QueueSubmitAny>& next, VkHandle queue, uint32_t n, const void* s,
-                       VkFence fence) {
+                       VkFence fence, int kind = 0) {
     const PFN_QueueSubmitAny fn = next.load(std::memory_order_acquire);
     if (!fn) return kDeviceLost;
     AcquireSRWLockExclusive(&g_submit_lock);
     const VkResult r = fn(queue, n, s, fence);
+    // Q3 under DXVK: the upscaler right after the submit that holds its inputs (vk_upscale.h).
+    if (r == kSuccess && kind && tessera::vkup::layer_pending())
+        tessera::vkup::layer_after_submit(queue, queue_family(queue), kind, n, s);
     ReleaseSRWLockExclusive(&g_submit_lock);
     return r;
 }
@@ -2350,13 +2449,13 @@ VkResult locked_idle(const std::atomic<PFN_WaitIdle>& next, VkHandle h) {
     return r;
 }
 VkResult VKAPI Layer_vkQueueSubmit(VkHandle q, uint32_t n, const void* s, VkFence f) {
-    return locked_submit(g_next_submit, q, n, s, f);
+    return locked_submit(g_next_submit, q, n, s, f, 1);
 }
 VkResult VKAPI Layer_vkQueueSubmit2(VkHandle q, uint32_t n, const void* s, VkFence f) {
-    return locked_submit(g_next_submit2, q, n, s, f);
+    return locked_submit(g_next_submit2, q, n, s, f, 2);
 }
 VkResult VKAPI Layer_vkQueueSubmit2KHR(VkHandle q, uint32_t n, const void* s, VkFence f) {
-    return locked_submit(g_next_submit2khr, q, n, s, f);
+    return locked_submit(g_next_submit2khr, q, n, s, f, 2);
 }
 VkResult VKAPI Layer_vkQueueBindSparse(VkHandle q, uint32_t n, const void* s, VkFence f) {
     return locked_submit(g_next_bind_sparse, q, n, s, f);
@@ -2462,6 +2561,9 @@ extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetDeviceProcAddr(VkHandle device,
 #ifdef TESSERA_VULKAN_LAYER
     if (device)
         if (const PFN_vkVoidFunction w = queue_function(name, p)) return w;
+    if (device && tessera::config().upscaler)
+        if (const auto w = tessera::vkup::layer_function(name, reinterpret_cast<tessera::vkup::Fn>(p)))
+            return reinterpret_cast<PFN_vkVoidFunction>(w);
 #endif
     return own_device_function(name, p);
 }
@@ -2476,6 +2578,8 @@ extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetInstanceProcAddr(VkHandle insta
         return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetInstanceProcAddr);
     if (!strcmp(name, "vkGetDeviceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(&Tessera_vkGetDeviceProcAddr);
     if (!strcmp(name, "vkCreateDevice")) return reinterpret_cast<PFN_vkVoidFunction>(&Layer_vkCreateDevice);
+    if (!strcmp(name, "vkEnumerateDeviceExtensionProperties"))
+        return reinterpret_cast<PFN_vkVoidFunction>(&Layer_vkEnumerateDeviceExtensionProperties);
     if (!instance) return nullptr;
     AcquireSRWLockShared(&g_layer_lock);
     const InstanceSlot* s = slot_for(g_instances, dispatch_key(instance), false);

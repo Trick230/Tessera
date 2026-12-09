@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Q3 bridge test: FSR 3.1 or XeSS through upscale12.cpp on this machine's GPU,
-// on synthetic inputs (a static gradient with a moving jitter), without a game.
-//   upscale12_test.exe 2|3 [inplace]   (2 FSR, 3 XeSS; the DLLs come from Tessera's download cache;
-//   inplace: the output is the bridge's own texture, as the layer reads it, with no copy)
+// Q3 upscaler test: FSR 3.1 or XeSS through upscale12.cpp (D3D12 bridge), or any upscaler through
+// upscale_vk.cpp under DXVK, on this machine's GPU and synthetic inputs (a gradient, moving jitter).
+//   upscale12_test.exe 1|2|3 [inplace|dxvk]   (1 DLSS, 2 FSR, 3 XeSS; the DLLs come from Tessera's download cache;
+//   inplace: the output is the bridge's own texture, as the layer reads it, with no copy;
+//   dxvk: the Vulkan backends through Tessera's Vulkan layer, run beside DXVK's d3d11.dll by build.ps1)
 // Exit 0: the output is the input's size x1.5 and its mean colour matches the
 // input's; 2: the backend is not available here (skipped); 1: failure.
 #include <windows.h>
@@ -15,6 +16,8 @@
 
 #include "log.h"
 #include "upscale12.h"
+#include "upscale_vk.h"
+#include "ngx.h"
 
 namespace {
 constexpr UINT kRw = 1288, kRh = 724, kOw = 1920, kOh = 1080;  // FF7 Remake at 67%
@@ -51,6 +54,16 @@ ID3D11Texture2D* tex(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT f, UINT bind
 int main(int argc, char** argv) {
     const int backend = argc > 1 ? atoi(argv[1]) : 2;
     const bool inplace = argc > 2 && strcmp(argv[2], "inplace") == 0;
+    const bool dxvk = argc > 2 && strcmp(argv[2], "dxvk") == 0;
+    namespace up12 = tessera::up12;
+    namespace upvk = tessera::upvk;
+    // DLSS without dxvk: NGX on D3D11 (ngx.cpp), as the layer runs it on a game's own D3D11.
+    const bool native_dlss = backend == 1 && !dxvk;
+    auto ngx_init = [](ID3D11Device* d, int) { return tessera::ngx::init(d); };
+    const auto init = dxvk ? &upvk::init : native_dlss ? static_cast<bool (*)(ID3D11Device*, int)>(ngx_init) : &up12::init;
+    const auto prepare = dxvk ? &upvk::prepare : native_dlss ? &tessera::ngx::prepare : &up12::prepare;
+    const auto evaluate = dxvk ? &upvk::evaluate : native_dlss ? &tessera::ngx::evaluate : &up12::evaluate;
+    const auto release = dxvk ? &upvk::release : native_dlss ? &tessera::ngx::release : &up12::release;
     tessera::log_sink(&print_line);
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
@@ -61,12 +74,16 @@ int main(int argc, char** argv) {
     }
     // Inputs as Unreal 4 hands them to its TAA: FP16 colour, R32G8X24 depth (reversed Z), FP16 motion.
     static uint16_t color[kRw * kRh * 4];  // static: too large for the stack
+    // The last frame: 1.5x brighter, with a reset, so an upscale that ran a frame late (or not at all) shows.
+    static uint16_t last[kRw * kRh * 4];
     double in_mean = 0;
     for (UINT y = 0; y < kRh; ++y)
         for (UINT x = 0; x < kRw; ++x) {
             const float r = 0.2f + 0.6f * static_cast<float>(x) / kRw, g = 0.2f + 0.6f * static_cast<float>(y) / kRh, b = 0.5f;
             uint16_t* p = color + (y * kRw + x) * 4;
             p[0] = half(r), p[1] = half(g), p[2] = half(b), p[3] = half(1.0f);
+            uint16_t* l = last + (y * kRw + x) * 4;
+            l[0] = half(1.5f * r), l[1] = half(1.5f * g), l[2] = half(1.5f * b), l[3] = half(1.0f);
             in_mean += (r + g + b) / 3.0;
         }
     in_mean /= kRw * kRh;
@@ -90,14 +107,14 @@ int main(int argc, char** argv) {
         printf("FAIL test textures\n");
         return 1;
     }
-    if (!tessera::up12::init(dev, backend)) {
+    if (!init(dev, backend)) {
         printf("SKIP backend %d not available on this machine\n", backend);
         return 2;
     }
     // XeSS builds its shaders in the background: prepare is retried until they are ready.
     bool ready = false;
     for (int i = 0; i < 600 && !ready; ++i) {
-        ready = tessera::up12::prepare(ctx, kRw, kRh, kOw, kOh);
+        ready = prepare(ctx, kRw, kRh, kOw, kOh);
         if (!ready) Sleep(50);
     }
     if (!ready) {
@@ -133,8 +150,11 @@ int main(int argc, char** argv) {
         ID3D11Query* q = done[f % 3];
         if (f >= 3)
             while (ctx->GetData(q, nullptr, 0, 0) == S_FALSE) Sleep(0);
-        tessera::ngx::Inputs in = {c, d, m, o, kRw, kRh, halton(f % 16 + 1, 2) - 0.5f, halton(f % 16 + 1, 3) - 0.5f, f == 0, dsrv};
-        ok_frames += tessera::up12::evaluate(ctx, in) ? 1 : 0;
+        const bool final_frame = f == kFrames - 1;
+        if (final_frame) ctx->UpdateSubresource(c, 0, nullptr, last, kRw * 8, 0);
+        tessera::ngx::Inputs in = {c, d, m, o, kRw, kRh, halton(f % 16 + 1, 2) - 0.5f, halton(f % 16 + 1, 3) - 0.5f,
+                                   f == 0 || final_frame, dsrv};
+        ok_frames += evaluate(ctx, in) ? 1 : 0;
         ctx->End(q);
         ctx->Flush();
     }
@@ -165,11 +185,17 @@ int main(int argc, char** argv) {
     }
     ctx->Unmap(st, 0);
     out_mean /= kOw * kOh;
+    in_mean *= 1.5;  // the last frame's
+    // DXVK: the Vulkan layer records each request after DXVK's submit (its count may trail the readback briefly).
+    unsigned ran = kFrames;
+    if (dxvk)
+        for (int i = 0; i < 100 && (ran = upvk::runs()) < kFrames; ++i) Sleep(10);
     const double ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(fq.QuadPart);
     printf("backend %d%s: %d/%d frames, input mean %.4f, output mean %.4f, %d bad pixels, %.1f ms for %d frames (CPU+GPU)\n",
-           backend, inplace ? " (in place)" : "", ok_frames, kFrames, in_mean, out_mean, bad, ms, kFrames);
-    tessera::up12::release();
-    const bool pass = ok_frames == kFrames && bad == 0 && fabs(out_mean - in_mean) < 0.05 * in_mean;
-    printf("%s Q3 bridge, backend %d\n", pass ? "PASS" : "FAIL", backend);
+           backend, inplace ? " (in place)" : dxvk ? " (DXVK)" : "", ok_frames, kFrames, in_mean, out_mean, bad, ms, kFrames);
+    release();
+    if (dxvk) printf("Vulkan layer: %u/%d upscales submitted\n", ran, kFrames);
+    const bool pass = ok_frames == kFrames && ran == kFrames && bad == 0 && fabs(out_mean - in_mean) < 0.05 * in_mean;
+    printf("%s Q3 %s, backend %d\n", pass ? "PASS" : "FAIL", dxvk ? "DXVK" : native_dlss ? "D3D11" : "bridge", backend);
     return pass ? 0 : 1;
 }

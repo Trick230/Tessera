@@ -48,7 +48,8 @@ set(layer_sources
   passprof.cpp
   taa.cpp
   ngx.cpp
-  upscale12.cpp)
+  upscale12.cpp
+  upscale_vk.cpp)
 
 add_library(tessera_d3d11 SHARED ${layer_sources} ${d3d11_exports})
 add_library(tessera_dxgi SHARED ${layer_sources} ${dxgi_exports})
@@ -64,7 +65,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
   set(vklayer_def exports_vklayer_x86.def)
 endif()
 list(GET vulkan_exports 0 vulkan_stubs)  # tessera_real and the stubs, none of them exported
-add_library(tessera_vklayer SHARED ${layer_sources} vk_present.cpp ${vulkan_stubs} ${vklayer_def})
+add_library(tessera_vklayer SHARED ${layer_sources} vk_present.cpp vk_upscale.cpp ${vulkan_stubs} ${vklayer_def})
 target_compile_definitions(tessera_vklayer PRIVATE TESSERA_PROXY_VULKAN TESSERA_VULKAN_LAYER)
 configure_file(tessera_vklayer.json ${CMAKE_CURRENT_BINARY_DIR}/tessera_vklayer.json COPYONLY)
 
