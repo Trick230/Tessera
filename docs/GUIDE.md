@@ -88,6 +88,22 @@ Other values: `fps_limit`, `limiter_mode`, `max_frame_latency`, `vram_budget_mb`
 (the chained DLL). The app turns the `ue_*` keys into `cvar.*` lines: one value slot per variable, found
 offline in the executable and checked by the layer before each write.
 
+### Changing settings while the game runs
+
+The layer watches `tessera.ini` and takes these keys at once, within about a quarter of a second of a save
+(the app writes a new file and renames it over the old one): `fps_limit` (also `auto`), `limiter_mode`,
+`limiter_gpu`, `limiter_vblank` and its lead and tear line, `limiter_game_sleep`, `rtss_osd`, `osd`,
+`osd_key`, `osd_corner`, `upscaler`, `upscaler_preset`, `upscaler_sharpness`, and the `cvar.*` lines
+(so the render scale and the Unreal streaming profile change too; a line removed gives the variable the
+game's own value back). Another upscaler is made at the next Present, with the game's TAA for those
+frames. Everything else applies at the next start, and the log says which keys wait for it
+(`config: tessera.ini changed; now: ...; at the next start: ...`). Limits: the texture LOD bias follows a
+new render scale only from the next start; under DXVK, DLSS can be switched to only when the game started
+with it (its Vulkan device extensions), and the OSD and the refresh lock start only on a swap chain made
+while they were on; a lower render scale is written only while an upscaler runs (else the game would only
+blur); switching between FSR 3.1 and FSR 4 from your own DLL keeps the DLL loaded first. The
+app says "Applied to the running game" for these and "Applies the next time the game starts" for the rest.
+
 ### DXVK (app switch)
 
 For a game Tessera runs in as `d3d11.dll`, the **DXVK** switch in the settings card puts the bundled

@@ -66,7 +66,7 @@ Needs Windows 10 or 11 (x64) and the [Visual C++ Redistributable](https://learn.
 1. **Open `tessera.exe`.** Steam and Epic games appear in the list; add other folders in **Settings** at the bottom of it.
 2. **Pick a game.** The header shows its graphics API, engine, store and whether the layer is on.
 3. **Prepare shaders** (top right). Run it again after a game or driver update; the **Shaders** tab tells you when it is out of date.
-4. **Install layer** (optional). Choices in the **Settings** and **Textures** tabs apply the next time the game starts; the FPS limit lists only caps that divide your display's refresh rate.
+4. **Install layer** (optional). The FPS limit, the limiter, the on-screen display and the upscaler can change while the game runs; other choices in the **Settings** and **Textures** tabs apply the next time it starts. The FPS limit lists only caps that divide your display's refresh rate.
 5. **Play as usual**, from any launcher, then close the game and open the **Session** tab.
 
 **Uninstall** puts the game folder back as it was. Direct3D 11 games get every feature; in Direct3D 12 and Vulkan games the layer runs the frame limiter, the process tweaks and session recording. A game that offers both Direct3D 12 and 11 gets the Direct3D 12 layer; pick D3D11 under **Layer loads with** for every feature. Options and command-line tools: [`docs/GUIDE.md`](docs/GUIDE.md).

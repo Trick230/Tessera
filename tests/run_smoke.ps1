@@ -138,6 +138,22 @@ function CheckPacing {
             Check "console_clock=1 (mode $mode): frame starts read their present targets" $ok
         }
         Remove-Item Env:\TESSERA_BENCH_WORKER
+        # Live settings: tessera.ini rewritten while the game runs (a new file renamed over it, as the app
+        # does) reaches the layer: 60 FPS for the first ~3 s of the 8 s bench, then 30, so about half the
+        # intervals after the change are late against the 60 FPS cadence the report measures.
+        $env:TESSERA_DATA_DIR = Join-Path $run "data-live"
+        Set-Content "$run\tessera.ini" -Value "[tessera]`nfps_limit=60`nlimiter_mode=0`nlimiter_vblank=0" -Encoding ascii
+        $bench = Start-Process -FilePath "$run\d3d11_smoke.exe" -ArgumentList "--limiter-bench", "60", "`"$env:TESSERA_DATA_DIR.csv`"" -PassThru -NoNewWindow
+        Start-Sleep -Seconds 3
+        Set-Content "$run\tessera.ini.tmp" -Value "[tessera]`nfps_limit=30`nlimiter_mode=0`nlimiter_vblank=0" -Encoding ascii
+        Move-Item -Force "$run\tessera.ini.tmp" "$run\tessera.ini"
+        $bench.WaitForExit()
+        $out = & "$run\d3d11_smoke.exe" --limiter-report "$env:TESSERA_DATA_DIR\sessions" "$env:TESSERA_DATA_DIR.csv" 60
+        $out | Write-Host
+        $liveLog = "$env:TESSERA_DATA_DIR\logs\d3d11_smoke.exe.log"
+        $ok = (Test-Path $liveLog) -and (Select-String -Path $liveLog -Pattern "config: tessera.ini changed; now: fps_limit_mhz" -SimpleMatch -Quiet) -and
+            "$out" -match 'misses=([0-9]+)/' -and [int]$Matches[1] -ge 100
+        Check "tessera.ini changed while running: the new FPS limit applies at once" $ok
         # P8 core partition: with a busy thread on every CPU (a loaded job system) the presenting thread keeps
         # a core of its own (this PC, 24 threads: 134-137 of 475 intervals missed without it, 2-4 with it).
         $env:TESSERA_DATA_DIR = Join-Path $run "data-cores"

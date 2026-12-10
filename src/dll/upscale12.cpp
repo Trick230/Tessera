@@ -135,6 +135,7 @@ Xess2d g_xess_lo = {}, g_xess_hi = {};  // the render sizes XeSS takes at its qu
 uint64_t g_last_qpc = 0;
 
 HMODULE g_ffx_upscaler = nullptr;  // the upscaler DLL we loaded (official, or the player's for FSR 4)
+bool g_ffx_mine = false;  // it is the player's (FSR 4 from the fsr4 folder)
 
 bool ffx() { return g_backend == kFsr || g_backend == kFsr4; }  // FidelityFX: FSR 3.1 or FSR 4
 // "FSR" until a 4.x version is in use: with FSR 4 chosen but not available, FSR 3.1 is what runs.
@@ -243,12 +244,20 @@ bool load_backend() {
         // player's own upscaler DLL (an INT8 build) in the fsr4 folder goes in place of the official one.
         wchar_t own[MAX_PATH];
         wchar_t own_dll[MAX_PATH];
-        const bool mine = g_backend == kFsr4 && swprintf_s(own, L"%s\\fsr4", dir) >= 0 &&
+        const bool want_mine = g_backend == kFsr4 && swprintf_s(own, L"%s\\fsr4", dir) >= 0 &&
                           swprintf_s(own_dll, L"%s\\amd_fidelityfx_upscaler_dx12.dll", own) >= 0 &&
                           GetFileAttributesW(own_dll) != INVALID_FILE_ATTRIBUTES;
-        HMODULE up = mine ? load_cached(own, L"amd_fidelityfx_upscaler_dx12.dll") : nullptr;
-        if (mine) logf(up ? "upscaler: FSR 4 from the upscaler DLL in %ls (supplied by the player)"
-                          : "upscaler: the upscaler DLL in %ls did not load; the official one instead", own);
+        // Loaded once per process: the loader finds the upscaler by name, so switching between the official DLL
+        // and the player's while the game runs keeps the first one (until the next start).
+        HMODULE up = g_ffx_upscaler;
+        if (up && g_ffx_mine != want_mine)
+            logf("upscaler: the %s upscaler DLL stays loaded until the next start", g_ffx_mine ? "player's" : "official");
+        if (!up && want_mine) {
+            up = load_cached(own, L"amd_fidelityfx_upscaler_dx12.dll");
+            logf(up ? "upscaler: FSR 4 from the upscaler DLL in %ls (supplied by the player)"
+                    : "upscaler: the upscaler DLL in %ls did not load; the official one instead", own);
+            g_ffx_mine = up != nullptr;
+        }
         if (!up && !(up = load_cached(dir, L"amd_fidelityfx_upscaler_dx12.dll"))) return false;
         g_ffx_upscaler = up;
         g_ffx_dll = load_cached(dir, L"amd_fidelityfx_loader_dx12.dll");
@@ -705,6 +714,18 @@ void release() {
     g_value = 0;
     g_ok = false;  // the libraries stay loaded; a new device is not served (as with NGX)
 }
+
+// Another upscaler chosen while the game runs: everything goes and init may run again on this device
+// (the libraries stay loaded). A queue that did not finish keeps the bridge off, as release does.
+void reset() {
+    release();
+    if (g_queue) return;
+    g_tried = false;
+    g_rw = g_rh = g_ow = g_oh = 0;
+    g_fail_w = g_fail_h = 0;
+    g_failures = 0;
+    g_ffx_version[0] = 0;
+}
 #else
 // The upscaler runtimes are 64-bit only.
 bool init(ID3D11Device*, int) {
@@ -717,5 +738,6 @@ bool files_present(int) { return false; }
 ID3D11Texture2D* shared_output(unsigned, unsigned, DXGI_FORMAT) { return nullptr; }
 void release() {}
 const char* ffx_version() { return ""; }
+void reset() {}
 #endif
 }  // namespace tessera::up12
