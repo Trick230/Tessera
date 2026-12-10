@@ -132,7 +132,7 @@ creation burst waited 4.3-4.9 ms on average without it, 0.2-0.3 ms with it; with
 
 ### Upscalers (app group)
 
-**Current upscaler DLLs** swaps the DLSS (`nvngx_dlss*.dll`), XeSS (`libxess*.dll`, `libxell.dll`) and
+**Update upscalers** swaps the DLSS (`nvngx_dlss*.dll`), XeSS (`libxess*.dll`, `libxell.dll`) and
 FidelityFX FSR 3.1+ (`amd_fidelityfx_*.dll`) DLLs a game ships for the current official ones: DLSS 310.9.16
 (NVIDIA/DLSS), XeSS SDK 3.0.2 (intel/xess) and FidelityFX SDK 2.4.0 (AMD signed binaries; an FSR 3.1
 `amd_fidelityfx_dx12.dll`/`_vk.dll` becomes the SDK 2 loader with the upscaler and frame generation DLLs
@@ -142,7 +142,7 @@ it as `<name>.tessera-orig`, and files added beside it are listed in `tessera-up
 off puts the folder back exactly. Not offered in anti-cheat games. FSR 2.x and 3.0 are compiled into the
 executable and cannot be swapped.
 
-**Upscaler in place of TAA** (64-bit Unreal Engine games on the D3D11 layer) writes `upscaler`,
+**Upscaler in place of TAA** (64-bit Unreal Engine games on the D3D11 layer that ship no upscaler DLL of their own; a game that does gets only **Update upscalers**, and the row stays while one is already chosen so it can be turned off) writes `upscaler`,
 `upscaler_scale`, `upscaler_preset` and `upscaler_sharpness` with its four rows (upscaler; mode Native, Quality,
 Balanced or Performance; DLSS preset; sharpening, a 0-100 % slider), and with any upscaler also `r.ScreenPercentage`, `r.TemporalAASamples` and the TAA
 and tone mapping shader lists from the game's shader scan. Without a scan it writes no render scale, so the

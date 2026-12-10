@@ -906,7 +906,7 @@ component UpscalerRows inherits VerticalLayout {
     callback changed(bool);
     callback preset-changed(int);
     PropRow {
-        label: "Current upscaler DLLs";
+        label: "Update upscalers";
         help: root.upscalers.help;
         Toggle {
             checked: root.upscalers.swapped;
@@ -1640,7 +1640,7 @@ component Detail inherits Rectangle {
                             toggled => { root.settings-changed(root.settings.process, root.settings.residency, root.settings.flip-model, root.settings.rt-recycle, ue.checked, fps.current-index, root.settings.vram-index); }
                         }
                     }
-                    if root.game.unreal && root.settings.d3d11 && root.settings.upscale-available: PropRow {
+                    if root.game.unreal && root.settings.d3d11 && root.settings.upscale-available && (!root.upscalers.present || root.settings.upscaler-index > 0): PropRow {
                         label: "Upscaler in place of TAA";
                         help: "Unreal Engine 4 games. Replaces the engine's TAA with an upscaler. DLSS needs an NVIDIA card; FSR 3.1 and XeSS run on most D3D12 cards (64-bit games; downloaded when chosen). FSR 4 needs a Radeon RX 9000 card, or an FSR 4 upscaler DLL of your own in Tessera's upscalers\\fsr4 folder; elsewhere, and with DXVK, FSR 3.1 runs. Needs the game's shaders scanned. Experimental.";
                         Stepper {
@@ -1650,7 +1650,7 @@ component Detail inherits Rectangle {
                             selected => { root.upscaler-changed(self.current-index, root.settings.upscale-index, root.settings.upscaler-preset-index); }
                         }
                     }
-                    if root.game.unreal && root.settings.d3d11 && root.settings.upscale-available && root.settings.upscaler-index > 0: PropRow {
+                    if root.game.unreal && root.settings.d3d11 && root.settings.upscale-available && (!root.upscalers.present || root.settings.upscaler-index > 0) && root.settings.upscaler-index > 0: PropRow {
                         label: "Upscaler mode";
                         help: "Render resolution brought back to the screen's: Native 100% (anti-aliasing only), Quality 67%, Balanced 58%, Performance 50%.";
                         Stepper {
@@ -1660,7 +1660,7 @@ component Detail inherits Rectangle {
                             selected => { root.upscaler-changed(root.settings.upscaler-index, self.current-index, root.settings.upscaler-preset-index); }
                         }
                     }
-                    if root.game.unreal && root.settings.d3d11 && root.settings.upscale-available && root.settings.upscaler-index == 1: PropRow {
+                    if root.game.unreal && root.settings.d3d11 && root.settings.upscale-available && (!root.upscalers.present || root.settings.upscaler-index > 0) && root.settings.upscaler-index == 1: PropRow {
                         label: "DLSS preset";
                         help: "The DLSS model: Default lets the driver choose; K and J are the transformer models for quality and balanced, L and M for performance.";
                         Stepper {
@@ -1670,7 +1670,7 @@ component Detail inherits Rectangle {
                             selected => { root.upscaler-changed(root.settings.upscaler-index, root.settings.upscale-index, self.current-index); }
                         }
                     }
-                    if root.game.unreal && root.settings.d3d11 && root.settings.upscale-available && root.settings.upscaler-index > 0: PropRow {
+                    if root.game.unreal && root.settings.d3d11 && root.settings.upscale-available && (!root.upscalers.present || root.settings.upscaler-index > 0) && root.settings.upscaler-index > 0: PropRow {
                         label: "Upscaler sharpening";
                         help: "Sharpens the upscaler's image the same way for DLSS, FSR and XeSS (AMD's contrast-adaptive sharpening): 0% is off, 100% the strongest.";
                         PercentSlider {
