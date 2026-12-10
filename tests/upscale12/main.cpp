@@ -8,6 +8,7 @@
 //   upscale12_test.exe rcas: the sharpening after the upscalers (rcas.h) on a synthetic image
 //   upscale12_test.exe layout: the Unreal 4 view buffer rows (view_layout.h) found in synthetic frames
 //   upscale12_test.exe find: any engine's TAA pass by its history loop (taa_find.h) in synthetic frames
+//   upscale12_test.exe jitter: the jitter in a pass's constants (jitter_find.h) in synthetic series
 // Exit 0: the output is the input's size x1.5 and its mean colour matches the
 // input's; 2: the backend is not available here (skipped); 1: failure.
 #include <windows.h>
@@ -26,6 +27,7 @@
 #include "rcas.h"
 #include "view_layout.h"
 #include "taa_find.h"
+#include "jitter_find.h"
 
 #include <d3dcompiler.h>
 
@@ -297,12 +299,64 @@ int find_test() {
     printf("%s find: %d candidates (3 expected), %d wrong\n", bad ? "FAIL" : "PASS", f.count(), bad);
     return bad ? 1 : 0;
 }
+
+// `jitter`: the jitter search (jitter_find.h) over 128 synthetic frames of a 64-float buffer: a Halton
+// 16 jitter in clip space (as Unreal's), its last-frame copy, a Halton 8 jitter in UV (as Unity's) and
+// a random dither offset under half a pixel (reported, but not periodic) among a frame time, a moving
+// camera position and constants, which must not be taken.
+float halton(int i, int b) {
+    float f = 1, r = 0;
+    for (; i > 0; i /= b) f /= static_cast<float>(b), r += f * static_cast<float>(i % b);
+    return r;
+}
+int jitter_test() {
+    constexpr int kN = 128, kF = 64;
+    constexpr float kW = 1920, kH = 1080;
+    static float s[kN][kF];
+    uint64_t frames[kN];
+    unsigned rnd = 12345;
+    const auto next = [&] { return (rnd = rnd * 1664525u + 1013904223u) / 4294967296.0f; };
+    for (int t = 0; t < kN; ++t) {
+        frames[t] = 1000 + static_cast<uint64_t>(t);
+        float* f = s[t];
+        for (int i = 0; i < kF; ++i) f[i] = 3.0f;                       // constants
+        const auto clip = [&](int k, float* out) {
+            out[0] = (halton(k % 16 + 1, 2) - 0.5f) * 2 / kW, out[1] = (halton(k % 16 + 1, 3) - 0.5f) * 2 / kH;
+        };
+        clip(t, f + 8);
+        clip(t + 15, f + 10);                                            // the frame before (period 16)
+        f[16] = next() - 0.5f, f[17] = next() - 0.5f;                    // dither, pixels
+        f[20] = 0.016f * static_cast<float>(t);                          // time
+        f[24] = 100 + 0.3f * static_cast<float>(t), f[25] = 2, f[26] = -40 + 0.1f * static_cast<float>(t);  // camera
+        f[32] = (halton(t % 8 + 1, 2) - 0.5f) / kW, f[33] = (halton(t % 8 + 1, 3) - 0.5f) / kH;  // UV
+    }
+    tessera::JitterHit hits[8];
+    const int n = tessera::find_jitter(&s[0][0], frames, kN, kF, kW, kH, hits, 8);
+    struct Want {
+        int index;
+        tessera::JitterUnit unit;
+        int period, lags;
+    } want[] = {{8, tessera::kJitterClip, 16, -1}, {10, tessera::kJitterClip, 16, 8}, {32, tessera::kJitterUv, 8, -1},
+                {16, tessera::kJitterPixels, 0, -1}};
+    int bad = n != 4;
+    for (int i = 0; i < n; ++i) {
+        const tessera::JitterHit& h = hits[i];
+        const bool ok = i < 4 && h.index == want[i].index && h.unit == want[i].unit && h.period == want[i].period &&
+                        h.lags == want[i].lags;
+        printf("jitter floats %d-%d: unit %d, %.2f px, period %d, lags %d: %s\n", h.index, h.index + 1, h.unit, h.max_px,
+               h.period, h.lags, ok ? "ok" : "WRONG");
+        bad += !ok;
+    }
+    printf("%s jitter: %d hits (4 expected), %d wrong\n", bad ? "FAIL" : "PASS", n, bad);
+    return bad ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "rcas") == 0) return rcas_test();
     if (argc > 1 && strcmp(argv[1], "layout") == 0) return layout_test();
     if (argc > 1 && strcmp(argv[1], "find") == 0) return find_test();
+    if (argc > 1 && strcmp(argv[1], "jitter") == 0) return jitter_test();
     const int backend = argc > 1 ? atoi(argv[1]) : 2;
     const bool inplace = argc > 2 && strcmp(argv[2], "inplace") == 0;
     const bool dxvk = argc > 2 && strcmp(argv[2], "dxvk") == 0;
