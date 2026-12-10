@@ -20,4 +20,10 @@ void taa_on_shader(const void* shader, uint64_t hash);
 void taa_present(IDXGISwapChain* chain);
 // After the game's Present: puts back hooks DXGI wrote over.
 void taa_after_present();
+// The Present hooks call taa_present/taa_after_present: the probe or an upscaler is on, or one was on and
+// still holds its state (turned off while the game runs: released at the next taa_present).
+bool taa_wanted();
+// An upscaler is chosen and can run now (TAA hashes known at the start, not failed on this device; DLSS
+// under DXVK only when chosen at the start): uecvars lowers the render scale on a reload only then.
+bool taa_can_upscale();
 }  // namespace tessera

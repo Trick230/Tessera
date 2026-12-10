@@ -21,7 +21,7 @@
 #include <cstdint>
 
 namespace tessera::vkup {
-constexpr uint32_t kApiVersion = 2;
+constexpr uint32_t kApiVersion = 3;
 constexpr int kDlss = 1, kFsr = 2, kXess = 3;
 
 struct Image {
@@ -48,10 +48,10 @@ struct Api {
     uint32_t size, version;
     // The backend and the sizes; marker is the VkImage of the D3D11 layer's marker texture, instance and
     // phys DXVK's own handles (IDXGIVkInteropDevice: the loader wraps physical devices, so the layer's are
-    // not the ones the upscalers may call the loader with). The upscaler is made (or remade) on the submit
-    // thread before its first use. False: no device.
-    bool (*configure)(int backend, uint32_t max_render_w, uint32_t max_render_h, uint32_t out_w, uint32_t out_h,
-                      uint64_t marker, void* instance, void* phys);
+    // not the ones the upscalers may call the loader with); preset DLSS's model (upscaler_preset, 0 the
+    // runtime's). Any change remakes the upscaler. False: no device.
+    bool (*configure)(int backend, int preset, uint32_t max_render_w, uint32_t max_render_h, uint32_t out_w,
+                      uint32_t out_h, uint64_t marker, void* instance, void* phys);
     // A request for the next marker copy DXVK records. False: none taken (not ready, too many in flight,
     // sizes the upscaler can't take).
     bool (*push)(const Request* r);

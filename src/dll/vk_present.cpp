@@ -2203,7 +2203,7 @@ extern "C" VkResult VKAPI Layer_vkEnumerateDeviceExtensionProperties(VkHandle ph
     const auto next = gipa ? reinterpret_cast<PFN_EnumExt>(gipa(instance, "vkEnumerateDeviceExtensionProperties")) : nullptr;
     if (!next) return -3;  // VK_ERROR_INITIALIZATION_FAILED
     tessera::config_load();
-    if (layer || !count || tessera::config().upscaler != 1) return next(phys, layer, count, props);
+    if (layer || !count || tessera::config_at_start().upscaler != 1) return next(phys, layer, count, props);
     // Only on NVIDIA's GPUs, where DLSS can run.
     const auto props_fn = reinterpret_cast<PFN_GetPhysProps>(gipa(instance, "vkGetPhysicalDeviceProperties"));
     alignas(8) uint8_t dev_props[1024] = {};  // VkPhysicalDeviceProperties (824 bytes): vendorID at byte 8
@@ -2308,7 +2308,7 @@ extern "C" VkResult VKAPI Layer_vkCreateDevice(VkHandle phys, const VkDeviceCrea
         // Q3, DLSS on DXVK: NGX's Vulkan path needs these device extensions, which DXVK does not
         // enable by itself; added when the device has them (vk_upscale.h).
         const char* ext_names[256];
-        if (tessera::config().upscaler == 1 && with.enabledExtensionCount + 3 <= 256) {
+        if (tessera::config_at_start().upscaler == 1 && with.enabledExtensionCount + 3 <= 256) {
             using PFN_EnumExt = VkResult(VKAPI*)(VkHandle, const char*, uint32_t*, VkExtensionProperties*);
             const auto enum_fn = reinterpret_cast<PFN_EnumExt>(gipa(owner.instance, "vkEnumerateDeviceExtensionProperties"));
             uint32_t n_ext = 0;
@@ -2363,7 +2363,8 @@ extern "C" VkResult VKAPI Layer_vkCreateDevice(VkHandle phys, const VkDeviceCrea
     if (mine) g_owned = r == kSuccess && *out ? dispatch_key(*out) : nullptr;
     ReleaseSRWLockExclusive(&g_layer_lock);
     if (mine && r == kSuccess) tessera::logf("vulkan layer: device %p paced", *out);
-    if (mine && r == kSuccess && tessera::config().upscaler)
+    // With an upscaler chosen, or one that may be chosen while the game runs (the TAA shaders are known).
+    if (mine && r == kSuccess && (tessera::config_at_start().upscaler || tessera::config_at_start().taa_ps[0]))
         tessera::vkup::layer_device(owner.instance, phys, *out, reinterpret_cast<tessera::vkup::Fn>(gipa),
                                     reinterpret_cast<tessera::vkup::Fn>(gdpa));
     return r;
@@ -2561,7 +2562,7 @@ extern "C" PFN_vkVoidFunction VKAPI Tessera_vkGetDeviceProcAddr(VkHandle device,
 #ifdef TESSERA_VULKAN_LAYER
     if (device)
         if (const PFN_vkVoidFunction w = queue_function(name, p)) return w;
-    if (device && tessera::config().upscaler)
+    if (device && (tessera::config_at_start().upscaler || tessera::config_at_start().taa_ps[0]))
         if (const auto w = tessera::vkup::layer_function(name, reinterpret_cast<tessera::vkup::Fn>(p)))
             return reinterpret_cast<PFN_vkVoidFunction>(w);
 #endif

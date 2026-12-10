@@ -3,6 +3,9 @@
 
 #include <windows.h>
 
+#include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <cwchar>
 
 #include "log.h"
@@ -12,6 +15,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 namespace tessera {
 namespace {
 Config g_config;
+Config g_start;  // as read at the start
 wchar_t g_ini[MAX_PATH];
 
 int clamp_int(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -50,18 +54,11 @@ bool parse_key(const wchar_t* text, int& key, int& mods) {
 }
 INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 
-BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
-    wchar_t ini[MAX_PATH];
-    const DWORD n = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), ini, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return TRUE;
-    wchar_t* s = wcsrchr(ini, L'\\');
-    if (!s || static_cast<size_t>(s - ini) + 13 >= MAX_PATH) return TRUE;
-    wcscpy_s(s + 1, MAX_PATH - (s + 1 - ini), L"tessera.ini");
-
+// Every key of [tessera] into c (defaults for missing ones).
+void read_ini(const wchar_t* ini, Config& c) {
     auto get = [&](const wchar_t* key, int def) {
         return static_cast<int>(GetPrivateProfileIntW(L"tessera", key, def, ini));
     };
-    Config c;
     c.process = get(L"process", 1) != 0;
     c.priority = get(L"priority", 1) != 0;
     c.present_cpu_sets = get(L"present_cpu_sets", 1) != 0;
@@ -139,14 +136,143 @@ BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
     c.mip_streaming = get(L"mip_streaming", 0) != 0;
     c.rt_recycle = get(L"rt_recycle", 0) != 0;
     c.ue_cvars = get(L"ue_cvars", 1) != 0;
+}
+
+BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
+    wchar_t ini[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), ini, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return TRUE;
+    wchar_t* s = wcsrchr(ini, L'\\');
+    if (!s || static_cast<size_t>(s - ini) + 13 >= MAX_PATH) return TRUE;
+    wcscpy_s(s + 1, MAX_PATH - (s + 1 - ini), L"tessera.ini");
+    Config c;
+    read_ini(ini, c);
     g_config = c;
+    g_start = c;
     wcscpy_s(g_ini, ini);
+    return TRUE;
+}
+
+// ---- Live settings: the app rewrites tessera.ini (write and rename) while the game runs ----
+std::atomic<uint32_t> g_generation{0};
+FILETIME g_ini_time = {};
+
+bool ini_time(FILETIME& t) {
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(g_ini, GetFileExInfoStandard, &a)) return false;
+    t = a.ftLastWriteTime;
+    return true;
+}
+
+// One field: stored whole (aligned int or bool), so a reader on another thread sees the old value or the
+// new one; the hooks read them with plain loads, as before.
+template <class T>
+bool put(T& field, T value) {
+    if (field == value) return false;
+    std::atomic_ref<T>(field).store(value, std::memory_order_relaxed);
+    return true;
+}
+
+// The settings the layer can take while the game runs (each consumer reads them per frame, or rebuilds
+// at a Present when config_generation() changes); the others apply at the next start.
+void reload() {
+    FILETIME t;
+    if (!ini_time(t) || CompareFileTime(&t, &g_ini_time) == 0) return;
+    g_ini_time = t;
+    Config n;
+    read_ini(g_ini, n);
+    Config& c = g_config;
+    char changed[512] = "";
+    size_t at = 0;
+    auto note = [&](bool did, const char* name) {
+        if (did && at + strlen(name) + 2 < sizeof changed) at += static_cast<size_t>(sprintf_s(changed + at, sizeof changed - at, " %s", name));
+        return did;
+    };
+    bool any = false;
+#define TESSERA_LIVE(f) any |= note(put(c.f, n.f), #f)
+    TESSERA_LIVE(fps_limit_mhz);
+    TESSERA_LIVE(fps_auto);
+    TESSERA_LIVE(limiter_mode);
+    TESSERA_LIVE(limiter_gpu);
+    TESSERA_LIVE(limiter_vblank);
+    TESSERA_LIVE(limiter_vblank_lead_us);
+    TESSERA_LIVE(limiter_tearline_us);
+    TESSERA_LIVE(limiter_game_sleep);
+    TESSERA_LIVE(rtss_osd);
+    TESSERA_LIVE(osd);
+    TESSERA_LIVE(osd_key);
+    TESSERA_LIVE(osd_mods);
+    TESSERA_LIVE(osd_corner);
+    TESSERA_LIVE(upscaler);
+    TESSERA_LIVE(upscaler_preset);
+    TESSERA_LIVE(upscaler_sharpness);
+    TESSERA_LIVE(upscaler_debug);
+#undef TESSERA_LIVE
+    // Read only at the start: logged, so a player sees why a change waits for the next one.
+    char later[512] = "";
+    size_t lat = 0;
+    auto wait = [&](bool differs, const char* name) {
+        if (differs && lat + strlen(name) + 2 < sizeof later) lat += static_cast<size_t>(sprintf_s(later + lat, sizeof later - lat, " %s", name));
+    };
+#define TESSERA_START(f) wait(c.f != n.f, #f)
+    TESSERA_START(process);
+    TESSERA_START(priority);
+    TESSERA_START(present_cpu_sets);
+    TESSERA_START(core_partition);
+    TESSERA_START(console_clock);
+    TESSERA_START(limiter_reflex);
+    TESSERA_START(max_frame_latency);
+    TESSERA_START(upscaler_scale);
+    TESSERA_START(vram_budget_mb);
+    TESSERA_START(flip_model);
+    TESSERA_START(residency);
+    TESSERA_START(rt_recycle);
+    TESSERA_START(mip_residency);
+    TESSERA_START(texture_dedup);
+    TESSERA_START(stream_io);
+#undef TESSERA_START
+    // Unreal variables (cvar.* lines) are re-read by uecvars on the new generation.
+    g_generation.fetch_add(1, std::memory_order_release);
+    logf("config: tessera.ini changed; now:%s%s%s", any ? changed : " (no live setting)", lat ? "; at the next start:" : "",
+         lat ? later : "");
+}
+
+DWORD WINAPI watch_main(void*) {
+    wchar_t dir[MAX_PATH];
+    wcscpy_s(dir, g_ini);
+    if (wchar_t* s = wcsrchr(dir, L'\\')) *s = 0;
+    // The app writes a new file and renames it over the old one: a name change in the folder.
+    HANDLE h = FindFirstChangeNotificationW(dir, FALSE, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);
+    if (h == INVALID_HANDLE_VALUE) {
+        logf("config: tessera.ini not watched (%lu); changes apply at the next start", GetLastError());
+        return 0;
+    }
+    for (;;) {
+        if (WaitForSingleObject(h, INFINITE) != WAIT_OBJECT_0) break;
+        Sleep(150);  // the writer's rename and any other file of the folder settle
+        reload();
+        if (!FindNextChangeNotification(h)) break;
+    }
+    FindCloseChangeNotification(h);
+    return 0;
+}
+
+INIT_ONCE g_watch_once = INIT_ONCE_STATIC_INIT;
+BOOL CALLBACK start_watch(PINIT_ONCE, void*, void**) {
+    if (!g_ini[0] || !ini_time(g_ini_time)) return TRUE;
+    if (HANDLE t = CreateThread(nullptr, 64 * 1024, watch_main, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)) {
+        SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+        CloseHandle(t);
+    }
     return TRUE;
 }
 }  // namespace
 
-// Hooks read the settings concurrently: they are written once, never again.
+// Hooks read the settings concurrently: written once here, then only the live
+// fields again, whole, by the watcher (reload).
 void config_load() { InitOnceExecuteOnce(&g_once, load_once, nullptr, nullptr); }
+void config_watch() { InitOnceExecuteOnce(&g_watch_once, start_watch, nullptr, nullptr); }
+unsigned config_generation() { return g_generation.load(std::memory_order_acquire); }
 
 void config_log() {
     const Config& c = g_config;
@@ -160,5 +286,6 @@ void config_log() {
 }
 
 const Config& config() { return g_config; }
+const Config& config_at_start() { return g_start; }
 const wchar_t* config_ini_path() { return g_ini; }
 }  // namespace tessera

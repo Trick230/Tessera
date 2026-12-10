@@ -319,6 +319,11 @@ after. Everything below is on `master`; how to turn each preview on: [GUIDE.md](
 - App: one window (game list, header, Session / Shaders / Settings / Textures / Files tabs). D3D12 games get
   `dxgi.dll` (limiter, P5/P6, session recording), Vulkan-only games `vulkan-1.dll`; proxy exports checked
   against Windows 20348 and 26100 and the Khronos loader.
+- Live settings (2026-12-10, the author's request): the app saves while the game runs (a new file renamed over
+  tessera.ini) and a thread of the layer re-reads it; the limiter, the OSD, the upscaler (made again at a
+  Present), its preset and sharpening, and the Unreal variables change at once, the rest at the next start.
+  Smoke: a bench at 60 FPS switched to 30 by a save mid-run follows at once. The upscaler switch is not yet
+  played in a game.
 
 **Frame limiter (P1, all APIs):** mode 0 (wait before the present; default) and low-latency mode 1
 (bench at 60 FPS: mean latency 16.5 -> 10.8 ms, cadence p99 1.4 ms, no misses). FF7R (D3D11, 60 FPS at

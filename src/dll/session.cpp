@@ -320,6 +320,7 @@ BOOL CALLBACK init_once(PINIT_ONCE, void*, void**) {
         g_host = h;
         log_sink(h->log);
         config_load();
+        config_watch();
         logf("vulkan: satellite of the Tessera layer in this process");
         g_enabled = true;
         return TRUE;
@@ -353,6 +354,7 @@ BOOL CALLBACK init_once(PINIT_ONCE, void*, void**) {
     g_started = true;
     config_load();
     config_log();
+    config_watch();
     if (g_vk_layer_env) logf("vulkan: environment set for Tessera's Vulkan layer (tessera_vklayer.json); a satellite line follows if the loader took it");
     if (g_reshade) logf("reshade: %ls loaded at process start; it hooks D3D11/DXGI above Tessera, DXVK runs below", kReShadeDll);
     if (config().process) apply_process_tweaks();

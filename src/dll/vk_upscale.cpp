@@ -152,7 +152,7 @@ struct Tag {
     Request req;
 };
 struct Config {
-    int backend;
+    int backend, preset;
     uint32_t rw, rh, ow, oh;
     uint64_t marker;
     uint32_t gen;  // bumped on every change
@@ -531,6 +531,12 @@ void make_upscaler(const Config& c) {
             return;
         }
     } else if (c.backend == kDlss) {
+        // NGX's device extensions and DXVK without VK_EXT_descriptor_heap were decided when the device was
+        // made (vk_present.cpp): DLSS chosen only later, while the game runs, waits for the next start.
+        if (config_at_start().upscaler != 1) {
+            logf("upscaler (Vulkan): DLSS on DXVK needs DLSS chosen when the game starts; the game keeps its TAA");
+            return;
+        }
         if (!make_ngx(c)) return;
         g_ready = true;  // the feature itself is made in the first frame's command buffer
     } else {
@@ -781,7 +787,7 @@ bool make_ngx(const Config& c) {
     p->Set("PerfQualityValue", dlaa ? kNgxQualityDlaa : kNgxQualityMax);
     p->Set("DLSS.Feature.Create.Flags", kNgxFlags);
     p->Set("DLSS.Enable.Output.Subrects", 0);
-    if (const unsigned preset = static_cast<unsigned>(config().upscaler_preset)) {
+    if (const unsigned preset = static_cast<unsigned>(c.preset)) {
         static const char* const kModes[] = {"DLAA", "Quality", "Balanced", "Performance", "UltraPerformance", "UltraQuality"};
         for (const char* q : kModes) {
             char name[48];
@@ -980,14 +986,14 @@ void copy_image2khr(Handle cmd, const CopyImageInfo2* info) {
 }
 
 // ---- The table the D3D11 layer calls ----
-bool api_configure(int backend, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, uint64_t marker, void* instance,
-                   void* phys) {
+bool api_configure(int backend, int preset, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, uint64_t marker,
+                   void* instance, void* phys) {
     AcquireSRWLockExclusive(&g_lock);
     const bool have = g_device != nullptr;
     if (have && instance && phys) g_app_instance = instance, g_app_phys = phys;
-    if (have && (g_cfg.backend != backend || g_cfg.rw != rw || g_cfg.rh != rh || g_cfg.ow != ow || g_cfg.oh != oh ||
+    if (have && (g_cfg.backend != backend || g_cfg.preset != preset || g_cfg.rw != rw || g_cfg.rh != rh || g_cfg.ow != ow || g_cfg.oh != oh ||
                  g_cfg.marker != marker))
-        g_cfg = {backend, rw, rh, ow, oh, marker, g_cfg.gen + 1};
+        g_cfg = {backend, preset, rw, rh, ow, oh, marker, g_cfg.gen + 1};
     const Config c = g_cfg;
     ReleaseSRWLockExclusive(&g_lock);
     if (!have) return false;

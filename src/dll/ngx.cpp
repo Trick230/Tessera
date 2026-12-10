@@ -95,6 +95,7 @@ Parameter* g_params = nullptr;
 Handle* g_feature = nullptr;
 unsigned g_rw = 0, g_rh = 0, g_ow = 0, g_oh = 0;
 unsigned g_fail_w = 0, g_fail_h = 0;  // the last size whose feature was not created
+int g_preset = 0;  // upscaler_preset the feature was made with (a change while the game runs makes it again)
 int g_failures = 0;
 wchar_t g_data[MAX_PATH], g_cache[MAX_PATH];
 const wchar_t* g_path_list[1];
@@ -205,7 +206,9 @@ bool init(ID3D11Device* dev) {
 
 bool prepare(ID3D11DeviceContext* ctx, unsigned render_w, unsigned render_h, unsigned out_w, unsigned out_h) {
     if (!g_ok) return false;
-    if (g_feature && render_w == g_rw && render_h == g_rh && out_w == g_ow && out_h == g_oh) return true;
+    if (g_feature && render_w == g_rw && render_h == g_rh && out_w == g_ow && out_h == g_oh &&
+        config().upscaler_preset == g_preset)
+        return true;
     // A size that failed is not retried every frame; after a few failures DLSS stays off.
     if (!g_feature && render_w == g_fail_w && render_h == g_fail_h) return false;
     if (g_feature) {
@@ -247,6 +250,7 @@ bool prepare(ID3D11DeviceContext* ctx, unsigned render_w, unsigned render_h, uns
         return false;
     }
     g_rw = render_w, g_rh = render_h, g_ow = out_w, g_oh = out_h;
+    g_preset = config().upscaler_preset;
     logf("ngx: DLSS %ux%u -> %ux%u%s", render_w, render_h, out_w, out_h, dlaa ? " (DLAA)" : "");
     return true;
 }
@@ -283,5 +287,12 @@ void release() {
     g_rw = g_rh = g_ow = g_oh = 0;
     // NGX stays initialised for the old device; a new device would need a new init.
     g_ok = false;
+}
+
+void reset() {
+    if (g_feature && g_release) g_release(g_feature);
+    g_feature = nullptr;
+    g_rw = g_rh = g_ow = g_oh = 0;
+    g_fail_w = g_fail_h = 0;
 }
 }  // namespace tessera::ngx

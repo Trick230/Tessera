@@ -64,10 +64,20 @@ struct Config {
 // Reads tessera.ini once, whoever calls first (session init or the early
 // factory hook, never DllMain); later calls do nothing.
 void config_load();
+// Starts, once, a thread that re-reads tessera.ini when it changes (the app
+// saving while the game runs) and updates the live settings in place: the
+// limiter, the OSD and the upscaler (config.cpp, reload). Never from DllMain.
+void config_watch();
+// Bumped after each reload: consumers that build something from a setting
+// (the upscaler, Unreal variables, the display clock) rebuild at a Present.
+unsigned config_generation();
 // Writes the settings to the log (after log_open).
 void config_log();
 // Valid after config_load; defaults before.
 const Config& config();
+// The settings as read at the start (never changed by a reload): for what is
+// decided once, such as a Vulkan device's extensions.
+const Config& config_at_start();
 // Full path of tessera.ini (empty before config_load).
 const wchar_t* config_ini_path();
 }  // namespace tessera

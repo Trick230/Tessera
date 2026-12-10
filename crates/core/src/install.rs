@@ -20,6 +20,40 @@ pub const PROXY_DXGI: &str = "dxgi.dll";
 /// The same layer as vulkan-1.dll, for Vulkan games (frame limiter only).
 pub const PROXY_VULKAN: &str = "vulkan-1.dll";
 pub const INI: &str = "tessera.ini";
+
+/// Writes tessera.ini whole: a new file renamed over the old one, so the layer, which re-reads it while the
+/// game runs (src/dll/config.cpp), never sees half of it.
+fn replace_ini(dir: &Path, text: &str) -> io::Result<()> {
+    let tmp = dir.join("tessera.ini.tmp");
+    fs::write(&tmp, text)?;
+    // The layer may hold the file open for a moment while it reads it (no delete sharing): a few tries.
+    let mut tries = 0;
+    loop {
+        match fs::rename(&tmp, dir.join(INI)) {
+            Ok(()) => return Ok(()),
+            Err(e) if tries < 20 && e.kind() == io::ErrorKind::PermissionDenied => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// Settings the layer takes while the game runs (src/dll/config.cpp, reload; Unreal variables in
+/// src/dll/uecvars.cpp); the others apply at the game's next start.
+pub const LIVE_KEYS: [&str; 14] = [
+    "fps_limit", "limiter_mode", "limiter_gpu", "limiter_vblank", "limiter_vblank_lead_us", "limiter_tearline_us",
+    "limiter_game_sleep", "rtss_osd", "osd", "osd_key", "osd_corner", "upscaler", "upscaler_preset", "upscaler_sharpness",
+];
+
+/// True when the layer takes `key` while the game runs.
+pub fn is_live_key(key: &str) -> bool {
+    LIVE_KEYS.contains(&key) || key.starts_with("cvar.")
+}
 pub const MARKER: &str = "tessera.install";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,7 +334,7 @@ fn set_keys(dir: &Path, keys: &[(&str, Option<&str>)]) -> io::Result<()> {
         out.push_str(line);
         out.push('\n');
     }
-    fs::write(dir.join(INI), out)
+    replace_ini(dir, &out)
 }
 
 /// Per-game switches the layer reads from tessera.ini (src/dll/config.cpp).
@@ -426,7 +460,7 @@ pub fn save_settings(dir: &Path, s: &Settings) -> io::Result<()> {
         s.upscaler_preset,
         s.upscaler_sharpness
     ));
-    fs::write(dir.join(INI), out)
+    replace_ini(dir, &out)
 }
 
 /// Vertical blank lock lead choices (`limiter_vblank_lead_us`), the layer's default first.
@@ -686,17 +720,18 @@ pub fn apply_ue_cvars(dir: &Path, exe: &Path, vram_mb: u32) -> io::Result<UeCvar
     if ue_wanted(dir, vram_mb, ready) != wanted {
         return Ok(UeCvars::default());
     }
+    // The lists go in whenever the scan has them, also with the upscaler off: the layer then remembers the
+    // game's shaders from the start, so an upscaler chosen while the game runs finds the TAA pass.
     let layer_upscaler = settings(dir).upscaler != 0;
-    if layer_upscaler {
-        match &post {
-            Ok(l) => lines.extend(l.iter().cloned()),
-            Err(why) => report.skipped.push(why.clone()),
-        }
+    match &post {
+        Ok(l) => lines.extend(l.iter().cloned()),
+        Err(why) if layer_upscaler => report.skipped.push(why.clone()),
+        Err(_) => {}
     }
     let mut out = String::new();
     for line in old.lines().map(str::trim) {
         let key = line.split('=').next().unwrap_or("").trim().to_ascii_lowercase();
-        if line.is_empty() || is_ue_key(&key) || (layer_upscaler && is_upscaler_key(&key)) {
+        if line.is_empty() || is_ue_key(&key) || (post.is_ok() && is_upscaler_key(&key)) {
             continue;
         }
         out.push_str(line);
@@ -707,7 +742,7 @@ pub fn apply_ue_cvars(dir: &Path, exe: &Path, vram_mb: u32) -> io::Result<UeCvar
         out.push('\n');
     }
     if out != old {
-        fs::write(dir.join(INI), out)?;
+        replace_ini(dir, &out)?;
     }
     Ok(report)
 }

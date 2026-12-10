@@ -29,4 +29,6 @@ bool prepare(ID3D11DeviceContext* ctx, unsigned render_w, unsigned render_h, uns
 bool evaluate(ID3D11DeviceContext* ctx, const Inputs& in);
 // The device is going away: features and parameters are released.
 void release();
+// A settings change while the game runs: the feature goes, NGX stays initialised for this device.
+void reset();
 }  // namespace tessera::ngx

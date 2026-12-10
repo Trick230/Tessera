@@ -16,4 +16,6 @@ bool evaluate(ID3D11DeviceContext* ctx, const ngx::Inputs& in);
 // Upscales the Vulkan layer recorded and submitted so far (tests: a request can still be dropped there).
 unsigned runs();
 void release();
+// A settings change while the game runs: our textures go, and init may run again (another backend).
+void reset();
 }  // namespace tessera::upvk

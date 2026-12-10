@@ -788,6 +788,8 @@ const FPS_CHOICES: [u32; 10] =
 /// Values behind the settings card's choices, for the game it shows.
 struct SettingsLists {
     dir: PathBuf,
+    /// The game's executable: a save while it runs reaches it at once for live settings (saved_msg).
+    exe: Option<PathBuf>,
     /// U1: the Unreal executable the layer loads in (None: not an Unreal game).
     ue_exe: Option<PathBuf>,
     /// U1: memory the streaming profile sizes for (ue_vram_mb).
@@ -803,6 +805,16 @@ fn ue_vram_mb(budget_mb: u32) -> u32 {
     if budget_mb > 0 { budget_mb } else { tessera_core::driver::vram_mb() }
 }
 
+/// What a save tells the player: a game running now takes `live` settings at once (the layer re-reads
+/// tessera.ini, install::LIVE_KEYS); the others wait for its next start.
+fn saved_msg(exe: Option<&Path>, live: bool) -> String {
+    match (exe.is_some_and(tessera_core::warm::is_running), live) {
+        (true, true) => "Saved. Applied to the running game".into(),
+        (true, false) => "Saved. Applies the next time the game starts (this setting does not change while it runs)".into(),
+        _ => "Saved. Applies the next time the game starts".into(),
+    }
+}
+
 /// The settings card shown now (None while loading or not installed).
 static SETTINGS: Mutex<Option<SettingsLists>> = Mutex::new(None);
 
@@ -810,6 +822,7 @@ static SETTINGS: Mutex<Option<SettingsLists>> = Mutex::new(None);
 /// kept as an extra entry so the card never rewrites it by accident.
 fn game_settings(
     dir: &Path,
+    exe: Option<PathBuf>,
     ue_exe: Option<PathBuf>,
     (budget_mb, suggest_mb, peak_mb): (u32, Option<u32>, u32),
     facts: advanced::Facts,
@@ -904,7 +917,7 @@ fn game_settings(
         advanced: facts.view(install::advanced_settings(dir)),
     };
     (gs, SettingsLists {
-        dir: dir.to_path_buf(), ue_exe, ue_vram_mb: ue_vram_mb(budget_mb), fps, vram, advanced: facts,
+        dir: dir.to_path_buf(), exe, ue_exe, ue_vram_mb: ue_vram_mb(budget_mb), fps, vram, advanced: facts,
     })
 }
 
@@ -1127,7 +1140,7 @@ fn show_requested_view(ui: &MainWindow, st: &mut State) {
         (Some(facts), Some(dir)) => {
             let ue_exe = game.exe.clone().filter(|_| is_unreal(game) && game.scan.architecture == Some(Architecture::X64));
             let (settings, lists) =
-                game_settings(dir, ue_exe, view.budget, facts, game.layer_proxy() == Some(install::PROXY_D3D11));
+                game_settings(dir, game.exe.clone(), ue_exe, view.budget, facts, game.layer_proxy() == Some(install::PROXY_D3D11));
             (settings, Some(lists))
         }
         _ => (GameSettings::default(), None),
@@ -2093,7 +2106,12 @@ fn main() -> Result<(), slint::PlatformError> {
             let msg = match u32::try_from(value) {
                 Ok(value) if l.advanced.permits(key.as_str(), value, current) => {
                     match install::save_advanced_setting(&l.dir, key.as_str(), value, l.advanced.root_levels) {
-                        Ok(()) => "Saved. Applies the next time the game starts".to_owned(),
+                        // Under DXVK the OSD and the refresh lock are set up when the swap chain is made.
+                        Ok(()) => saved_msg(
+                            l.exe.as_deref(),
+                            install::is_live_key(key.as_str())
+                                && !(matches!(key.as_str(), "osd" | "limiter_vblank") && install::dxvk_installed(&l.dir)),
+                        ),
                         Err(e) => format!("Could not save tessera.ini: {e}"),
                     }
                 }
@@ -2177,7 +2195,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let mut view = ui.get_settings();
                     view.upscaler_sharpness = new.upscaler_sharpness as i32;
                     ui.set_settings(view);
-                    "Saved. Applies the next time the game starts".to_string()
+                    saved_msg(l.exe.as_deref(), true)
                 }
                 Err(e) => format!("Could not save tessera.ini: {e}"),
             };
@@ -2192,14 +2210,13 @@ fn main() -> Result<(), slint::PlatformError> {
             let slot = SETTINGS.lock().unwrap();
             let Some(l) = slot.as_ref() else { return };
             let Some(exe) = l.ue_exe.clone() else { return };
-            let mut new = install::settings(&l.dir);
+            let old = install::settings(&l.dir);
+            let mut new = old;
             new.upscaler = (kind.max(0) as u32).min(install::UPSCALER_FSR4);
             new.upscale_pct = install::UPSCALE_PCT.get(mode.max(0) as usize).copied().unwrap_or(100);
             new.upscaler_preset = UPSCALER_PRESETS.get(preset.max(0) as usize).copied().unwrap_or(0);
-            if let Err(e) = install::save_settings(&l.dir, &new) {
-                ui.set_status_text(format!("Could not save tessera.ini: {e}").into());
-                return;
-            }
+            // Saved on the thread below, once the upscaler's DLLs are in the cache: a running game re-reads
+            // tessera.ini at once and would find none.
             let mut view = ui.get_settings();
             view.upscaler_index = new.upscaler as i32;
             view.upscale_index = upscale_index(new.upscale_pct);
@@ -2217,21 +2234,41 @@ fn main() -> Result<(), slint::PlatformError> {
                     tessera_core::upscalers::fsr4_dir().display()
                 ),
             });
+            // While the game runs: the upscaler, its preset and the render scale change at once; the texture
+            // LOD bias of the new scale, and DLSS under DXVK when the game started without it, wait for its next start.
+            let running = l.exe.as_deref().is_some_and(tessera_core::warm::is_running);
+            let live_note = if !running {
+                ""
+            } else if new.upscaler == install::UPSCALER_DLSS && old.upscaler != install::UPSCALER_DLSS && install::dxvk_installed(&l.dir) {
+                " With DXVK, DLSS starts with the game: it applies the next time the game starts."
+            } else if new.upscale_pct != old.upscale_pct {
+                " Texture detail for the new render scale comes with the next start."
+            } else {
+                ""
+            };
+            let saved = saved_msg(l.exe.as_deref(), true);
             let (dir, vram, weak) = (l.dir.clone(), l.ue_vram_mb, ui.as_weak());
             let upscaler = new.upscaler;
             std::thread::spawn(move || {
                 // FSR and XeSS run from the official DLLs in the download cache (the layer loads them there).
                 // Without them the cvars below keep the full render scale, so the game is never left blurred.
                 let fetched = tessera_core::upscalers::fetch(&tessera_core::upscalers::layer_downloads(upscaler));
-                let applied = install::apply_ue_cvars(&dir, &exe, vram);
                 if let Err(e) = fetched {
-                    let msg = format!("Saved, but the upscaler could not be downloaded ({e}): the game keeps its TAA");
+                    let msg = format!("Not saved: the upscaler could not be downloaded ({e})");
                     let _ = weak.upgrade_in_event_loop(move |ui| ui.set_status_text(msg.into()));
                     return;
                 }
+                // The other settings as they are now (another change may have been saved meanwhile).
+                let new = install::Settings { upscaler, upscale_pct: new.upscale_pct, upscaler_preset: new.upscaler_preset, ..install::settings(&dir) };
+                if let Err(e) = install::save_settings(&dir, &new) {
+                    let msg = format!("Could not save tessera.ini: {e}");
+                    let _ = weak.upgrade_in_event_loop(move |ui| ui.set_status_text(msg.into()));
+                    return;
+                }
+                let applied = install::apply_ue_cvars(&dir, &exe, vram);
                 let msg = match applied {
                     _ if note.is_some() => format!("Saved. {}", note.unwrap_or_default()),
-                    Ok(r) if r.skipped.is_empty() => "Saved. Applies the next time the game starts".to_string(),
+                    Ok(r) if r.skipped.is_empty() => format!("{saved}.{live_note}"),
                     Ok(r) => format!("Saved, but not everything applies: {}", r.skipped.join(", ")),
                     Err(e) => format!("Could not set the upscaler: {e}"),
                 };
@@ -2247,6 +2284,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let slot = SETTINGS.lock().unwrap();
             let Some(l) = slot.as_ref() else { return };
             let pick = |list: &[u32], i: i32| list.get(i as usize).copied().unwrap_or(0);
+            let old = install::settings(&l.dir);
             let new = install::Settings {
                 process,
                 residency: residency && !l.advanced.priority_blocked,
@@ -2268,7 +2306,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     view.fps_index = fps_i;
                     view.vram_index = vram_i;
                     ui.set_settings(view);
-                    "Saved. Applies the next time the game starts".to_string()
+                    // Live: the FPS limit, and the streaming profile (Unreal variables); the rest at the next start.
+                    let rest = install::Settings { fps_limit_mhz: old.fps_limit_mhz, ue_streaming: old.ue_streaming, ..new };
+                    saved_msg(l.exe.as_deref(), rest == old)
                 }
                 Err(e) => format!("Could not save tessera.ini: {e}"),
             };
@@ -2276,15 +2316,16 @@ fn main() -> Result<(), slint::PlatformError> {
             // U1: scanning the executable takes up to a second; off the UI thread.
             if let Some(exe) = l.ue_exe.clone() {
                 let (dir, vram, weak) = (l.dir.clone(), l.ue_vram_mb, ui.as_weak());
+                let when = if l.exe.as_deref().is_some_and(tessera_core::warm::is_running) { "apply to the running game" } else { "apply the next time the game starts" };
                 std::thread::spawn(move || {
                     let r = install::apply_ue_cvars(&dir, &exe, vram);
                     let msg = match r {
                         Ok(r) if !ue_streaming => return drop(r),
                         Ok(r) if r.skipped.is_empty() => {
-                            format!("Saved. {} Unreal variables apply the next time the game starts", r.set)
+                            format!("Saved. {} Unreal variables {when}", r.set)
                         }
                         Ok(r) => format!(
-                            "Saved. {} Unreal variables apply next start; not found in this game: {}",
+                            "Saved. {} Unreal variables {when}; not found in this game: {}",
                             r.set,
                             r.skipped.join(", ")
                         ),

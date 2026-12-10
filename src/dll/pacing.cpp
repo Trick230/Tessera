@@ -353,8 +353,15 @@ void close_scanout(DisplayInfo& d) {
     d.adapter = 0;
 }
 
+// The settings generation the display was last read for: a change (fps_limit=auto, limiter_vblank
+// turned on while the game runs) reads it again, so the cap and the scan line clock follow.
+std::atomic<unsigned> g_display_gen{0};
+
 void display_update(HWND hwnd, bool full) {
     if (g_display_busy.exchange(true, std::memory_order_acquire)) return;
+    const unsigned gen = config_generation();
+    const bool settings_changed = full && gen != g_display_gen.load(std::memory_order_relaxed);
+    if (full) g_display_gen.store(gen, std::memory_order_relaxed);
     if (!hwnd) {  // Vulkan: the game's window when it has the focus
         HWND fg = GetForegroundWindow();
         DWORD pid = 0;
@@ -369,7 +376,7 @@ void display_update(HWND hwnd, bool full) {
     mi.cbSize = sizeof(mi);
     // Same monitor: re-read only when its mode changed (compared with the
     // mode's own whole hertz, as Windows reports it).
-    if (mon && GetMonitorInfoW(mon, &mi) && (!cur || mon != cur->mon || (full && mode_hz(mi) != cur->mode_hz))) {
+    if (mon && GetMonitorInfoW(mon, &mi) && (!cur || mon != cur->mon || settings_changed || (full && mode_hz(mi) != cur->mode_hz))) {
         const int next = (at + 1) % 4;
         DisplayInfo& d = g_display[next];
         close_scanout(d);  // the slot written four changes ago
@@ -420,14 +427,16 @@ void track_display(const void* chain, HWND hwnd_or_null, IDXGISwapChain* sc) {
     const void* p = limiter::primary();
     if (p && p != chain) return;
     const int n = g_display_count.fetch_add(1, std::memory_order_relaxed);
+    // Settings changed while the game runs: a full look-up now, not at the next check.
+    const bool changed = config_generation() != g_display_gen.load(std::memory_order_relaxed);
     // No display yet (monitor info failed): retry more often, not every present.
-    if (n % (g_display_at.load(std::memory_order_relaxed) >= 0 ? kDisplayCheck : 30)) return;
+    if (!changed && n % (g_display_at.load(std::memory_order_relaxed) >= 0 ? kDisplayCheck : 30)) return;
     HWND hwnd = hwnd_or_null;
     DXGI_SWAP_CHAIN_DESC d;
     if (!hwnd && sc && SUCCEEDED(sc->GetDesc(&d))) hwnd = d.OutputWindow;
     InitOnceExecuteOnce(&g_display_thread_once, start_display_thread, nullptr, nullptr);
     g_req_hwnd.store(hwnd, std::memory_order_relaxed);
-    const int want = n % (5 * kDisplayCheck) == 0 ? 2 : 1;
+    const int want = changed || n % (5 * kDisplayCheck) == 0 ? 2 : 1;
     int cur = g_req.load(std::memory_order_relaxed);
     while (cur < want && !g_req.compare_exchange_weak(cur, want, std::memory_order_release)) {
     }

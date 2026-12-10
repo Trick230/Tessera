@@ -36,4 +36,6 @@ bool files_present(int backend);
 const char* ffx_version();
 // The device is going away: waits (bounded) for our queue, then releases everything.
 void release();
+// A settings change while the game runs: everything goes, and init may run again (another backend).
+void reset();
 }  // namespace tessera::up12

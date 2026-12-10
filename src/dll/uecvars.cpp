@@ -10,6 +10,7 @@
 
 #include "config.h"
 #include "log.h"
+#include "taa.h"
 
 namespace tessera {
 namespace {
@@ -25,14 +26,20 @@ struct Cvar {
     const void* const* slot; // p form: the static Ref, checked again before each write (null: d form)
     int copies;             // 2: TAutoConsoleVariable (game, render thread); 1: referenced variable
     LONG bits;              // value (float bits for 'f', 0/1 for 'b')
+    LONG orig;              // the game's value before the first write (put back when the line goes)
     int restores;
     bool gone;              // p form whose static Ref changed: left alone from then on
+    bool removed;           // its line left tessera.ini while the game ran: the game's value is back
 };
 
 Cvar g_cvars[kMax];
 int g_count;
 std::atomic<bool> g_active{false};
 std::atomic<ULONGLONG> g_next_check{0};
+std::atomic<bool> g_applied{false};  // the first pass ran (on the device): reloads may follow
+// The variables, the reload and the restore check: one thread at a time (presents may come from several).
+SRWLOCK g_lock = SRWLOCK_INIT;
+std::atomic<unsigned> g_gen{0};  // config_generation() the cvar lines were last read for
 INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 
 const IMAGE_NT_HEADERS64* image_headers(const uint8_t* base) {
@@ -189,11 +196,13 @@ bool parse_and_check(const wchar_t* key, const wchar_t* val, const uint8_t* base
     return true;
 }
 
-BOOL CALLBACK apply_once(PINIT_ONCE, void*, void**) {
-    if (!config().ue_cvars || !*config_ini_path()) return TRUE;
+// The cvar.* lines of tessera.ini, checked against the scanned build and written. reload: tessera.ini
+// changed while the game runs: known variables take their new values, new ones are checked and set, and
+// those no longer listed get the game's own value back.
+void apply(bool reload) {
     static wchar_t section[16384];
     const DWORD n = GetPrivateProfileSectionW(L"tessera", section, ARRAYSIZE(section), config_ini_path());
-    if (n == 0 || n >= ARRAYSIZE(section) - 2) return TRUE;
+    if (n == 0 || n >= ARRAYSIZE(section) - 2) return;
     const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
     const IMAGE_NT_HEADERS64* nt = image_headers(base);
     bool any = false, image_ok = false, image_seen = false;
@@ -211,10 +220,11 @@ BOOL CALLBACK apply_once(PINIT_ONCE, void*, void**) {
         }
         if (_wcsnicmp(line, L"cvar.", 5) == 0) any = true;
     }
-    if (!any) return TRUE;
-    if (!image_seen) logf("ue: no ue_image line, console variables off");
-    if (!image_ok) return TRUE;
-    for (const wchar_t* line = section; *line && g_count < kMax; line += wcslen(line) + 1) {
+    if (!any && !(reload && g_count)) return;
+    if (any && !image_seen && !reload) logf("ue: no ue_image line, console variables off");
+    if (any && !image_ok) return;
+    bool listed[kMax] = {};
+    for (const wchar_t* line = section; *line; line += wcslen(line) + 1) {
         if (_wcsnicmp(line, L"cvar.", 5) != 0) continue;
         const wchar_t* eq = wcschr(line, L'=');
         if (!eq) continue;
@@ -222,17 +232,62 @@ BOOL CALLBACK apply_once(PINIT_ONCE, void*, void**) {
         const size_t klen = static_cast<size_t>(eq - (line + 5));
         if (klen == 0 || klen >= ARRAYSIZE(key)) continue;
         wmemcpy(key, line + 5, klen);
+        Cvar t = {};
+        if (!parse_and_check(key, eq + 1, base, nt, t)) continue;
+        // The render scale only while an upscaler can bring it back to the output size (it may have failed
+        // to start, or wait for the next start): else the game would only blur. At the start it is written
+        // as before (the upscaler starts at the first Present).
+        if (reload && !_stricmp(t.name, "r.ScreenPercentage") && !taa_can_upscale()) {
+            log_value("not set while no upscaler runs:", t, t.bits);
+            continue;
+        }
+        int k = 0;
+        while (k < g_count && strcmp(g_cvars[k].name, t.name)) ++k;
+        if (k < g_count) {  // known (a reload): a new value, or listed again
+            listed[k] = true;
+            Cvar& c = g_cvars[k];
+            if (c.gone || (c.bits == t.bits && !c.removed)) continue;
+            // Written where the check just found the variable (the engine may have moved it since the start).
+            c.words = t.words, c.bytes = t.bytes, c.slot = t.slot, c.copies = t.copies;
+            c.bits = t.bits;
+            c.removed = false;
+            write_all(c);
+            log_value("set (tessera.ini changed)", c, c.bits);
+            continue;
+        }
+        if (g_count == kMax) continue;
         Cvar& c = g_cvars[g_count];
-        if (!parse_and_check(key, eq + 1, base, nt, c)) continue;
+        c = t;
+        c.orig = read_copy(c, 0);
         for (int i = 0; i < c.copies; ++i) log_value(i ? "render-thread copy of" : "game value of", c, read_copy(c, i));
         write_all(c);
-        log_value("set", c, c.bits);
-        ++g_count;
+        log_value(reload ? "set (tessera.ini changed)" : "set", c, c.bits);
+        listed[g_count++] = true;
+    }
+    for (int k = 0; reload && k < g_count; ++k) {
+        Cvar& c = g_cvars[k];
+        if (listed[k] || c.gone || c.removed) continue;
+        if (c.slot && *c.slot != const_cast<const LONG*>(c.words)) {  // moved or freed: left alone
+            c.gone = true;
+            continue;
+        }
+        c.bits = c.orig;
+        write_all(c);
+        c.removed = true;
+        log_value("line removed, back to the game's value", c, c.bits);
     }
     if (g_count) {
         g_next_check.store(GetTickCount64() + kCheckMs);
         g_active.store(true, std::memory_order_release);
     }
+}
+
+BOOL CALLBACK apply_once(PINIT_ONCE, void*, void**) {
+    AcquireSRWLockExclusive(&g_lock);
+    g_gen.store(config_generation(), std::memory_order_relaxed);
+    if (config().ue_cvars && *config_ini_path()) apply(false);
+    ReleaseSRWLockExclusive(&g_lock);
+    g_applied.store(true, std::memory_order_release);
     return TRUE;
 }
 }  // namespace
@@ -240,13 +295,24 @@ BOOL CALLBACK apply_once(PINIT_ONCE, void*, void**) {
 void uecvars_on_device() { InitOnceExecuteOnce(&g_once, apply_once, nullptr, nullptr); }
 
 void uecvars_frame() {
+    // tessera.ini changed while the game runs (config_generation): its cvar lines again, at this Present.
+    const unsigned gen = config_generation();
+    if (gen != g_gen.load(std::memory_order_relaxed) && g_applied.load(std::memory_order_acquire) &&
+        TryAcquireSRWLockExclusive(&g_lock)) {
+        if (gen != g_gen.load(std::memory_order_relaxed)) {
+            g_gen.store(gen, std::memory_order_relaxed);
+            if (config().ue_cvars && *config_ini_path()) apply(true);
+        }
+        ReleaseSRWLockExclusive(&g_lock);
+    }
     if (!g_active.load(std::memory_order_acquire)) return;
     const ULONGLONG now = GetTickCount64();
     ULONGLONG due = g_next_check.load(std::memory_order_relaxed);
     if (now < due || !g_next_check.compare_exchange_strong(due, now + kCheckMs)) return;
+    if (!TryAcquireSRWLockExclusive(&g_lock)) return;  // a reload runs: the next check restores
     for (int k = 0; k < g_count; ++k) {
         Cvar& c = g_cvars[k];
-        if (c.gone) continue;
+        if (c.gone || c.removed) continue;
         // The engine replaced or freed the variable (shutdown): never touch it again.
         if (c.slot && *c.slot != const_cast<const LONG*>(c.words)) {
             c.gone = true;
@@ -260,5 +326,6 @@ void uecvars_frame() {
         if (c.restores++ < kLogRestores) log_value("game changed, restoring", c, seen);
         write_all(c);
     }
+    ReleaseSRWLockExclusive(&g_lock);
 }
 }  // namespace tessera

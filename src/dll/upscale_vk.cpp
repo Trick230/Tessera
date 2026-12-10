@@ -8,6 +8,7 @@
 
 #include <cstdint>
 
+#include "config.h"
 #include "log.h"
 #include "vk_upscale.h"
 
@@ -169,7 +170,15 @@ bool inputs_for(ID3D11Resource* color) {
 }  // namespace
 
 bool init(ID3D11Device* dev, int backend) {
-    if (g_tried) return g_ok && dev == g_dev;
+    if (g_tried) {
+        // Another upscaler chosen while the game runs (reset): our textures stay, the Vulkan layer remakes
+        // its upscaler for the new backend at the next configure.
+        if (g_ok && dev == g_dev && backend != g_backend) {
+            g_backend = backend;
+            logf("upscaler: %s ready (DXVK, Vulkan backend)", name());
+        }
+        return g_ok && dev == g_dev;
+    }
     g_tried = true;
     g_backend = backend;
     g_dev = dev;
@@ -207,7 +216,7 @@ bool init(ID3D11Device* dev, int backend) {
 
 bool prepare(ID3D11DeviceContext*, unsigned max_render_w, unsigned max_render_h, unsigned out_w, unsigned out_h) {
     if (!g_ok) return false;
-    return g_api->configure(g_backend, max_render_w, max_render_h, out_w, out_h, g_marker_image, g_vk_instance,
+    return g_api->configure(g_backend, g_backend == vkup::kDlss ? config().upscaler_preset : 0, max_render_w, max_render_h, out_w, out_h, g_marker_image, g_vk_instance,
                             g_vk_phys) &&
            (g_api->state() & (vkup::kReady | vkup::kFailed)) == vkup::kReady;  // XeSS: false while it builds
 }
@@ -282,6 +291,10 @@ void release() {
     g_event = nullptr;
     g_ok = false;  // the Vulkan layer keeps its upscaler until DXVK's device goes
 }
+
+// Nothing goes: the textures the Vulkan layer may still read stay ours (they change only through
+// release_held's delay), and init takes the new backend.
+void reset() {}
 #else
 bool init(ID3D11Device*, int) {
     logf("upscaler: on DXVK the upscalers need a 64-bit game");
@@ -291,5 +304,6 @@ bool prepare(ID3D11DeviceContext*, unsigned, unsigned, unsigned, unsigned) { ret
 bool evaluate(ID3D11DeviceContext*, const ngx::Inputs&) { return false; }
 unsigned runs() { return 0; }
 void release() {}
+void reset() {}
 #endif
 }  // namespace tessera::upvk

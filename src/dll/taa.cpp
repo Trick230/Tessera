@@ -369,7 +369,9 @@ void main(uint2 id : SV_DispatchThreadID) {
 )";
 
 struct Upscale {
-    bool tried, ok;                  // pipeline made (once per device)
+    bool tried, ok;                  // pipeline made (once per device, or again after a settings change)
+    int made_upscaler;               // config().upscaler it was made for (a change while the game runs rebuilds it)
+    bool rcas_tried;                 // the sharpening shader was compiled (or failed)
     ID3D11ComputeShader* cs;
     // Sharpening (upscaler_sharpness > 0): its shader, constants and output, remade when the size changes.
     ID3D11ComputeShader* rcas_cs;
@@ -427,6 +429,9 @@ struct Upscale {
     int miss_tone, miss_dm, miss_logged;  // per 600 frames; lines logged (at most 20)
 };
 Upscale g_up;
+// config().upscaler for this frame, read once at its Present: a save mid-frame (the watcher) never splits a
+// frame between the upscaled path and the game's.
+int g_on = 0;
 UINT g_out_w = 0, g_out_h = 0;  // the swap chain's size, from the last Present
 
 // The device mapping pass's constants as the game last wrote them (UpdateSubresource).
@@ -447,7 +452,9 @@ UpPath g_path = kPathNgx;
 
 void gpu_release();
 
-void upscale_release() {
+// keep_backend: a settings change while the game runs (the backend stays initialised for this device
+// and can be made again); otherwise the device is going.
+void upscale_release(bool keep_backend = false) {
     gpu_release();
     release(g_up.cs);
     release(g_up.rcas_cs);
@@ -480,9 +487,12 @@ void upscale_release() {
     release(g_up.dm_copy);
     g_dm_src = nullptr;
     g_dm_written = 0;
-    if (g_path == kPathVk) upvk::release();
-    else if (config().upscaler == 1) ngx::release();
-    else up12::release();
+    // By the path that was made: the setting may have changed since.
+    if (g_up.tried) {
+        if (g_path == kPathVk) keep_backend ? upvk::reset() : upvk::release();
+        else if (g_path == kPathNgx) keep_backend ? ngx::reset() : ngx::release();
+        else keep_backend ? up12::reset() : up12::release();
+    }
     g_up = {};
     for (ViewWrite& v : g_views) v = {};
     for (PendingMap& p : g_pending) p = {};
@@ -543,40 +553,51 @@ void upscale_pipeline_up(ID3D11Device* dev, pD3DCompile compile) {
     if (!g_up.up_ok) logf("upscaler: full-size post processing not set up");
 }
 
+// Sharpening's shader, when upscaler_sharpness is above 0 (at the start, or once it is turned up while
+// the game runs).
+void rcas_pipeline(ID3D11Device* dev, pD3DCompile compile) {
+    if (g_up.rcas_tried || config().upscaler_sharpness <= 0 || !compile) return;
+    g_up.rcas_tried = true;
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = 16;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    g_up.rcas_cs = compile_cs(dev, compile, kRcasCs, sizeof kRcasCs - 1, "tessera_rcas");
+    if (!g_up.rcas_cs || FAILED(dev->CreateBuffer(&bd, nullptr, &g_up.rcas_params))) {
+        release(g_up.rcas_cs);
+        logf("upscaler: no sharpening shader; the upscaler's image is used as it is");
+    } else {
+        logf("upscaler: sharpening %d%%", config().upscaler_sharpness);
+    }
+}
+
+pD3DCompile system_compiler() {
+    // The system compiler only: a game folder may carry an older one.
+    HMODULE dc = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return dc ? reinterpret_cast<pD3DCompile>(GetProcAddress(dc, "D3DCompile")) : nullptr;
+}
+
 // The compute shader and the context state, once per device.
 bool upscale_pipeline(ID3D11Device* dev) {
     if (g_up.tried) return g_up.ok;
     g_up.tried = true;
-    // The system compiler only: a game folder may carry an older one.
-    HMODULE dc = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    auto compile = dc ? reinterpret_cast<pD3DCompile>(GetProcAddress(dc, "D3DCompile")) : nullptr;
+    g_up.made_upscaler = config().upscaler;
+    const pD3DCompile compile = system_compiler();
     if (!compile || !(g_up.cs = compile_cs(dev, compile, kMotionCs, sizeof kMotionCs - 1, "tessera_motion"))) {
         logf("upscaler: no motion vector shader");
         return false;
     }
     upscale_pipeline_up(dev, compile);
-    if (config().upscaler_sharpness > 0) {
-        D3D11_BUFFER_DESC bd = {};
-        bd.ByteWidth = 16;
-        bd.Usage = D3D11_USAGE_DEFAULT;
-        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        g_up.rcas_cs = compile_cs(dev, compile, kRcasCs, sizeof kRcasCs - 1, "tessera_rcas");
-        if (!g_up.rcas_cs || FAILED(dev->CreateBuffer(&bd, nullptr, &g_up.rcas_params))) {
-            release(g_up.rcas_cs);
-            logf("upscaler: no sharpening shader; the upscaler's image is used as it is");
-        } else {
-            logf("upscaler: sharpening %d%%", config().upscaler_sharpness);
-        }
-    }
+    rcas_pipeline(dev, compile);
     // 1 DLSS (the driver's NGX runtime), 2 FSR 3.1, 3 XeSS, 4 FSR 4 (those three through the D3D12 bridge).
     // Under DXVK every upscaler runs through its Vulkan backend on DXVK's device (upscale_vk.h); FSR 4 has
     // none, so FSR 3.1 runs there.
-    g_path = next_is_dxvk() ? kPathVk : config().upscaler == 1 ? kPathNgx : kPathD3d12;
-    const int vk_backend = config().upscaler == up12::kFsr4 ? up12::kFsr : config().upscaler;
-    if (g_path == kPathVk && vk_backend != config().upscaler) logf("upscaler: FSR 4 has no Vulkan backend; FSR 3.1 on DXVK");
+    g_path = next_is_dxvk() ? kPathVk : g_up.made_upscaler == 1 ? kPathNgx : kPathD3d12;
+    const int vk_backend = g_up.made_upscaler == up12::kFsr4 ? up12::kFsr : g_up.made_upscaler;
+    if (g_path == kPathVk && vk_backend != g_up.made_upscaler) logf("upscaler: FSR 4 has no Vulkan backend; FSR 3.1 on DXVK");
     g_up.ok = g_path == kPathVk   ? upvk::init(dev, vk_backend)
               : g_path == kPathNgx ? ngx::init(dev)
-                                   : up12::init(dev, config().upscaler);
+                                   : up12::init(dev, g_up.made_upscaler);
     if (!g_up.ok) g_view_bytes = 0;  // no more view buffer copies at Map/Unmap
     return g_up.ok;
 }
@@ -793,7 +814,7 @@ void gpu_release() {
 // texture cannot be made (then the image is used as it is). The caller has saved the compute stage.
 ID3D11ShaderResourceView* sharpen(ID3D11DeviceContext* ctx, ID3D11Device* dev, ID3D11ShaderResourceView* src,
                                   UINT w, UINT h, UINT tex_w, UINT tex_h) {
-    if (!g_up.rcas_cs || !src) return nullptr;
+    if (!g_up.rcas_cs || !src || config().upscaler_sharpness <= 0) return nullptr;
     if (!g_up.sharp || g_up.sharp_w != tex_w || g_up.sharp_h != tex_h) {
         release(g_up.sharp_uav);
         release(g_up.sharp_srv);
@@ -1263,7 +1284,7 @@ enum class DrawAction { kPass, kSkip, kTone, kDevicemap };
 // What the hook does with this draw: pass it on, skip it (replaced), or
 // repeat it at full size after it (tone mapping), or wrap it (device mapping).
 DrawAction on_draw_action(ID3D11DeviceContext* ctx) {
-    if (!g_active || ctx != g_imm || !config().upscaler) return DrawAction::kPass;
+    if (!g_active || ctx != g_imm || !g_on) return DrawAction::kPass;
     if (g_up.tone_frame == g_frame + 1) {
         ++g_up.after_tone_draws;
         return DrawAction::kDevicemap;
@@ -1309,7 +1330,7 @@ bool on_draw(ID3D11DeviceContext* ctx) {
             log_taa(ctx, h);
             g_after = true;
         }
-        if (config().upscaler) {
+        if (g_on) {
             if (upscale_taa(ctx)) {
                 ++g_up.replaced;
                 return true;
@@ -1403,7 +1424,7 @@ void STDMETHODCALLTYPE hk_PsSetShader(ID3D11DeviceContext* c, ID3D11PixelShader*
     if (!g_active || c != g_imm) return;
     g_bound_ps = reinterpret_cast<uintptr_t>(ps);
     ++g_ps_sets;
-    if (config().upscaler && g_up.up_frame == g_frame + 1 && is_tone(ps_hash(g_bound_ps))) g_up.tone_set_frame = g_frame + 1;
+    if (g_on && g_up.up_frame == g_frame + 1 && is_tone(ps_hash(g_bound_ps))) g_up.tone_set_frame = g_frame + 1;
     repatch_draws(c, kPsSetShader);
     void** vt = *reinterpret_cast<void***>(c);
     // Map/Unmap apart: another tool holding them must not stop the draw hooks coming back.
@@ -1576,7 +1597,9 @@ void parse_hashes() {
 }  // namespace
 
 void taa_on_shader(const void* ps, uint64_t hash) {
-    if (!(config().taa_probe || config().upscaler) || !ps) return;
+    // With the TAA hashes known (an Unreal game the app scanned), shaders are remembered even with the
+    // upscaler off, so it can be turned on while the game runs.
+    if (!(config().taa_probe || config().upscaler || config().taa_ps[0]) || !ps) return;
     static std::atomic<PsEntry*> s_table{nullptr};
     PsEntry* t = s_table.load(std::memory_order_acquire);
     if (!t) {
@@ -1603,8 +1626,17 @@ void taa_on_shader(const void* ps, uint64_t hash) {
     g_ps_full.fetch_add(1, std::memory_order_relaxed);
 }
 
+bool taa_wanted() { return config().taa_probe || config().upscaler || g_on || g_up.tried; }
+
+bool taa_can_upscale() {
+    const Config& c = config();
+    // DLSS under DXVK needs the Vulkan device extensions chosen at the start (vk_present.cpp).
+    const bool dlss_dxvk_late = c.upscaler == 1 && next_is_dxvk() && config_at_start().upscaler != 1;
+    return c.upscaler && config_at_start().taa_ps[0] && !g_failed && !(g_up.tried && !g_up.ok) && !dlss_dxvk_late;
+}
+
 void taa_present(IDXGISwapChain* chain) {
-    if (!(config().taa_probe || config().upscaler) || g_failed) return;
+    if (!taa_wanted() || g_failed) return;
     g_presented = false;
     ID3D11DeviceContext* const ctx = chain_context(chain);
     if (!g_active) {
@@ -1626,6 +1658,28 @@ void taa_present(IDXGISwapChain* chain) {
         DXGI_SWAP_CHAIN_DESC sd;
         if (SUCCEEDED(chain->GetDesc(&sd))) g_out_w = sd.BufferDesc.Width, g_out_h = sd.BufferDesc.Height;
     }
+    // Settings changed while the game runs (config_generation): another upscaler is made at this
+    // Present (the old one goes first; the game keeps its TAA meanwhile), and sharpening turned up
+    // compiles its shader. DLSS's preset is compared where its feature is made.
+    static unsigned s_gen = 0;
+    if (const unsigned gen = config_generation(); gen != s_gen) {
+        s_gen = gen;
+        // Another upscaler (or none), or one that failed to start (its DLLs were still downloading): made
+        // again from scratch.
+        if (g_up.tried && (config().upscaler != g_up.made_upscaler || !g_up.ok)) {
+            logf("upscaler: changed while the game runs (%d -> %d); %s at this Present", g_up.made_upscaler,
+                 config().upscaler, config().upscaler ? "made again" : "released");
+            upscale_release(true);
+        } else if (g_up.tried && g_up.ok && !g_up.rcas_tried && config().upscaler_sharpness > 0) {
+            ID3D11Device* dev = nullptr;
+            ctx->GetDevice(&dev);
+            if (dev) {
+                rcas_pipeline(dev, system_compiler());
+                dev->Release();
+            }
+        }
+    }
+    g_on = config().upscaler;
     if (config().upscaler && !g_up.tried) {
         // The shader compile and the DLSS start (hundreds of ms) at a Present, not in a TAA draw.
         ID3D11Device* dev = nullptr;
@@ -1654,7 +1708,7 @@ void taa_present(IDXGISwapChain* chain) {
              vt == g_h_draw.vt[0] ? "hooked one" : "another", vt[kDraw] == g_h_draw.fn ? "ours" : "not ours",
              base ? base + 1 : name);
     }
-    if (config().upscaler && g_up.up_frame == g_frame + 1) {
+    if (g_on && g_up.up_frame == g_frame + 1) {
         // An upscaled frame shown without our full-size tone mapping or device mapping is the
         // game's softer render-size image for one frame: a blink.
         const bool tone = g_up.tone_done_frame == g_frame + 1, dm = g_up.dm_frame == g_frame + 1;
@@ -1669,8 +1723,8 @@ void taa_present(IDXGISwapChain* chain) {
         }
     }
     g_up.after_tone_draws = 0;
-    if (config().upscaler) gpu_frame_end(g_imm);
-    if (config().upscaler && g_frame % 600 == 0 && (g_up.replaced || g_up.skipped)) {
+    if (g_on) gpu_frame_end(g_imm);
+    if (g_on && g_frame % 600 == 0 && (g_up.replaced || g_up.skipped)) {
         logf("upscaler: last 600 frames, %d TAA passes upscaled, %d left to the game (%d without this frame's jitter), %d camera cuts; %d full-size tone mappings, %d device mappings (%d not); shown without them: %d tone, %d device mapping",
              g_up.replaced, g_up.skipped, g_up.no_jitter, g_up.cuts, g_up.tones, g_up.devicemaps, g_up.no_devicemap,
              g_up.miss_tone, g_up.miss_dm);
