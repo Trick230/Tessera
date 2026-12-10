@@ -103,6 +103,9 @@ try {
         # Where an Unreal 4 view buffer keeps the upscaler's rows (view_layout.h), in synthetic frames.
         & "$buildRoot\x64\tests\upscale12\upscale12_test.exe" layout | Select-String "^(PASS|FAIL|SKIP)"
         if ($LASTEXITCODE -ne 0) { throw "view buffer layout test failed ($LASTEXITCODE)" }
+        # Any engine's TAA pass found by its history loop (taa_find.h), in synthetic frames.
+        & "$buildRoot\x64\tests\upscale12\upscale12_test.exe" find | Select-String "^(PASS|FAIL|SKIP)"
+        if ($LASTEXITCODE -ne 0) { throw "TAA finder test failed ($LASTEXITCODE)" }
         # The same under DXVK, through the Vulkan layer (vk_upscale.cpp), in a folder laid out as a game's.
         # Not on a machine without a Vulkan driver (the GPU-less CI runner: DXVK itself fails there).
         $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object Name)

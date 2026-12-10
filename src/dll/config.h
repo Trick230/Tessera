@@ -33,6 +33,7 @@ struct Config {
     bool d3d11_call_diagnostics = false;
     bool gpu_pass_profile = false;  // D7: GPU time per pass, slow frames logged with the passes that grew (diagnostics)
     bool taa_probe = false;     // Q2 step 1: log the TAA draw and the passes after it (diagnostics)
+    bool taa_find = false;      // Q5 step 1: find any engine's TAA pass by its history loop and log it (diagnostics)
     char taa_ps[256] = {};      // Q2: the engine's TAA pixel shader hashes (hex, comma separated)
     int upscaler = 0;           // Q2/Q3: in place of the TAA pass, 1 = DLSS, 2 = FSR 3.1, 3 = XeSS, 4 = FSR 4
     int upscaler_scale = 100;   // Q2: render scale in percent (app: r.ScreenPercentage); below 100, a negative texture LOD bias
