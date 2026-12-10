@@ -41,6 +41,13 @@ class TaaFinder {
 public:
     static constexpr int kCandidates = 16;
 
+    // A new device: nothing seen before counts.
+    void reset_all() {
+        reset_frames();
+        memset(cand_, 0, sizeof cand_);
+        ncand_ = 0;
+    }
+
     // A window of frames starts: the frame before it was not seen.
     void reset_frames() {
         memset(cur_, 0, sizeof cur_);

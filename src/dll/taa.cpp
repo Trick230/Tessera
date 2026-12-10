@@ -24,6 +24,7 @@
 #include "rcas.h"
 #include "view_layout.h"
 #include "taa_find.h"
+#include "jitter_find.h"
 #include "upscale_vk.h"
 #include "vtable.h"
 
@@ -880,6 +881,192 @@ void find_log(uint64_t window) {
     }
 }
 
+// ---- Q5 step 2 (taa_find=1): the jitter in the constants of the passes found (jitter_find.h) ----
+// Once a window has found a TAA-like pass (seen in 2+ frames, its output's size and format those of its
+// history), its constant buffers are copied at its first draw or dispatch of each frame into a staging
+// ring, read back at Present without waiting, kJitFrames frames in a row, then searched and logged.
+constexpr int kJitShaders = 4, kJitSlots = 14, kJitRing = 6, kJitFrames = 128;
+constexpr SIZE_T kJitMemory = 16u << 20;  // all series together at most
+constexpr uint64_t kJitTimeout = 1200;  // frames before the capture ends with what it has
+struct JitCapture {
+    uint64_t shader;
+    bool compute;
+    uint32_t w, h;
+    uint32_t bytes[kJitSlots];  // each buffer's size as found, 0 = not captured
+    ID3D11Buffer* staging[kJitRing][kJitSlots];
+    uint64_t ring_frame[kJitRing];  // g_frame + 1 of the copy, 0 = free
+    unsigned copied[kJitRing];      // the slots copied into each entry (bits); a frame counts only with all
+    float* series[kJitSlots];       // kJitFrames x bytes / 4
+    uint64_t frames[kJitFrames];
+    int n;
+    uint64_t last_copy;
+};
+struct JitState {
+    int state;  // 0 waiting for a pass, 1 capturing, 2 done
+    int nc;
+    uint64_t start;
+    JitCapture c[kJitShaders];
+} g_jit = {};
+
+void jit_release() {
+    for (int k = 0; k < g_jit.nc; ++k) {
+        JitCapture& c = g_jit.c[k];
+        for (auto& ring : c.staging)
+            for (ID3D11Buffer*& b : ring) release(b);
+        for (float*& s : c.series)
+            if (s) HeapFree(GetProcessHeap(), 0, s), s = nullptr;
+    }
+    g_jit.nc = 0;
+}
+
+// After a window: the passes to capture, when there are any and none were captured yet; the passes
+// seen most often first (a temporal pass before the main TAA must not take its place).
+void jit_arm() {
+    if (g_jit.state != 0) return;
+    bool taken[TaaFinder::kCandidates] = {};
+    SIZE_T memory = 0;
+    while (g_jit.nc < kJitShaders) {
+        int best = -1;
+        for (int i = 0; i < g_find.count(); ++i) {
+            const FindCandidate& f = g_find.candidate(i);
+            const FindTex* hist = nullptr;
+            for (int j = 0; j < f.pass.nin; ++j)
+                if (f.pass.in_slot[j] == f.history_slot) hist = &f.pass.in[j];
+            const FindTex& o = f.pass.out[0];
+            if (taken[i] || f.hits < 2 || !hist || hist->fmt != o.fmt || hist->w != o.w || hist->h != o.h) continue;
+            if (best < 0 || f.hits > g_find.candidate(best).hits) best = i;
+        }
+        if (best < 0) break;
+        taken[best] = true;
+        const FindCandidate& f = g_find.candidate(best);
+        JitCapture& c = g_jit.c[g_jit.nc++];
+        c = {};
+        c.shader = f.shader, c.compute = f.compute, c.w = f.pass.out[0].w, c.h = f.pass.out[0].h;
+        for (int s = 0; s < kJitSlots; ++s) {
+            const SIZE_T b = f.pass.cb_bytes[s];
+            if (!b || b > 65536 || memory + b * kJitFrames > kJitMemory) continue;
+            c.series[s] = static_cast<float*>(HeapAlloc(GetProcessHeap(), 0, b * kJitFrames));
+            if (c.series[s]) c.bytes[s] = static_cast<uint32_t>(b), memory += b * kJitFrames;
+        }
+    }
+    if (!g_jit.nc) return;
+    g_jit.state = 1;
+    g_jit.start = g_frame;
+    logf("taa jitter: capturing the constants of %d pass(es) for %d frames", g_jit.nc, kJitFrames);
+}
+
+// At a draw or dispatch while capturing: this frame's constants of a pass being captured.
+void jit_on_pass(ID3D11DeviceContext* ctx, uint64_t shader, bool compute) {
+    JitCapture* c = nullptr;
+    for (int k = 0; k < g_jit.nc; ++k)
+        if (g_jit.c[k].shader == shader && g_jit.c[k].compute == compute) c = &g_jit.c[k];
+    if (!c || c->last_copy == g_frame + 1 || c->n >= kJitFrames) return;
+    int r = 0;
+    while (r < kJitRing && c->ring_frame[r]) ++r;
+    if (r == kJitRing) return;  // readbacks behind: this frame is skipped
+    ID3D11Buffer* cb[kJitSlots] = {};
+    if (compute) ctx->CSGetConstantBuffers(0, kJitSlots, cb);
+    else ctx->PSGetConstantBuffers(0, kJitSlots, cb);
+    unsigned mask = 0;
+    ID3D11Device* dev = nullptr;
+    ctx->GetDevice(&dev);
+    for (int s = 0; s < kJitSlots; ++s) {
+        D3D11_BUFFER_DESC bd = {};
+        if (cb[s]) cb[s]->GetDesc(&bd);
+        if (!c->bytes[s] || !cb[s] || bd.ByteWidth != c->bytes[s]) continue;
+        if (!c->staging[r][s] && dev) {
+            D3D11_BUFFER_DESC sd = {};
+            sd.ByteWidth = bd.ByteWidth;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev->CreateBuffer(&sd, nullptr, &c->staging[r][s]))) c->staging[r][s] = nullptr;
+        }
+        if (c->staging[r][s]) {
+            ctx->CopyResource(c->staging[r][s], cb[s]);
+            mask |= 1u << s;
+        }
+    }
+    release(dev);
+    find_release(cb, kJitSlots);
+    c->ring_frame[r] = g_frame + 1;
+    c->copied[r] = mask;
+    c->last_copy = g_frame + 1;
+}
+
+// One capture's buffers searched, the hits logged.
+void jit_report(const JitCapture& c) {
+    logf("taa jitter: %s %016llx (%ux%u): %d frames read", c.compute ? "cs" : "ps",
+         static_cast<unsigned long long>(c.shader), c.w, c.h, c.n);
+    static const char* const kUnit[] = {"pixels", "UV", "clip space"};
+    int total = 0;
+    for (int s = 0; s < kJitSlots; ++s) {
+        if (!c.series[s]) continue;
+        JitterHit hits[8];
+        const int n = find_jitter(c.series[s], c.frames, c.n, static_cast<int>(c.bytes[s] / 4), static_cast<float>(c.w),
+                                  static_cast<float>(c.h), hits, 8);
+        for (int i = 0; i < n; ++i, ++total) {
+            const JitterHit& h = hits[i];
+            char lag[48] = "";
+            if (h.lags >= 0) snprintf(lag, sizeof lag, ", the last frame's copy of float %d", h.lags);
+            logf("taa jitter:   b%d floats %d-%d (row %d %c%c): %s%s, up to %.2f px, period %d%s", s, h.index, h.index + 1,
+                 h.index / 4, "xyzw"[h.index % 4], "xyzw"[(h.index + 1) % 4], kUnit[h.unit],
+                 h.ambiguous ? " (or another unit: UV and clip space differ by 2)" : "", h.max_px, h.period, lag);
+        }
+    }
+    if (!total) logf("taa jitter:   no jitter found in its constants");
+}
+
+// A dispatch while capturing: its compute shader.
+void jit_dispatch(ID3D11DeviceContext* ctx) {
+    ID3D11ComputeShader* cs = nullptr;
+    ctx->CSGetShader(&cs, nullptr, nullptr);
+    const uint64_t h = ps_hash(reinterpret_cast<uintptr_t>(cs));
+    jit_on_pass(ctx, h ? h : reinterpret_cast<uintptr_t>(cs), true);
+    if (cs) cs->Release();
+}
+
+// At Present while capturing: the copies ready, in order; at the end the search.
+void jit_present(ID3D11DeviceContext* ctx) {
+    if (g_jit.state != 1) return;
+    bool full = true;
+    for (int k = 0; k < g_jit.nc; ++k) {
+        JitCapture& c = g_jit.c[k];
+        for (;;) {
+            int r = -1;
+            for (int i = 0; i < kJitRing; ++i)
+                if (c.ring_frame[i] && (r < 0 || c.ring_frame[i] < c.ring_frame[r])) r = i;
+            if (r < 0) break;
+            unsigned want = 0;
+            for (int s = 0; s < kJitSlots; ++s)
+                if (c.series[s]) want |= 1u << s;
+            if (c.copied[r] != want) {  // a buffer missing that frame: a gap, not stale or unset values
+                c.ring_frame[r] = 0;
+                continue;
+            }
+            D3D11_MAPPED_SUBRESOURCE m[kJitSlots] = {};
+            bool ready = true;
+            int s = 0;
+            for (; s < kJitSlots && ready; ++s)
+                if (want & (1u << s)) ready = ctx->Map(c.staging[r][s], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m[s]) == S_OK;
+            if (!ready) --s;  // the one that failed is not mapped
+            for (int i = 0; i < s; ++i) {
+                if (!(want & (1u << i))) continue;
+                if (ready && c.n < kJitFrames && c.series[i])
+                    memcpy(c.series[i] + static_cast<size_t>(c.n) * (c.bytes[i] / 4), m[i].pData, c.bytes[i]);
+                ctx->Unmap(c.staging[r][i], 0);
+            }
+            if (!ready) break;
+            if (c.n < kJitFrames) c.frames[c.n++] = c.ring_frame[r] - 1;
+            c.ring_frame[r] = 0;
+        }
+        full = full && c.n >= kJitFrames;
+    }
+    if (!full && g_frame - g_jit.start < kJitTimeout) return;
+    for (int k = 0; k < g_jit.nc; ++k) jit_report(g_jit.c[k]);
+    jit_release();
+    g_jit.state = 2;
+}
+
 // GPU time of the upscaling path's own work: timestamps around it, read back
 // a few frames later without waiting (a result not ready by then is dropped),
 // averaged in the 600-frame log line. Measures what the replacement costs.
@@ -1593,6 +1780,7 @@ bool on_draw(ID3D11DeviceContext* ctx) {
     ++g_draw_index;
     if (g_find_frame) find_draw(ctx);
     const uint64_t h = ps_hash(g_bound_ps);
+    if (g_jit.state == 1) jit_on_pass(ctx, h ? h : g_bound_ps, false);
     if (h && is_taa(h)) {
         ++g_taa_draws;
         if (!g_first_taa) {
@@ -1779,10 +1967,12 @@ void STDMETHODCALLTYPE hk_Unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT 
 }
 void STDMETHODCALLTYPE hk_Dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z) {
     if (g_find_frame && g_active && c == g_imm && !g_in_layer) find_dispatch(c);
+    if (g_jit.state == 1 && g_active && c == g_imm && !g_in_layer) jit_dispatch(c);
     orig<decltype(&hk_Dispatch)>(g_h_dispatch, c)(c, x, y, z);
 }
 void STDMETHODCALLTYPE hk_DispatchIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) {
     if (g_find_frame && g_active && c == g_imm && !g_in_layer) find_dispatch(c);
+    if (g_jit.state == 1 && g_active && c == g_imm && !g_in_layer) jit_dispatch(c);
     orig<decltype(&hk_DispatchIndirect)>(g_h_dispatch_ind, c)(c, b, o);
 }
 void STDMETHODCALLTYPE hk_CopyRegion(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT ds, UINT x, UINT y, UINT z,
@@ -1865,6 +2055,10 @@ ID3D11DeviceContext* chain_context(IDXGISwapChain* chain) {
 // Hooks ctx; a context of an earlier device (gone or not) is dropped.
 bool setup(ID3D11DeviceContext* ctx) {
     layout_search_release();  // its staging buffers belong to the earlier device
+    jit_release();  // the same
+    if (g_jit.state == 1) g_jit.state = 0;
+    g_find.reset_all();  // its passes belong to the earlier device too
+    g_find_logged = -1;
     upscale_release();
     if (g_staging) {
         g_staging->Release();
@@ -2057,6 +2251,7 @@ void taa_present(IDXGISwapChain* chain) {
     for (int& n : g_repatch_by) n = 0;
     g_repatch_failed = g_remap_failed = false;
     for (PendingMap& p : g_pending) p = {};  // a Map left open past Present is not trusted
+    if (config().taa_find) jit_present(g_imm);
     ++g_frame;
     g_capture = false;
     if (config().taa_find && g_frame >= kFindStart) {
@@ -2067,7 +2262,10 @@ void taa_present(IDXGISwapChain* chain) {
             if (d % kFindEvery == 0) g_find.reset_frames();
             g_find.begin_frame();
         }
-        if (was && !g_find_frame) find_log((d - 1) / kFindEvery);
+        if (was && !g_find_frame) {
+            find_log((d - 1) / kFindEvery);
+            jit_arm();
+        }
     }
     if (g_first_taa)
         if (g_frame >= g_first_taa + 300) {
