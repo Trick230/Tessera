@@ -251,6 +251,25 @@ design, the one exception to "invisible". Never in anti-cheat games (the app onl
 - **Q4 Sharpening:** one RCAS pass of the layer after any upscaler (`upscaler_sharpness`), on
   luminance with RCAS's noise term and HDR-safe limits, so it looks alike across DLSS (which has none of
   its own), FSR (its own left off) and XeSS.
+- **Q5 Anti-aliasing in any engine (planned 2026-12-10):** DLAA, FSR and XeSS at native resolution in
+  place of any D3D11 game's TAA, with no per-engine rule; upscaling below native stays per engine (Q2)
+  and comes after Q5 is as general as it gets. At native size nothing after the TAA pass changes, so
+  only the pass and its inputs must be understood. Each step is diagnostics first (a probe that logs,
+  changes nothing), then the replacement, which backs off wherever a check fails:
+  1. *The pass:* a TAA resolve is the one full-screen pass that reads, as an SRV, the target it wrote in
+     an earlier frame (history ping-pong, or a copy of its output); found by that loop across frames,
+     for draws and compute dispatches, at the swap chain's aspect. Its inputs: the current colour (the
+     same size, written this frame), depth (a depth format), velocity (two channels, render size).
+  2. *The jitter:* in the pass's constant buffers (read back like the view rows, view_layout.h): a pair
+     under half a pixel that changes every frame with a mean near zero, alone or as a projection
+     matrix's offset terms; checked over 32+ frames.
+  3. *Motion vectors:* the velocity texture's encoding (UV, NDC or pixels; sign; Y flip; UNORM bias)
+     found from the images, not the engine: each candidate warps the previous frame's colour onto this
+     one, and the one with the clearly lowest error, against no motion, wins (a compute pass during the
+     first frames with movement). Camera cuts: a jump of that error resets the history. Without a
+     velocity texture the game keeps its TAA (camera-only motion ghosts moving objects).
+  4. *Replacement:* the upscaler at 1:1 writes the pass's target; the game's TAA draw is skipped.
+  Needs non-Unreal-4 D3D11 games with TAA and no upscaler of their own (Unity, own engines).
 
 ### Infrastructure and coexistence (C)
 
@@ -390,8 +409,9 @@ reach the screen on the 12.5 ms cadence. Causes of the rest:
    GPU time; a streaming pool for 4-6 GB budgets (today the game keeps its own, 4000 MB during loads).
 2. Upscalers: play the sharpening and FSR 4 (an RDNA4 card or a player's INT8 DLL); the last missed
    full-size frames (~1 in 600-1000); a second Unreal 4 game, to see the view buffer rows found from the
-   buffer (built 2026-12-10, `view_layout.h`) at work away from 4.18 and learn its camera cut row; native Vulkan games need a game and a
-   TAA rule per engine.
+   buffer (built 2026-12-10, `view_layout.h`) at work away from 4.18 and learn its camera cut row; then
+   Q5 (anti-aliasing in any engine, steps 1-4), and only after it upscaling per engine (Unity first);
+   native Vulkan games need a game and a TAA rule per engine.
 3. Shaders, towards a first session without compilation stutter: measure how many D3D12 and Vulkan
    pipelines the pregame build hits (**Play and verify cache**), per vendor, and which inferred state
    changes the driver's key; exact states from Unreal `.upipelinecache` (S2) and Unity variant
