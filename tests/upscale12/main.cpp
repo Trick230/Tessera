@@ -184,26 +184,30 @@ int rcas_test() {
 // size pair has no jitter before it (it must not be taken).
 int layout_test() {
     constexpr int kN = 240;
-    constexpr unsigned kTw = 1920, kTh = 1080;
+    // FF7 Remake at 67%: a 1288x724 TAA target, a 1287x724 view; the rows as its log showed them.
+    constexpr unsigned kTw = 1288, kTh = 724;
     static float a[kN][4], b[kN][4];
     const auto fill = [](float (*f)[4], int size_row, float jx, float jy, float px, float py, bool decoy, float cut) {
         for (int i = 0; i < kN; ++i)
             for (int c = 0; c < 4; ++c) f[i][c] = 1000.0f + static_cast<float>(i * 4 + c) * 0.37f;  // no pattern
         for (int i = 0; i < 4; ++i)
             for (int c = 0; c < 4; ++c) f[size_row - 8 + i][c] = i == c ? 1.0f : 0.0f;  // ClipToPrevClip
-        const float w = 1288, h = 724;
+        const float w = 1287, h = 724;
         const float jit[4] = {jx / w, jy / h, px / w, py / h};
         memcpy(f[size_row - 4], jit, sizeof jit);
+        const float clip[4] = {0, 0, 0, 0}, fov[4] = {1.5708f, 1.02478f, 1.5708f, 1.02478f};
         const float rect[4] = {0, 0, 0, 0}, size[4] = {w, h, 1 / w, 1 / h};
-        const float buf[4] = {kTw, kTh, 1.0f / kTw, 1.0f / kTh};
+        const float scale_bias[4] = {0.499612f, -0.5f, 0.5f, 0.499612f};  // ScreenPositionScaleBias
+        memcpy(f[size_row - 3], clip, sizeof clip);
+        memcpy(f[size_row - 2], fov, sizeof fov);
         memcpy(f[size_row - 1], rect, sizeof rect);
         memcpy(f[size_row], size, sizeof size);
-        memcpy(f[size_row + 1], buf, sizeof buf);
+        memcpy(f[size_row + 1], scale_bias, sizeof scale_bias);
         f[size_row + 18][1] = cut;  // 4.18: the camera cut flag
-        if (decoy) {  // a size and buffer pair with no jitter before it
+        if (decoy) {  // field of view, origin and size with no jitter before them
+            memcpy(f[39], fov, sizeof fov);
             memcpy(f[40], rect, sizeof rect);
             memcpy(f[41], size, sizeof size);
-            memcpy(f[42], buf, sizeof buf);
         }
     };
     struct Case {
