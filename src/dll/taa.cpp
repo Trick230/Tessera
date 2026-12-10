@@ -22,6 +22,7 @@
 #include "host.h"
 #include "upscale12.h"
 #include "rcas.h"
+#include "view_layout.h"
 #include "upscale_vk.h"
 #include "vtable.h"
 
@@ -269,12 +270,31 @@ void log_after(ID3D11DeviceContext* ctx, uint64_t hash) {
 }
 
 // ---- Upscaler in place of the TAA pass (upscaler=1) ----
-// Unreal 4 TAA (FPostProcessTemporalAAPS, 4.18): t1 scene depth, t2 scene
-// colour, t4 velocity, render target 0 the output; cb1 the view uniform
-// buffer, whose rows 114-117 hold ClipToPrevClip, 118 the jitter (clip
-// space, this frame's in xy), 121 the view rect origin, 122 its size.
-constexpr int kRowFirst = 114, kRowLast = 140, kRows = kRowLast - kRowFirst + 1;
-constexpr int kRowJitter = 118, kRowViewSize = 122, kRowCameraCut = 140;  // 140.y: a camera cut (FF7R, as Luma reads it)
+// Unreal 4 TAA (FPostProcessTemporalAAPS): t1 scene depth, t2 scene colour,
+// t4 velocity, render target 0 the output; cb1 the view uniform buffer, with
+// ClipToPrevClip, the jitter (clip space, this frame's in xy), the view rect
+// origin and its size at rows found from its contents (view_layout.h; 4.18:
+// 114-117, 118, 121, 122, and 140.y a camera cut, as Luma reads it in FF7R).
+constexpr int kRows = 27;  // rows copied at Unmap from g_layout.clip_to_prev (4.18: up to the camera cut)
+ViewLayout g_layout = {};
+bool g_layout_found = false;
+int g_view_rows = 0;  // rows copied, at most kRows (the buffer may end sooner)
+
+// The search for g_layout: the view buffer copied at the first TAA pass of each frame into a staging
+// ring, read back a few frames later without waiting, two consecutive frames compared.
+constexpr int kLayoutSlots = 4, kLayoutReads = 240;  // readbacks before giving up (the game's TAA stays)
+struct LayoutSearch {
+    ID3D11Buffer* staging[kLayoutSlots];
+    uint64_t frame[kLayoutSlots];  // g_frame + 1 of the copy, 0 = free
+    UINT tw[kLayoutSlots], th[kLayoutSlots];
+    UINT bytes;
+    int next, reads;
+    float (*cur)[4];
+    float (*prev)[4];
+    uint64_t prev_frame;
+    UINT prev_tw, prev_th;
+    bool gave_up;
+} g_ls = {};
 
 // The view uniform buffers come from a pool (of all uniform buffers of that
 // size, far larger than one per frame) and are written with
@@ -313,12 +333,12 @@ constexpr char kMotionCs[] = R"(
 Texture2D<float> Depth : register(t0);
 Texture2D<float2> Velocity : register(t1);
 RWTexture2D<float2> Motion : register(u0);
-cbuffer View : register(b1) { float4 V[127]; };
+cbuffer View : register(b1) { float4 V[ROW_SIZE + 1]; };
 [numthreads(8, 8, 1)]
 void main(uint2 id : SV_DispatchThreadID) {
-    float4 size = V[122];
+    float4 size = V[ROW_SIZE];
     if (id.x >= (uint)size.x || id.y >= (uint)size.y) return;
-    uint2 p = id + (uint2)V[121].xy;
+    uint2 p = id + (uint2)V[ROW_RECT].xy;
     float2 uv = (id + 0.5) * size.zw;
     float2 ndc = float2(uv.x * 2 - 1, 1 - uv.y * 2);
     float2 enc = Velocity[p];
@@ -326,7 +346,7 @@ void main(uint2 id : SV_DispatchThreadID) {
     if (dot(enc, enc) > 0) {
         vel = (enc - 0.499992) * 4.008016;
     } else {
-        float4 prev = ndc.x * V[114] + ndc.y * V[115] + Depth[p] * V[116] + V[117];
+        float4 prev = ndc.x * V[ROW_CLIP] + ndc.y * V[ROW_CLIP + 1] + Depth[p] * V[ROW_CLIP + 2] + V[ROW_CLIP + 3];
         vel = ndc - prev.xy / prev.w;
     }
     Motion[p] = float2(-vel.x, vel.y) * 0.5 * size.xy;
@@ -411,7 +431,7 @@ struct Upscale {
     DXGI_FORMAT tone_fmt;
     ID3D11Buffer* view_copy;         // the view uniform buffer with the output size as the view size
     ID3D11Buffer* rect;              // full-screen rectangle (DrawRectangleParameters) at output size
-    ID3D11Buffer* view_rows;         // view rows 121-122 at output size, copied into view_copy
+    ID3D11Buffer* view_rows;         // view rect and size rows at output size, copied into view_copy
     UINT rect_w, rect_h;
     ID3D11Buffer* dm_copy;           // the device mapping pass's constants, reading the full-size image
     UINT dm_bytes;
@@ -508,11 +528,12 @@ bool is_tone(uint64_t h) {
     return false;
 }
 
-ID3D11ComputeShader* compile_cs(ID3D11Device* dev, pD3DCompile compile, const char* src, size_t n, const char* name) {
+ID3D11ComputeShader* compile_cs(ID3D11Device* dev, pD3DCompile compile, const char* src, size_t n, const char* name,
+                                const D3D_SHADER_MACRO* defines = nullptr) {
     ID3DBlob* code = nullptr;
     ID3DBlob* errors = nullptr;
     ID3D11ComputeShader* cs = nullptr;
-    if (FAILED(compile(src, n, name, nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code,
+    if (FAILED(compile(src, n, name, defines, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code,
                        &errors))) {
         logf("upscaler: %s not compiled%s%s", name, errors ? ": " : "",
              errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
@@ -583,7 +604,13 @@ bool upscale_pipeline(ID3D11Device* dev) {
     g_up.tried = true;
     g_up.made_upscaler = config().upscaler;
     const pD3DCompile compile = system_compiler();
-    if (!compile || !(g_up.cs = compile_cs(dev, compile, kMotionCs, sizeof kMotionCs - 1, "tessera_motion"))) {
+    // The view buffer's rows as found (taa_present makes the pipeline only once they are).
+    char clip[12], rect[12], size[12];
+    snprintf(clip, sizeof clip, "%d", g_layout.clip_to_prev);
+    snprintf(rect, sizeof rect, "%d", g_layout.rect_min);
+    snprintf(size, sizeof size, "%d", g_layout.view_size);
+    const D3D_SHADER_MACRO rows[] = {{"ROW_CLIP", clip}, {"ROW_RECT", rect}, {"ROW_SIZE", size}, {nullptr, nullptr}};
+    if (!compile || !(g_up.cs = compile_cs(dev, compile, kMotionCs, sizeof kMotionCs - 1, "tessera_motion", rows))) {
         logf("upscaler: no motion vector shader");
         return false;
     }
@@ -846,6 +873,98 @@ ID3D11ShaderResourceView* sharpen(ID3D11DeviceContext* ctx, ID3D11Device* dev, I
     return g_up.sharp_srv;
 }
 
+// A camera cut this frame, where the layout has its row (Unreal 4.18).
+bool camera_cut(const ViewWrite* vb) {
+    const int i = g_layout.cut - g_layout.clip_to_prev;
+    return g_layout.cut >= 0 && i < g_view_rows && vb->rows[i][1] != 0.0f;
+}
+
+void layout_search_release() {
+    for (ID3D11Buffer*& b : g_ls.staging) release(b);
+    if (g_ls.cur) HeapFree(GetProcessHeap(), 0, g_ls.cur);
+    if (g_ls.prev) HeapFree(GetProcessHeap(), 0, g_ls.prev);
+    const bool gave_up = g_ls.gave_up;
+    g_ls = {};
+    g_ls.gave_up = gave_up;
+}
+
+// At a TAA pass: true once the view buffer's rows are known. Until then the first pass of each frame
+// copies the buffer for the search and the game's TAA draws; nothing waits for the GPU.
+bool layout_ready(ID3D11DeviceContext* ctx, ID3D11Buffer* view, UINT tw, UINT th) {
+    if (g_layout_found) return true;
+    if (g_ls.gave_up || ctx != g_imm) return false;
+    if (!g_ls.bytes) {
+        D3D11_BUFFER_DESC vd;
+        view->GetDesc(&vd);
+        ID3D11Device* dev = nullptr;
+        ctx->GetDevice(&dev);
+        D3D11_BUFFER_DESC sd = {};
+        sd.ByteWidth = vd.ByteWidth;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        bool ok = dev && vd.ByteWidth >= 16 * 16;
+        for (ID3D11Buffer*& b : g_ls.staging) ok = ok && SUCCEEDED(dev->CreateBuffer(&sd, nullptr, &b));
+        release(dev);
+        g_ls.cur = ok ? static_cast<float(*)[4]>(HeapAlloc(GetProcessHeap(), 0, vd.ByteWidth)) : nullptr;
+        g_ls.prev = ok ? static_cast<float(*)[4]>(HeapAlloc(GetProcessHeap(), 0, vd.ByteWidth)) : nullptr;
+        if (!g_ls.cur || !g_ls.prev) {
+            layout_search_release();
+            g_ls.gave_up = true;
+            logf("upscaler: no buffers to find the view buffer's rows; the game's TAA stays");
+            return false;
+        }
+        g_ls.bytes = vd.ByteWidth;
+    }
+    // Readbacks in the order they were copied, while the GPU has them ready.
+    for (int k = 0; k < kLayoutSlots; ++k) {
+        int oldest = -1;
+        for (int i = 0; i < kLayoutSlots; ++i)
+            if (g_ls.frame[i] && (oldest < 0 || g_ls.frame[i] < g_ls.frame[oldest])) oldest = i;
+        if (oldest < 0) break;
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (ctx->Map(g_ls.staging[oldest], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK) break;
+        memcpy(g_ls.cur, m.pData, g_ls.bytes);
+        ctx->Unmap(g_ls.staging[oldest], 0);
+        const uint64_t f = g_ls.frame[oldest];
+        const UINT ftw = g_ls.tw[oldest], fth = g_ls.th[oldest];
+        g_ls.frame[oldest] = 0;
+        ++g_ls.reads;
+        ViewLayout l;
+        if (g_ls.prev_frame && g_ls.prev_frame + 1 == f && g_ls.prev_tw == ftw && g_ls.prev_th == fth &&
+            find_view_layout(g_ls.cur, g_ls.prev, static_cast<int>(g_ls.bytes / 16), ftw, fth, &l)) {
+            g_layout = l;
+            g_layout_found = true;
+            logf("upscaler: view buffer rows found after %d frames: ClipToPrevClip %d, jitter %d, view rect %d, "
+                 "size %d, camera cut %d%s", g_ls.reads, l.clip_to_prev, l.jitter, l.rect_min, l.view_size, l.cut,
+                 l.cut < 0 ? " (not known: no history reset at cuts)" : "");
+            layout_search_release();
+            return false;  // the view buffer's rows are copied at Unmap from the next frame
+        }
+        float(*t)[4] = g_ls.prev;
+        g_ls.prev = g_ls.cur, g_ls.cur = t;
+        g_ls.prev_frame = f, g_ls.prev_tw = ftw, g_ls.prev_th = fth;
+    }
+    if (g_ls.reads >= kLayoutReads) {
+        logf("upscaler: the view buffer's rows were not found in %d frames (an Unreal version not known); the "
+             "game's TAA stays", g_ls.reads);
+        layout_search_release();
+        g_ls.gave_up = true;
+        return false;
+    }
+    // This frame's buffer, once per frame, into a free slot (a full ring skips the frame).
+    bool copied = false;
+    for (uint64_t f : g_ls.frame) copied = copied || f == g_frame + 1;
+    if (!copied && !g_ls.frame[g_ls.next]) {
+        ctx->CopyResource(g_ls.staging[g_ls.next], view);
+        g_ls.frame[g_ls.next] = g_frame + 1;
+        g_ls.tw[g_ls.next] = tw, g_ls.th[g_ls.next] = th;
+        g_ls.next = (g_ls.next + 1) % kLayoutSlots;
+    }
+    return false;
+}
+
+constexpr const char* kWhyRows = "view rows";  // left to the game while the rows are searched for
+
 // At the TAA draw: the upscaler writes the pass's output instead. False
 // leaves the draw to the game (inputs not as expected, no jitter this frame,
 // DLSS unavailable).
@@ -879,20 +998,26 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
         logf("upscaler: the TAA pass's inputs are not the expected ones; the game's TAA stays");
     }
     const bool shape_ok = ok;
+    const bool layout_ok = shape_ok && layout_ready(ctx, view, td.Width, td.Height);
+    ok = ok && layout_ok;
     if (ok && !g_view_bytes) {
         D3D11_BUFFER_DESC bd;
         view->GetDesc(&bd);
-        if (bd.ByteWidth >= (kRowLast + 1) * 16) g_view_bytes = bd.ByteWidth;  // the rows copied must lie inside it
+        const int n = static_cast<int>(bd.ByteWidth / 16);
+        if (n >= g_layout.view_size + 2) {  // the rows copied must lie inside it
+            g_view_rows = n - g_layout.clip_to_prev < kRows ? n - g_layout.clip_to_prev : kRows;
+            g_view_bytes = bd.ByteWidth;
+        }
     }
     const ViewWrite* vb = ok ? view_of(view) : nullptr;
     if (ok && !vb) ++g_up.no_jitter;
     ok = ok && vb;
-    const char* why = !ok ? (shape_ok ? "jitter" : "inputs") : nullptr;
+    const char* why = !ok ? (!shape_ok ? "inputs" : !layout_ok ? kWhyRows : "jitter") : nullptr;
     ID3D11Device* dev = nullptr;
     if (ok) ctx->GetDevice(&dev);
     ok = ok && dev && upscale_pipeline(dev) && upscale_targets(dev, td.Width, td.Height, td.Format);
     if (!ok && !why) why = "pipeline";
-    const float* vs = vb ? vb->rows[kRowViewSize - kRowFirst] : nullptr;
+    const float* vs = vb ? vb->rows[g_layout.view_size - g_layout.clip_to_prev] : nullptr;
     const UINT rw = vs ? static_cast<UINT>(vs[0]) : 0, rh = vs ? static_cast<UINT>(vs[1]) : 0;
     // Render size below the swap chain's: DLSS writes the output size, the post chain follows (upscale_tone).
     const bool up = ok && g_up.up_ok && rw && rh && g_out_w > rw && g_out_h > rh && rw <= td.Width &&
@@ -922,12 +1047,12 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
         ID3D11ShaderResourceView* no_srv[2] = {};
         ctx->CSSetUnorderedAccessViews(0, 1, &no_uav, nullptr);
         ctx->CSSetShaderResources(0, 2, no_srv);
-        const float* j = vb->rows[kRowJitter - kRowFirst];
+        const float* j = vb->rows[g_layout.jitter - g_layout.clip_to_prev];
         ngx::Inputs in_ngx = {color, depth, g_up.motion, up ? static_cast<ID3D11Resource*>(g_up.full) : g_up.out,
                               rw, rh,
                               j[0] * static_cast<float>(rw) * 0.5f, j[1] * static_cast<float>(rh) * -0.5f,
                               // history reset after a frame of the game's own TAA, and at camera cuts
-                              g_up.dirty || vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f,
+                              g_up.dirty || camera_cut(vb),
                               srv[1]};
         // Once: how the game's jitter covers a pixel (upscalers want it uniform over [-0.5, 0.5]^2;
         // uniform puts 75% of the samples outside the centre half and a mean |offset| of 0.25).
@@ -953,7 +1078,7 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
                                   : up12::evaluate(ctx, in_ngx);
         gpu_mark(ctx, kMarkUpDone);
         if (!ok) why = "evaluate";
-        if (ok && vb->rows[kRowCameraCut - kRowFirst][1] != 0.0f) ++g_up.cuts;
+        if (ok && camera_cut(vb)) ++g_up.cuts;
         // Sharpening, the same for every upscaler: what the later passes read in place of its image.
         ID3D11ShaderResourceView* sharp = !ok ? nullptr
                                           : up ? sharpen(ctx, dev, g_up.full_srv, ow, oh, g_up.full_w, g_up.full_h)
@@ -985,7 +1110,7 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
     }
     // A TAA pass with other inputs is another pass: our history stays valid across it.
     if (ok || shape_ok) g_up.dirty = !ok;
-    if (why && g_up.why_logged < 20) {
+    if (why && why != kWhyRows && g_up.why_logged < 20) {  // the frames of the row search not counted
         ++g_up.why_logged;
         logf("upscaler: frame %llu left to the game (%s; view %ux%u; depth %u %ux%u, colour %u %ux%u, velocity %u %ux%u, target %u %ux%u, cb1 %s)",
              static_cast<unsigned long long>(g_frame), why, rw, rh, dd.Format, dd.Width, dd.Height, cd.Format, cd.Width,
@@ -1066,7 +1191,7 @@ bool tone_begin(ID3D11DeviceContext* ctx) {
         cd.ByteWidth = vd.ByteWidth;
         cd.Usage = D3D11_USAGE_DEFAULT;
         cd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        ok = vd.ByteWidth >= (kRowViewSize + 1) * 16 && SUCCEEDED(dev->CreateBuffer(&cd, nullptr, &g_up.view_copy));
+        ok = vd.ByteWidth >= static_cast<UINT>(g_layout.view_size + 1) * 16 && SUCCEEDED(dev->CreateBuffer(&cd, nullptr, &g_up.view_copy));
     }
     ID3D11DeviceContext1* ctx1 = nullptr;
     if (ok) ok = SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&ctx1)));
@@ -1104,7 +1229,7 @@ bool tone_begin(ID3D11DeviceContext* ctx) {
         ctx->CopyResource(g_up.view_copy, view);
         alignas(16) const float rows[8] = {0, 0, 0, 0, fw, fh, 1.0f / fw, 1.0f / fh};
         ctx->UpdateSubresource(g_up.view_rows, 0, nullptr, rows, 0, 0);
-        ctx->CopySubresourceRegion(g_up.view_copy, 0, (kRowViewSize - 1) * 16, 0, 0, g_up.view_rows, 0, nullptr);
+        ctx->CopySubresourceRegion(g_up.view_copy, 0, g_layout.rect_min * 16, 0, 0, g_up.view_rows, 0, nullptr);
         if (g_up.rect_w != g_up.full_w || g_up.rect_h != g_up.full_h) {
             alignas(16) const float r[16] = {fw, fh, 0, 0, fw, fh, 0, 0, 1.0f / fw, 1.0f / fh, 1.0f / fw, 1.0f / fh,
                                              0, 0, 0, 0};
@@ -1485,7 +1610,7 @@ void STDMETHODCALLTYPE hk_Unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT 
                 g_view_next = (g_view_next + 1) % kViewWrites;
                 v.buf = r;
                 v.written = g_frame + 1;
-                memcpy(v.rows, static_cast<const char*>(p.data) + kRowFirst * 16, sizeof v.rows);
+                memcpy(v.rows, static_cast<const char*>(p.data) + g_layout.clip_to_prev * 16, g_view_rows * 16);
                 p = {};
                 break;
             }
@@ -1562,6 +1687,7 @@ ID3D11DeviceContext* chain_context(IDXGISwapChain* chain) {
 
 // Hooks ctx; a context of an earlier device (gone or not) is dropped.
 bool setup(ID3D11DeviceContext* ctx) {
+    layout_search_release();  // its staging buffers belong to the earlier device
     upscale_release();
     if (g_staging) {
         g_staging->Release();
@@ -1680,7 +1806,7 @@ void taa_present(IDXGISwapChain* chain) {
         }
     }
     g_on = config().upscaler;
-    if (config().upscaler && !g_up.tried) {
+    if (config().upscaler && !g_up.tried && g_layout_found) {  // its shader needs the view buffer rows
         // The shader compile and the DLSS start (hundreds of ms) at a Present, not in a TAA draw.
         ID3D11Device* dev = nullptr;
         ctx->GetDevice(&dev);

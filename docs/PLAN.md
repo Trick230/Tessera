@@ -389,8 +389,8 @@ reach the screen on the 12.5 ms cadence. Causes of the rest:
    `gpu_pass_profile` to see how much of the saturated GPU frame is the layer's own work and DXVK's real
    GPU time; a streaming pool for 4-6 GB budgets (today the game keeps its own, 4000 MB during loads).
 2. Upscalers: play the sharpening and FSR 4 (an RDNA4 card or a player's INT8 DLL); the last missed
-   full-size frames (~1 in 600-1000); a second Unreal 4 game, to learn the view buffer rows (jitter, view
-   size, camera cut) per engine version instead of assuming 4.18's; native Vulkan games need a game and a
+   full-size frames (~1 in 600-1000); a second Unreal 4 game, to see the view buffer rows found from the
+   buffer (built 2026-12-10, `view_layout.h`) at work away from 4.18 and learn its camera cut row; native Vulkan games need a game and a
    TAA rule per engine.
 3. Shaders, towards a first session without compilation stutter: measure how many D3D12 and Vulkan
    pipelines the pregame build hits (**Play and verify cache**), per vendor, and which inferred state

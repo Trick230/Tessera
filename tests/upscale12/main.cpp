@@ -6,6 +6,7 @@
 //   inplace: the output is the bridge's own texture, as the layer reads it, with no copy;
 //   dxvk: the Vulkan backends through Tessera's Vulkan layer, run beside DXVK's d3d11.dll by build.ps1)
 //   upscale12_test.exe rcas: the sharpening after the upscalers (rcas.h) on a synthetic image
+//   upscale12_test.exe layout: the Unreal 4 view buffer rows (view_layout.h) found in synthetic frames
 // Exit 0: the output is the input's size x1.5 and its mean colour matches the
 // input's; 2: the backend is not available here (skipped); 1: failure.
 #include <windows.h>
@@ -22,6 +23,7 @@
 #include "upscale_vk.h"
 #include "ngx.h"
 #include "rcas.h"
+#include "view_layout.h"
 
 #include <d3dcompiler.h>
 
@@ -173,10 +175,71 @@ int rcas_test() {
     printf("%s Q3 sharpening (RCAS)\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }
+
+// `layout`: the view buffer rows (view_layout.h) found in two synthetic frames of an Unreal 4 view
+// buffer: at the 4.18 rows (with the camera cut row where it holds a flag), shifted by 8 rows (no cut row), and not found
+// where the jitter's zw is not the last frame's xy, where the jitter stands still, or where an earlier
+// size pair has no jitter before it (it must not be taken).
+int layout_test() {
+    constexpr int kN = 240;
+    constexpr unsigned kTw = 1920, kTh = 1080;
+    static float a[kN][4], b[kN][4];
+    const auto fill = [](float (*f)[4], int size_row, float jx, float jy, float px, float py, bool decoy, float cut) {
+        for (int i = 0; i < kN; ++i)
+            for (int c = 0; c < 4; ++c) f[i][c] = 1000.0f + static_cast<float>(i * 4 + c) * 0.37f;  // no pattern
+        for (int i = 0; i < 4; ++i)
+            for (int c = 0; c < 4; ++c) f[size_row - 8 + i][c] = i == c ? 1.0f : 0.0f;  // ClipToPrevClip
+        const float w = 1288, h = 724;
+        const float jit[4] = {jx / w, jy / h, px / w, py / h};
+        memcpy(f[size_row - 4], jit, sizeof jit);
+        const float rect[4] = {0, 0, 0, 0}, size[4] = {w, h, 1 / w, 1 / h};
+        const float buf[4] = {kTw, kTh, 1.0f / kTw, 1.0f / kTh};
+        memcpy(f[size_row - 1], rect, sizeof rect);
+        memcpy(f[size_row], size, sizeof size);
+        memcpy(f[size_row + 1], buf, sizeof buf);
+        f[size_row + 18][1] = cut;  // 4.18: the camera cut flag
+        if (decoy) {  // a size and buffer pair with no jitter before it
+            memcpy(f[40], rect, sizeof rect);
+            memcpy(f[41], size, sizeof size);
+            memcpy(f[42], buf, sizeof buf);
+        }
+    };
+    struct Case {
+        const char* name;
+        int row;
+        float pzw;  // offset added to the second frame's zw (0: Unreal's last-frame jitter)
+        bool still, decoy;
+        float cut_value;  // what the 4.18 camera cut row holds
+        int want;   // expected view size row, -1 none
+        int cut;
+    } cases[] = {
+        {"4.18 rows", 122, 0, false, false, 0, 122, 140},
+        {"4.18 rows, no flag in the cut row", 122, 0, false, false, 7.5f, 122, -1},
+        {"shifted 8 rows", 130, 0, false, true, 0, 130, -1},
+        {"zw not the last jitter", 130, 0.25f, false, false, 0, -1, -1},
+        {"jitter standing still", 130, 0, true, false, 0, -1, -1},
+        {"4.18 rows, zw unused", 122, 0.25f, false, false, 0, 122, 140},
+    };
+    int bad = 0;
+    for (const Case& c : cases) {
+        fill(b, c.row, 0.25f, -0.125f, -0.375f, 0.0625f, c.decoy, c.cut_value);  // the earlier frame
+        const float jx = c.still ? 0.25f : -0.3125f, jy = c.still ? -0.125f : 0.4375f;
+        fill(a, c.row, jx, jy, 0.25f + c.pzw, -0.125f, c.decoy, c.cut_value);
+        tessera::ViewLayout l = {};
+        const int got = tessera::find_view_layout(a, b, kN, kTw, kTh, &l) ? l.view_size : -1;
+        const bool ok = got == c.want && (got < 0 || (l.clip_to_prev == got - 8 && l.jitter == got - 4 &&
+                                                       l.rect_min == got - 1 && l.cut == c.cut));
+        printf("layout %s: %s (view size row %d, cut %d)\n", c.name, ok ? "ok" : "WRONG", got, got < 0 ? -1 : l.cut);
+        bad += !ok;
+    }
+    printf("%s layout: %d of %d cases wrong\n", bad ? "FAIL" : "PASS", bad, static_cast<int>(sizeof cases / sizeof *cases));
+    return bad ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "rcas") == 0) return rcas_test();
+    if (argc > 1 && strcmp(argv[1], "layout") == 0) return layout_test();
     const int backend = argc > 1 ? atoi(argv[1]) : 2;
     const bool inplace = argc > 2 && strcmp(argv[2], "inplace") == 0;
     const bool dxvk = argc > 2 && strcmp(argv[2], "dxvk") == 0;
