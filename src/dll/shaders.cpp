@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstring>
 
+#include "config.h"
 #include "log.h"
 #include "mip_feedback.h"
 #include "module.h"
@@ -186,6 +187,9 @@ HRESULT STDMETHODCALLTYPE hk_create(ID3D11Device* self, const void* code, SIZE_T
         const TesseraRecord record = after_create(Stage, code, n, t0, ret);
         if constexpr (Stage == TESSERA_STAGE_VS) {
             if (out && *out) taa_on_shader(*out, record.bytes);
+        }
+        if constexpr (Stage == TESSERA_STAGE_CS) {
+            if (out && *out && config().taa_find) taa_on_shader(*out, record.bytes);  // Q5: a TAA pass may be a dispatch
         }
         if constexpr (Stage == TESSERA_STAGE_PS) {
             if (out && *out) taa_on_shader(*out, record.bytes);

@@ -7,6 +7,7 @@
 //   dxvk: the Vulkan backends through Tessera's Vulkan layer, run beside DXVK's d3d11.dll by build.ps1)
 //   upscale12_test.exe rcas: the sharpening after the upscalers (rcas.h) on a synthetic image
 //   upscale12_test.exe layout: the Unreal 4 view buffer rows (view_layout.h) found in synthetic frames
+//   upscale12_test.exe find: any engine's TAA pass by its history loop (taa_find.h) in synthetic frames
 // Exit 0: the output is the input's size x1.5 and its mean colour matches the
 // input's; 2: the backend is not available here (skipped); 1: failure.
 #include <windows.h>
@@ -24,6 +25,7 @@
 #include "ngx.h"
 #include "rcas.h"
 #include "view_layout.h"
+#include "taa_find.h"
 
 #include <d3dcompiler.h>
 
@@ -235,11 +237,68 @@ int layout_test() {
     printf("%s layout: %d of %d cases wrong\n", bad ? "FAIL" : "PASS", bad, static_cast<int>(sizeof cases / sizeof *cases));
     return bad ? 1 : 0;
 }
+
+// `find`: the history loop (taa_find.h) over 4 synthetic frames: a TAA pass with ping-pong history
+// (as Unity's), one whose history is a copy of its output made at its end, one whose copy is made early
+// in the next frame, all after 3000 scene draws, and passes that must not be taken: a pooled
+// target written before it is read in the same frame, and a texture read by another shader than the
+// one that wrote it the frame before.
+int find_test() {
+    static tessera::TaaFinder f;
+    int tex[16];
+    const auto t = [&](int i) { return tessera::FindTex{&tex[i], 1920, 1080, 10}; };
+    enum { kColour, kDepth, kVelocity, kHistA, kHistB, kOut, kOut2, kHist2, kPool, kOther, kOut3, kHist3 };
+    const auto pass = [&](uint64_t shader, std::initializer_list<int> outs, std::initializer_list<int> ins) {
+        tessera::FindPass p = {};
+        p.shader = shader;
+        for (int o : outs) p.out[p.nout++] = t(o);
+        uint8_t slot = 0;
+        for (int i : ins) p.in_slot[p.nin] = slot++, p.in[p.nin++] = t(i);
+        f.on_pass(p);
+    };
+    f.reset_frames();
+    for (int frame = 0; frame < 4; ++frame) {
+        f.begin_frame();
+        const int cur = frame % 2 ? kHistB : kHistA, prev = frame % 2 ? kHistA : kHistB;
+        f.on_copy(&tex[kHist3], &tex[kOut3]);  // last frame's output copied as the history first
+        pass(0xCC, {kColour}, {kOther});  // reads, before 0x70 writes it, the texture 0x70 wrote last frame
+        for (int d = 0; d < 3000; ++d) pass(0x60, {kColour, kVelocity, kDepth}, {});  // scene, many draws
+        pass(0x70, {kPool}, {});                                   // pooled target written first ...
+        pass(0x70, {kOther}, {kPool});                             // ... then read: same frame
+        pass(0xAA, {kOut, cur}, {kColour, prev, kDepth, kVelocity});  // TAA, ping-pong
+        pass(0xBB, {kOut2}, {kColour, kHist2});                    // TAA whose history is a copy
+        f.on_copy(&tex[kHist2], &tex[kOut2]);
+        pass(0xDD, {kOut3}, {kColour, kHist3});                    // TAA reading the early copy
+    }
+    int bad = 0;
+    const auto expect = [&](uint64_t shader, int hits, int slot) {
+        for (int i = 0; i < f.count(); ++i)
+            if (f.candidate(i).shader == shader) {
+                const bool ok = f.candidate(i).hits == hits && f.candidate(i).history_slot == slot;
+                printf("find %llx: %s (%d frames, history t%d)\n", static_cast<unsigned long long>(shader),
+                       ok ? "ok" : "WRONG", f.candidate(i).hits, f.candidate(i).history_slot);
+                bad += !ok;
+                return;
+            }
+        printf("find %llx: %s\n", static_cast<unsigned long long>(shader), hits ? "WRONG (not found)" : "ok (not taken)");
+        bad += hits != 0;
+    };
+    expect(0xAA, 3, 1);
+    expect(0xBB, 3, 1);
+    expect(0xDD, 3, 1);
+    expect(0x70, 0, 0);
+    expect(0xCC, 0, 0);
+    expect(0x60, 0, 0);
+    bad += f.count() != 3;
+    printf("%s find: %d candidates (3 expected), %d wrong\n", bad ? "FAIL" : "PASS", f.count(), bad);
+    return bad ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "rcas") == 0) return rcas_test();
     if (argc > 1 && strcmp(argv[1], "layout") == 0) return layout_test();
+    if (argc > 1 && strcmp(argv[1], "find") == 0) return find_test();
     const int backend = argc > 1 ? atoi(argv[1]) : 2;
     const bool inplace = argc > 2 && strcmp(argv[2], "inplace") == 0;
     const bool dxvk = argc > 2 && strcmp(argv[2], "dxvk") == 0;

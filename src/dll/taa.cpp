@@ -23,6 +23,7 @@
 #include "upscale12.h"
 #include "rcas.h"
 #include "view_layout.h"
+#include "taa_find.h"
 #include "upscale_vk.h"
 #include "vtable.h"
 
@@ -752,6 +753,130 @@ bool tex_desc(ID3D11View* v, D3D11_TEXTURE2D_DESC* d, ID3D11Resource** r) {
     return true;
 }
 
+// ---- Q5 step 1 (taa_find=1): any engine's TAA pass, found by its history loop (taa_find.h) ----
+// Windows of kFindFrames consecutive frames every kFindEvery, from frame kFindStart, kFindWindows of
+// them; in those frames every pass of the immediate context that writes a large texture is described
+// (its shader, outputs, inputs and constant buffer sizes) and copies between 2D textures are followed:
+// those frames take longer (a COM call per bound view), a hitch every few seconds while windows last.
+// Other frames cost what the TAA hooks cost (a shader lookup per draw; in a game without TAA hashes
+// they are on only for this).
+constexpr uint64_t kFindStart = 600, kFindEvery = 300, kFindFrames = 4, kFindWindows = 20;
+TaaFinder g_find;
+bool g_find_frame = false;  // this frame is in a window
+bool g_in_layer = false;    // inside a draw's own work: Tessera's dispatches and copies are not the game's
+
+// A copy between 2D textures, for the finder.
+void find_copy(ID3D11Resource* dst, ID3D11Resource* src) {
+    D3D11_RESOURCE_DIMENSION a = D3D11_RESOURCE_DIMENSION_UNKNOWN, b = a;
+    if (dst) dst->GetType(&a);
+    if (src) src->GetType(&b);
+    if (a == D3D11_RESOURCE_DIMENSION_TEXTURE2D && b == D3D11_RESOURCE_DIMENSION_TEXTURE2D) g_find.on_copy(dst, src);
+}
+int g_find_logged = -1;     // candidates logged at the last window's end
+
+// A view's texture as the finder sees it; false for anything but a large 2D texture (a quarter of the
+// swap chain's width at least, 64 rows): the passes that matter run at the screen's size or a scale of it.
+bool find_tex(ID3D11View* v, FindTex* t) {
+    if (!v) return false;
+    D3D11_TEXTURE2D_DESC d;
+    ID3D11Resource* r = nullptr;
+    const bool ok = tex_desc(v, &d, &r) && d.Width * 4 >= g_out_w && d.Height >= 64;
+    if (ok) *t = {r, d.Width, d.Height, static_cast<uint32_t>(d.Format)};
+    if (r) r->Release();  // the address is only compared
+    return ok;
+}
+
+template <class V>
+void find_release(V** v, int n) {
+    for (int i = 0; i < n; ++i)
+        if (v[i]) v[i]->Release();
+}
+
+void find_inputs(FindPass& p, ID3D11ShaderResourceView** srv, ID3D11Buffer** cb) {
+    for (UINT i = 0; i < 16 && p.nin < 16; ++i)
+        if (find_tex(srv[i], &p.in[p.nin])) p.in_slot[p.nin++] = static_cast<uint8_t>(i);
+    p.ncb = 14;
+    for (int i = 0; i < 14; ++i) {
+        D3D11_BUFFER_DESC bd = {};
+        if (cb[i]) cb[i]->GetDesc(&bd);
+        p.cb_bytes[i] = bd.ByteWidth;
+    }
+    find_release(srv, 16);
+    find_release(cb, 14);
+}
+
+void find_draw(ID3D11DeviceContext* ctx) {
+    FindPass p = {};
+    // Render targets and the pixel shader's UAVs (a resolve may write either).
+    ID3D11RenderTargetView* rtv[8] = {};
+    ID3D11UnorderedAccessView* uav[8] = {};
+    ctx->OMGetRenderTargetsAndUnorderedAccessViews(8, rtv, nullptr, 0, 8, uav);
+    for (int i = 0; i < 8; ++i)
+        if (find_tex(rtv[i], &p.out[p.nout])) ++p.nout;
+    for (int i = 0; i < 8 && p.nout < 8; ++i)
+        if (find_tex(uav[i], &p.out[p.nout])) ++p.nout;
+    find_release(rtv, 8);
+    find_release(uav, 8);
+    if (!p.nout) return;
+    const uint64_t h = ps_hash(g_bound_ps);
+    p.shader = h ? h : g_bound_ps;
+    ID3D11ShaderResourceView* srv[16] = {};
+    ID3D11Buffer* cb[14] = {};
+    ctx->PSGetShaderResources(0, 16, srv);
+    ctx->PSGetConstantBuffers(0, 14, cb);
+    find_inputs(p, srv, cb);
+    g_find.on_pass(p);
+}
+
+void find_dispatch(ID3D11DeviceContext* ctx) {
+    FindPass p = {};
+    p.compute = true;
+    ID3D11UnorderedAccessView* uav[8] = {};
+    ctx->CSGetUnorderedAccessViews(0, 8, uav);
+    for (int i = 0; i < 8; ++i)
+        if (find_tex(uav[i], &p.out[p.nout])) ++p.nout;
+    find_release(uav, 8);
+    if (!p.nout) return;
+    ID3D11ComputeShader* cs = nullptr;
+    ctx->CSGetShader(&cs, nullptr, nullptr);
+    const uint64_t h = ps_hash(reinterpret_cast<uintptr_t>(cs));
+    p.shader = h ? h : reinterpret_cast<uintptr_t>(cs);
+    if (cs) cs->Release();
+    ID3D11ShaderResourceView* srv[16] = {};
+    ID3D11Buffer* cb[14] = {};
+    ctx->CSGetShaderResources(0, 16, srv);
+    ctx->CSGetConstantBuffers(0, 14, cb);
+    find_inputs(p, srv, cb);
+    g_find.on_pass(p);
+}
+
+// At a window's end: the candidates, when there are new ones or at the first and last window.
+void find_log(uint64_t window) {
+    const int n = g_find.count();
+    if (n == g_find_logged && window != 0 && window + 1 != kFindWindows) return;
+    g_find_logged = n;
+    logf("taa find: window %llu of %llu: %d shader(s) read their own last-frame output%s",
+         static_cast<unsigned long long>(window + 1), static_cast<unsigned long long>(kFindWindows), n,
+         n ? "" : " (no TAA pass found yet)");
+    for (int i = 0; i < n; ++i) {
+        const FindCandidate& c = g_find.candidate(i);
+        char ins[640] = {}, cbs[160] = {};
+        int k = 0;
+        for (int j = 0; j < c.pass.nin && k < 600; ++j) {
+            const FindTex& t = c.pass.in[j];
+            k += snprintf(ins + k, sizeof ins - k, " t%u %ux%u f%u%s", c.pass.in_slot[j], t.w, t.h, t.fmt,
+                          c.pass.in_slot[j] == c.history_slot ? " (history)" : "");
+        }
+        k = 0;
+        for (int j = 0; j < c.pass.ncb && k < 140; ++j)
+            if (c.pass.cb_bytes[j]) k += snprintf(cbs + k, sizeof cbs - k, " b%d %u", j, c.pass.cb_bytes[j]);
+        const FindTex& o = c.pass.out[0];
+        logf("taa find:   %s %016llx in %d frame(s): writes %d target(s), first %ux%u f%u; reads%s; constants%s",
+             c.compute ? "cs" : "ps", static_cast<unsigned long long>(c.shader), c.hits, c.pass.nout, o.w, o.h, o.fmt,
+             ins, cbs[0] ? cbs : " none");
+    }
+}
+
 // GPU time of the upscaling path's own work: timestamps around it, read back
 // a few frames later without waiting (a result not ready by then is dropped),
 // averaged in the 600-frame log line. Measures what the replacement costs.
@@ -1425,6 +1550,11 @@ bool on_draw(ID3D11DeviceContext* ctx);
 
 template <class F>
 void run_draw(ID3D11DeviceContext* c, F&& draw) {
+    // The layer's own dispatches and copies around the game's draw are not the game's (taa_find).
+    struct InLayer {
+        InLayer() { g_in_layer = true; }
+        ~InLayer() { g_in_layer = false; }
+    } in_layer;
     if (on_draw(c)) return;
     const DrawAction a = on_draw_action(c);
     const bool wrapped = a == DrawAction::kDevicemap && devicemap_begin(c);
@@ -1444,6 +1574,7 @@ bool on_draw(ID3D11DeviceContext* ctx) {
         return false;
     }
     ++g_draw_index;
+    if (g_find_frame) find_draw(ctx);
     const uint64_t h = ps_hash(g_bound_ps);
     if (h && is_taa(h)) {
         ++g_taa_draws;
@@ -1495,6 +1626,18 @@ VtHook g_h_draw_ind = {kDrawIndirect, reinterpret_cast<void*>(&hk_DrawIndirect),
 VtHook g_h_map = {kMap, reinterpret_cast<void*>(&hk_Map), 0, {}, {}, nullptr, nullptr, false};
 VtHook g_h_unmap = {kUnmap, reinterpret_cast<void*>(&hk_Unmap), 0, {}, {}, nullptr, nullptr, false};
 VtHook g_h_update = {kUpdateSubresource, reinterpret_cast<void*>(&hk_Update), 0, {}, {}, nullptr, nullptr, false};
+
+// Q5 step 1 only (taa_find=1): dispatches and copies, for the history loop.
+void STDMETHODCALLTYPE hk_Dispatch(ID3D11DeviceContext*, UINT, UINT, UINT);
+void STDMETHODCALLTYPE hk_DispatchIndirect(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
+void STDMETHODCALLTYPE hk_CopyRegion(ID3D11DeviceContext*, ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*,
+                                     UINT, const D3D11_BOX*);
+void STDMETHODCALLTYPE hk_Copy(ID3D11DeviceContext*, ID3D11Resource*, ID3D11Resource*);
+VtHook g_h_dispatch = {41, reinterpret_cast<void*>(&hk_Dispatch), 0, {}, {}, nullptr, nullptr, false};
+VtHook g_h_dispatch_ind = {42, reinterpret_cast<void*>(&hk_DispatchIndirect), 0, {}, {}, nullptr, nullptr, false};
+VtHook g_h_copy_region = {46, reinterpret_cast<void*>(&hk_CopyRegion), 0, {}, {}, nullptr, nullptr, false};
+VtHook g_h_copy = {47, reinterpret_cast<void*>(&hk_Copy), 0, {}, {}, nullptr, nullptr, false};
+VtHook* const kFindHooks[] = {&g_h_dispatch, &g_h_dispatch_ind, &g_h_copy_region, &g_h_copy};
 
 int g_ps_sets = 0, g_repatches = 0;  // per frame: PSSetShader calls, draw hooks put back there
 bool g_repatch_failed = false;       // this frame: another hook holds the slots, stop trying
@@ -1617,6 +1760,23 @@ void STDMETHODCALLTYPE hk_Unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT 
     orig<decltype(&hk_Unmap)>(g_h_unmap, c)(c, r, sub);
     if (g_active && c == g_imm) repatch_draws(c, kUnmap);
 }
+void STDMETHODCALLTYPE hk_Dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z) {
+    if (g_find_frame && g_active && c == g_imm && !g_in_layer) find_dispatch(c);
+    orig<decltype(&hk_Dispatch)>(g_h_dispatch, c)(c, x, y, z);
+}
+void STDMETHODCALLTYPE hk_DispatchIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) {
+    if (g_find_frame && g_active && c == g_imm && !g_in_layer) find_dispatch(c);
+    orig<decltype(&hk_DispatchIndirect)>(g_h_dispatch_ind, c)(c, b, o);
+}
+void STDMETHODCALLTYPE hk_CopyRegion(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT ds, UINT x, UINT y, UINT z,
+                                     ID3D11Resource* src, UINT ss, const D3D11_BOX* box) {
+    if (g_find_frame && g_active && c == g_imm && !g_in_layer) find_copy(dst, src);
+    orig<decltype(&hk_CopyRegion)>(g_h_copy_region, c)(c, dst, ds, x, y, z, src, ss, box);
+}
+void STDMETHODCALLTYPE hk_Copy(ID3D11DeviceContext* c, ID3D11Resource* dst, ID3D11Resource* src) {
+    if (g_find_frame && g_active && c == g_imm && !g_in_layer) find_copy(dst, src);
+    orig<decltype(&hk_Copy)>(g_h_copy, c)(c, dst, src);
+}
 void STDMETHODCALLTYPE hk_Update(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, const D3D11_BOX* box,
                                  const void* data, UINT row, UINT depth) {
     // The device mapping pass's constants, kept as the game writes them (whole-buffer updates only).
@@ -1695,6 +1855,9 @@ bool setup(ID3D11DeviceContext* ctx) {
     }
     bool ok = true;
     for (VtHook* h : kHooks) ok = vt_hook(*h, ctx, true) && ok;
+    if (config().taa_find)  // diagnostics: a hook that fails leaves the rest of the layer on
+        for (VtHook* h : kFindHooks)
+            if (!vt_hook(*h, ctx, true)) logf("taa find: slot %d not hooked; dispatches or copies not followed", h->slot);
     g_imm = ctx;
     g_bound_ps = 0;  // the shader bound before the hooks went in is unknown until the next set
     return ok;
@@ -1725,7 +1888,7 @@ void parse_hashes() {
 void taa_on_shader(const void* ps, uint64_t hash) {
     // With the TAA hashes known (an Unreal game the app scanned), shaders are remembered even with the
     // upscaler off, so it can be turned on while the game runs.
-    if (!(config().taa_probe || config().upscaler || config().taa_ps[0]) || !ps) return;
+    if (!(config().taa_probe || config().taa_find || config().upscaler || config().taa_ps[0]) || !ps) return;
     static std::atomic<PsEntry*> s_table{nullptr};
     PsEntry* t = s_table.load(std::memory_order_acquire);
     if (!t) {
@@ -1752,7 +1915,7 @@ void taa_on_shader(const void* ps, uint64_t hash) {
     g_ps_full.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool taa_wanted() { return config().taa_probe || config().upscaler || g_on || g_up.tried; }
+bool taa_wanted() { return config().taa_probe || config().taa_find || config().upscaler || g_on || g_up.tried; }
 
 bool taa_can_upscale() {
     const Config& c = config();
@@ -1767,10 +1930,14 @@ void taa_present(IDXGISwapChain* chain) {
     ID3D11DeviceContext* const ctx = chain_context(chain);
     if (!g_active) {
         parse_hashes();
-        g_failed = g_ntaa == 0 || !ctx || !setup(ctx);
+        g_failed = (g_ntaa == 0 && !config().taa_find) || !ctx || !setup(ctx);
         g_active = !g_failed;
         logf("taa: %s (%d shader hashes%s%s)", g_active ? "hooks on" : "off, no hashes, device or hooks", g_ntaa,
              config().taa_probe ? ", probe" : "", config().upscaler ? ", upscaler" : "");
+        if (g_active && config().taa_find)
+            logf("taa find: on; %llu windows of %llu frames from frame %llu, every %llu", static_cast<unsigned long long>(kFindWindows),
+                 static_cast<unsigned long long>(kFindFrames), static_cast<unsigned long long>(kFindStart),
+                 static_cast<unsigned long long>(kFindEvery));
         g_presented = g_active;
         return;
     }
@@ -1780,7 +1947,7 @@ void taa_present(IDXGISwapChain* chain) {
         logf("taa probe: presents from another device, hooking its context");
         setup(ctx);
     }
-    if (config().upscaler) {
+    if (config().upscaler || config().taa_find) {
         DXGI_SWAP_CHAIN_DESC sd;
         if (SUCCEEDED(chain->GetDesc(&sd))) g_out_w = sd.BufferDesc.Width, g_out_h = sd.BufferDesc.Height;
     }
@@ -1871,6 +2038,16 @@ void taa_present(IDXGISwapChain* chain) {
     for (PendingMap& p : g_pending) p = {};  // a Map left open past Present is not trusted
     ++g_frame;
     g_capture = false;
+    if (config().taa_find && g_frame >= kFindStart) {
+        const uint64_t d = g_frame - kFindStart;
+        const bool was = g_find_frame;
+        g_find_frame = d / kFindEvery < kFindWindows && d % kFindEvery < kFindFrames;
+        if (g_find_frame) {
+            if (d % kFindEvery == 0) g_find.reset_frames();
+            g_find.begin_frame();
+        }
+        if (was && !g_find_frame) find_log((d - 1) / kFindEvery);
+    }
     if (g_first_taa)
         if (g_frame >= g_first_taa + 300) {
             const uint64_t d = g_frame - g_first_taa - 300;
@@ -1894,8 +2071,12 @@ void taa_after_present() {
         static int s_logged = 0;
         if (s_logged++ < 5) logf("taa probe: immediate context moved to vtable %08x, hooking it", short_ptr(vt));
         for (VtHook* h : kHooks) vt_hook(*h, g_imm, true);
+        if (config().taa_find)
+            for (VtHook* h : kFindHooks) vt_hook(*h, g_imm, true);
         return;
     }
+    if (config().taa_find && g_find_frame)
+        for (VtHook* h : kFindHooks) vt_rehook(*h, g_imm);  // diagnostics: a slot held by another hook stays
     static int s_failed = 0;
     for (VtHook* h : kHooks) {
         if (vt_rehook(*h, g_imm) || s_failed >= 8) continue;
