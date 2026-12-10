@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Sharpening after any upscaler (upscaler_sharpness): RCAS (robust contrast-adaptive sharpening), per
-// channel, on an invertible tone map of the FP16 HDR image as FSR does for HDR. A compute shader for
+// Sharpening after any upscaler (upscaler_sharpness): RCAS (robust contrast-adaptive sharpening), on
+// luminance, on an invertible tone map of the FP16 HDR image as FSR does for HDR. A compute shader for
 // D3D11 (cs_5_0), used by taa.cpp and by the upscaler test.
 //
 // The RCAS filter is translated from FsrRcasF in AMD FidelityFX Super Resolution 1.0 (ffx_fsr1.h):
