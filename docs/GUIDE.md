@@ -154,8 +154,14 @@ uses the same FidelityFX DLLs; the status line says whether an FSR 4 DLL of the 
 What works where: the backends (DLSS, FSR 3.1, FSR 4, XeSS; D3D11 and DXVK), the sharpening, the texture
 LOD bias and the DLSS preset are the same in every game. Finding the TAA pass and its inputs is per engine
 (Unreal Engine 4, from the shader scan and the engine's binding layout) and needs no setting per game. The
-view buffer rows the layer reads (jitter, view size, camera cut) are those of Unreal 4.18, checked in FF7
-Remake only; in a game where the TAA pass's inputs are not the expected ones the layer leaves it to the game.
+view buffer rows the layer reads (ClipToPrevClip, jitter, view rect and size) are found in the game's own
+buffer during the first frames, while the game's TAA still draws: the size of the TAA target right after
+a view size and origin, a jitter under a pixel four rows before that moves each frame and, away from
+Unreal 4.18's rows, carries the last frame's jitter as Unreal writes it. The log names the rows found
+(`upscaler: view buffer rows found ...`); where none fit, the game's TAA stays. The camera cut row is known
+for 4.18 only, and taken only where it holds a flag (elsewhere the history is not reset at cuts). A search
+that finds nothing in 240 frames is not tried again until the game restarts. Played in FF7 Remake (4.18)
+only; in a game where the TAA pass's inputs are not the expected ones the layer leaves it to the game.
 Unreal 5, other engines, D3D12 and native Vulkan games are not covered yet.
 
 **DLSS preset (NVIDIA driver)** writes the game's driver profile (`NGX_DLSS_SR_OVERRIDE` and its render
@@ -637,6 +643,7 @@ Focused scripts (they do not build; run `build.ps1` first):
 |---|---|
 | `tests/run_smoke.ps1` | D3D11, DXGI and Vulkan layers (x64 and x86): hooks, budget, residency, limiter, warm-up |
 | `build\<host>\x64\tests\upscale12\upscale12_test.exe 1` (or `2`, `3`, `4`) | DLSS through NGX on D3D11 (1), FSR 3.1 (2), XeSS (3) or FSR 4 (4; FSR 3.1 where the card and DLLs have none, and it prints which ran) through the D3D12 bridge on this GPU, synthetic 1288x724 to 1920x1080 frames: every frame upscaled, mean colour kept, the last frame brighter so a late upscale fails (under DXVK also every request submitted by the Vulkan layer); exit 2 when the backend or its DLLs are not here. With `dxvk` after the number, the same through the Vulkan layer under DXVK; `build.ps1 -Test` runs it in `build\<host>\upvk-test` with DXVK's DLLs, the layer and a `tessera.ini` |
+| `build\<host>\x64\tests\upscale12\upscale12_test.exe layout` | The Unreal 4 view buffer rows (`src/dll/view_layout.h`) found in two synthetic frames: at the 4.18 rows with the camera cut row, shifted by 8 rows without it, and not found where the jitter stands still, where its zw is not the last frame's xy, or from an earlier size pair with no jitter. Run by `build.ps1 -Test`. |
 | `build\<host>\x64\tests\upscale12\upscale12_test.exe rcas` | The sharpening after the upscalers (`src/dll/rcas.h`) on a synthetic FP16 HDR image, at 1 % and 100 %: a flat area stays as it was, a step (0.2 to 4.0) gains contrast, no pixel goes past its five pixels' range by more than half of it (tone-mapped), lone highlights (2 and 10 over 1) stay below twice their value plus one, a red-blue edge keeps each pixel's colour, 1 % changes less than 100 %, nothing is NaN or infinite. Run by `build.ps1 -Test`. |
 | `tests/run_phase4.ps1` | Prediction, dedup and I/O prefetch |
 | `tests/run_quality.ps1` | Mip feedback and BC7/BC6H recompression (needs `-Quality`) |
