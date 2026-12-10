@@ -290,6 +290,9 @@ struct LayoutSearch {
     UINT tw[kLayoutSlots], th[kLayoutSlots];
     UINT bytes;
     int next, reads;
+    int copies, busy, pairs;  // diagnostics: buffers copied, readbacks not ready yet, frame pairs compared
+    HRESULT last_map;
+    bool rows_logged;
     float (*cur)[4];
     float (*prev)[4];
     uint64_t prev_frame;
@@ -1047,7 +1050,11 @@ bool layout_ready(ID3D11DeviceContext* ctx, ID3D11Buffer* view, UINT tw, UINT th
             if (g_ls.frame[i] && (oldest < 0 || g_ls.frame[i] < g_ls.frame[oldest])) oldest = i;
         if (oldest < 0) break;
         D3D11_MAPPED_SUBRESOURCE m;
-        if (ctx->Map(g_ls.staging[oldest], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK) break;
+        g_ls.last_map = ctx->Map(g_ls.staging[oldest], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (g_ls.last_map != S_OK) {
+            ++g_ls.busy;
+            break;
+        }
         memcpy(g_ls.cur, m.pData, g_ls.bytes);
         ctx->Unmap(g_ls.staging[oldest], 0);
         const uint64_t f = g_ls.frame[oldest];
@@ -1055,6 +1062,15 @@ bool layout_ready(ID3D11DeviceContext* ctx, ID3D11Buffer* view, UINT tw, UINT th
         g_ls.frame[oldest] = 0;
         ++g_ls.reads;
         ViewLayout l;
+        const bool pair = g_ls.prev_frame && g_ls.prev_frame + 1 == f && g_ls.prev_tw == ftw && g_ls.prev_th == fth;
+        g_ls.pairs += pair;
+        if (pair && !g_ls.rows_logged && g_ls.bytes >= 124 * 16) {
+            // Once: the 4.18 rows as read, to see why they do not fit (diagnostics).
+            g_ls.rows_logged = true;
+            for (int r = 117; r <= 123; ++r)
+                logf("upscaler: view row %d: %g %g %g %g (target %ux%u)", r, g_ls.cur[r][0], g_ls.cur[r][1], g_ls.cur[r][2],
+                     g_ls.cur[r][3], ftw, fth);
+        }
         if (g_ls.prev_frame && g_ls.prev_frame + 1 == f && g_ls.prev_tw == ftw && g_ls.prev_th == fth &&
             find_view_layout(g_ls.cur, g_ls.prev, static_cast<int>(g_ls.bytes / 16), ftw, fth, &l)) {
             g_layout = l;
@@ -1081,6 +1097,7 @@ bool layout_ready(ID3D11DeviceContext* ctx, ID3D11Buffer* view, UINT tw, UINT th
     for (uint64_t f : g_ls.frame) copied = copied || f == g_frame + 1;
     if (!copied && !g_ls.frame[g_ls.next]) {
         ctx->CopyResource(g_ls.staging[g_ls.next], view);
+        ++g_ls.copies;
         g_ls.frame[g_ls.next] = g_frame + 1;
         g_ls.tw[g_ls.next] = tw, g_ls.th[g_ls.next] = th;
         g_ls.next = (g_ls.next + 1) % kLayoutSlots;
@@ -2021,6 +2038,10 @@ void taa_present(IDXGISwapChain* chain) {
         logf("upscaler: last 600 frames, %d TAA passes upscaled, %d left to the game (%d without this frame's jitter), %d camera cuts; %d full-size tone mappings, %d device mappings (%d not); shown without them: %d tone, %d device mapping",
              g_up.replaced, g_up.skipped, g_up.no_jitter, g_up.cuts, g_up.tones, g_up.devicemaps, g_up.no_devicemap,
              g_up.miss_tone, g_up.miss_dm);
+        if (!g_layout_found)
+            logf("upscaler: view rows search: %d copies, %d readbacks, %d not ready (last 0x%08lx), %d frame pairs compared%s",
+                 g_ls.copies, g_ls.reads, g_ls.busy, static_cast<unsigned long>(g_ls.last_map), g_ls.pairs,
+                 g_ls.gave_up ? ", given up" : g_ls.bytes ? "" : ", no buffers yet");
         g_up.replaced = g_up.skipped = g_up.no_jitter = g_up.cuts = 0;
         g_up.tones = g_up.devicemaps = g_up.no_devicemap = 0;
         g_up.miss_tone = g_up.miss_dm = 0;

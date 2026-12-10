@@ -156,8 +156,8 @@ What works where: the backends (DLSS, FSR 3.1, FSR 4, XeSS; D3D11 and DXVK), the
 LOD bias and the DLSS preset are the same in every game. Finding the TAA pass and its inputs is per engine
 (Unreal Engine 4, from the shader scan and the engine's binding layout) and needs no setting per game. The
 view buffer rows the layer reads (ClipToPrevClip, jitter, view rect and size) are found in the game's own
-buffer during the first frames, while the game's TAA still draws: the size of the TAA target right after
-a view size and origin, a jitter under a pixel four rows before that moves each frame and, away from
+buffer during the first frames, while the game's TAA still draws: a view size within the TAA target after
+its origin and the field of view angles, a jitter under a pixel four rows before it that moves each frame and, away from
 Unreal 4.18's rows, carries the last frame's jitter as Unreal writes it. The log names the rows found
 (`upscaler: view buffer rows found ...`); where none fit, the game's TAA stays. The camera cut row is known
 for 4.18 only, and taken only where it holds a flag (elsewhere the history is not reset at cuts). A search

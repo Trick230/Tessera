@@ -4,12 +4,13 @@
 // rows move between engine versions as members are added before them. Used by taa.cpp at the TAA
 // pass and by the upscaler test (upscale12_test layout).
 //
-// The members keep their order in Unreal 4: ClipToPrevClip (4 rows), TemporalAAJitter, then two rows
-// further ViewRectMin, ViewSizeAndInvSize and BufferSizeAndInvSize. So the layout is found by
-// BufferSizeAndInvSize (the TAA target's size and its inverse) right after ViewSizeAndInvSize (a size
-// no larger, with its inverse) and ViewRectMin (a whole-pixel origin inside the buffer); the jitter
-// four rows before must be under a pixel and move between frames, and away from the 4.18 rows its zw
-// must also repeat the previous frame's xy (Unreal writes the last frame's jitter there).
+// The members keep their order in Unreal 4: ClipToPrevClip (4 rows), TemporalAAJitter,
+// GlobalClippingPlane, FieldOfViewWideAngles with PrevFieldOfViewWideAngles (one row), ViewRectMin,
+// ViewSizeAndInvSize (in 4.18 ScreenPositionScaleBias follows, not the buffer size). So the layout is
+// found by ViewSizeAndInvSize (a size within the TAA target, with its inverse) after ViewRectMin (a
+// whole-pixel origin inside the target) and the field of view angles (four angles in (0, pi)); the
+// jitter four rows before the size must be under a pixel and move between frames, and away from the
+// 4.18 rows its zw must also repeat the previous frame's xy (Unreal writes the last frame's jitter there).
 #pragma once
 
 #include <cmath>
@@ -43,12 +44,14 @@ inline bool jitter_pair(float x, float y, float w, float h) {
 }
 // Row r as the view size with the rows around it; the jitter alone (no previous frame).
 inline bool shape_at(const float (*rows)[4], int n, int r, float tw, float th) {
-    if (r < 8 || r + 1 >= n) return false;
+    if (r < 8 || r >= n) return false;
     const float* size = rows[r];
-    const float* buf = rows[r + 1];
     const float* rect = rows[r - 1];
+    const float* fov = rows[r - 2];
     const float* jit = rows[r - 4];
-    if (!size_row(buf, tw, th) || buf[0] != tw || buf[1] != th || !size_row(size, tw, th)) return false;
+    if (!size_row(size, tw, th)) return false;
+    for (int i = 0; i < 4; ++i)
+        if (!(fov[i] > 0.0f && fov[i] < 3.1416f)) return false;  // also false for NaN
     if (!finite4(rect) || !whole(rect[0]) || !whole(rect[1]) || rect[0] < 0 || rect[1] < 0 ||
         rect[0] + size[0] > tw || rect[1] + size[1] > th)
         return false;
@@ -76,7 +79,7 @@ inline int find_view_layout(const float (*cur)[4], const float (*prev)[4], int n
     };
     // The 4.18 rows (played in FF7 Remake) need only the shape and a moving jitter.
     int found = fits(kViewLayout418.view_size, true) ? kViewLayout418.view_size : -1;
-    for (int r = 8; found < 0 && r + 1 < n; ++r)
+    for (int r = 8; found < 0 && r < n; ++r)
         if (fits(r, false)) found = r;
     if (found < 0) return 0;
     // The camera cut row only at the 4.18 rows, and only where it holds a flag (0 or 1) in both frames:
