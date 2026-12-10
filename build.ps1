@@ -101,6 +101,10 @@ try {
         & "$buildRoot\x64\tests\upscale12\upscale12_test.exe" rcas | Select-String "^(PASS|FAIL|SKIP)"
         if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { throw "sharpening test failed ($LASTEXITCODE)" }
         # The same under DXVK, through the Vulkan layer (vk_upscale.cpp), in a folder laid out as a game's.
+        # Not on a machine without a Vulkan driver (the GPU-less CI runner: DXVK itself fails there).
+        $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object Name)
+        $noVulkan = -not (Test-Path "$env:SystemRoot\System32\vulkan-1.dll") -or -not ($gpus | Where-Object { $_ -notmatch "Basic Render" })
+        if ($noVulkan) { "SKIP upscalers under DXVK (no Vulkan driver)" } else {
         $upvk = "$buildRoot\upvk-test"
         $upvk = (New-Item -ItemType Directory -Force $upvk).FullName  # absolute: the loader reads it from the test folder
         Copy-Item "$buildRoot\x64\tests\upscale12\upscale12_test.exe", "$tc\dxvk\x64\d3d11.dll", "$tc\dxvk\x64\dxgi.dll",
@@ -120,7 +124,7 @@ try {
             }
         } finally {
             foreach ($k in $vkEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $vkSaved[$k]) }
-        }
+        } }
     }
     "built: $out\tessera.exe + x64 and x86 D3D11 payloads"
 } finally {
