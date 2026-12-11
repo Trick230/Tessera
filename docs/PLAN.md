@@ -286,9 +286,9 @@ design, the one exception to "invisible". Never in anti-cheat games (the app onl
   (reversed Z only for now) and whether the velocity covers the camera (Unreal 4's does not: it stays on
   its own path); the pass is replaced only when all hold and it runs once a frame. The jitter is read on
   the CPU as the game writes its buffer (Map or UpdateSubresource), the velocity converted to pixels, the
-  upscaler run at native size and copied into every target of the pass. Checked so far on synthetic
-  frames only (`upscale12_test any`); not built here (no Windows SDK in the cloud session) nor run in a
-  game. Next: step 3 in FF7 Remake and P-06, then `taa_any` in P-06; camera cuts (an error jump) and
+  upscaler run at native size and copied into every target of the pass. Built and checked on synthetic
+  frames (`upscale12_test any`: the vote, a Unity-like and an Unreal-like probe, the velocity
+  conversion); not yet run in a game. Next: step 3 in FF7 Remake and P-06, then `taa_any` in P-06; camera cuts (an error jump) and
   standard depth later.
 
 ### Infrastructure and coexistence (C)
