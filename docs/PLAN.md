@@ -270,14 +270,17 @@ design, the one exception to "invisible". Never in anti-cheat games (the app onl
      velocity texture the game keeps its TAA (camera-only motion ghosts moving objects).
   4. *Replacement:* the upscaler at 1:1 writes the pass's target; the game's TAA draw is skipped.
   Needs non-Unreal-4 D3D11 games with TAA and no upscaler of their own (Unity, own engines).
-  Status 2026-12-10: steps 1-2 built as `taa_find=1` (`taa_find.h`, `jitter_find.h`) and checked.
+  Status 2026-12-11: steps 1-2 built as `taa_find=1` (`taa_find.h`, `jitter_find.h`) and checked.
   FF7 Remake (Unreal 4.18): the known TAA shader found with its inputs, the jitter at b1 row 118 xy (clip
   space, period 16) with its last-frame copy in zw; two other temporal passes found, which the output-
   equals-history-format rule leaves out. Sonic P-06 (Unity, under DXVK): the TAA pass (output and history
   as two targets; colour, history, depth, R16G16 velocity) and its jitter at b0 floats 120-121 (UV, period
   8). Sekiro records its whole frame in deferred contexts (no draw on the immediate one): Q5 needs
   deferred-context support there, the replacement a split of the command list at the TAA draw; later.
-  Next: step 3.
+  Step 3 built as the motion probe (`motion_find.h`, logs `taa motion:`) and checked on synthetic frames
+  (`upscale12_test motion`): the correct encoding's error is about 0.04 of no motion's, the next best 0.55
+  or more. Not yet run in a game: expected FF7 Remake "2x UV x- y+" (Unreal 4's (enc - 0.5) * 4 clip
+  space); P-06 unknown. Next: step 3 in FF7 Remake and P-06, then step 4.
 
 ### Infrastructure and coexistence (C)
 
