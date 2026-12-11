@@ -301,7 +301,7 @@ bool init(ID3D11Device*, int) {
     logf("upscaler: on DXVK the upscalers need a 64-bit game");
     return false;
 }
-bool prepare(ID3D11DeviceContext*, unsigned, unsigned, unsigned, unsigned) { return false; }
+bool prepare(ID3D11DeviceContext*, unsigned, unsigned, unsigned, unsigned, bool) { return false; }
 bool evaluate(ID3D11DeviceContext*, const ngx::Inputs&) { return false; }
 unsigned runs() { return 0; }
 void release() {}
