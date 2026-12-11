@@ -112,6 +112,9 @@ try {
         # The velocity encoding probe (motion_find.h), on synthetic sums and images; exit 2 = no GPU here.
         & "$buildRoot\x64\tests\upscale12\upscale12_test.exe" motion | Select-String "^(PASS|FAIL|SKIP)"
         if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { throw "motion encoding test failed ($LASTEXITCODE)" }
+        # Q5 step 4's probe (jitter sign, depth, velocity coverage) and velocity conversion (any_find.h); WARP without a GPU.
+        & "$buildRoot\x64\tests\upscale12\upscale12_test.exe" any | Select-String "^(PASS|FAIL|SKIP)"
+        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { throw "step 4 probe test failed ($LASTEXITCODE)" }
         # The same under DXVK, through the Vulkan layer (vk_upscale.cpp), in a folder laid out as a game's.
         # Not on a machine without a Vulkan driver (the GPU-less CI runner: DXVK itself fails there).
         $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object Name)

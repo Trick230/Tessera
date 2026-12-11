@@ -105,6 +105,7 @@ void read_ini(const wchar_t* ini, Config& c) {
     c.gpu_pass_profile = get(L"gpu_pass_profile", 0) != 0;
     c.taa_probe = get(L"taa_probe", 0) != 0;
     c.taa_find = get(L"taa_find", 0) != 0;
+    c.taa_any = get(L"taa_any", 0) != 0;
     c.upscaler = clamp_int(get(L"upscaler", 0), 0, 4);  // 1 DLSS, 2 FSR 3.1, 3 XeSS, 4 FSR 4
     c.upscaler_scale = clamp_int(get(L"upscaler_scale", 100), 25, 100);
     c.upscaler_preset = clamp_int(get(L"upscaler_preset", 0), 0, 26);
