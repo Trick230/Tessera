@@ -7,6 +7,7 @@
 #pragma once
 
 struct ID3D11Device;
+struct ID3D11DeviceContext;
 struct ID3D11PixelShader;
 struct IDXGISwapChain;
 
@@ -26,4 +27,6 @@ bool taa_wanted();
 // An upscaler is chosen and can run now (TAA hashes known at the start, not failed on this device; DLSS
 // under DXVK only when chosen at the start): uecvars lowers the render scale on a reload only then.
 bool taa_can_upscale();
+// A deferred context, just made (its vtable is its own, tracked): the TAA finder's hooks go on it (taa_find).
+void taa_on_deferred(ID3D11DeviceContext* ctx);
 }  // namespace tessera

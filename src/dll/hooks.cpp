@@ -420,6 +420,7 @@ void on_deferred(ID3D11DeviceContext* ctx) {
     // R1: command lists hold the textures they use, unseen.
     rtpool_stop("the process records command lists");
     vt_track(ctx);
+    taa_on_deferred(ctx);
     workset_on_context(ctx);
     residency_on_context(ctx);
     if (config().d3d11_call_diagnostics && !hook_d3d11_calls(ctx, true))
