@@ -26,6 +26,7 @@
 #include "taa_find.h"
 #include "jitter_find.h"
 #include "motion_find.h"
+#include "any_find.h"
 #include "upscale_vk.h"
 #include "vtable.h"
 
@@ -460,6 +461,114 @@ Upscale g_up;
 int g_on = 0;
 UINT g_out_w = 0, g_out_h = 0;  // the swap chain's size, from the last Present
 
+// ---- Q5 step 4 (taa_any=1): the upscaler at native size in place of the pass steps 1-3 found ----
+// Only in a game without TAA hashes (with them, the Unreal 4 path above). Steps 2 and 3 hand over the
+// jitter's place and the velocity's encoding; a probe of its own (any_find.h) then settles the jitter's
+// sign and scale, the depth's direction and whether the velocity covers the camera's motion; only when all
+// of that holds, and the pass runs once a frame, is the pass replaced. Anything else leaves the game's TAA.
+bool g_any_mode = false;  // taa_any in a game without TAA hashes (set when the hooks go in)
+constexpr int kAnyRing = 4, kAnyFrames = 240, kJitWrites = 256, kJitKnown = 8;
+constexpr uint64_t kAnyTimeout = 3600;
+struct AnyJitter {
+    uint64_t shader;
+    bool compute;
+    int slot, index;      // constant buffer slot, first float of the pair
+    uint32_t bytes;       // that buffer's size
+    JitterUnit unit;
+    bool ambiguous;
+};
+struct AnyState {
+    int state;  // 0 waiting for steps 2 and 3, 1 probing, 2 ready (replacing), 3 off (logged)
+    uint64_t shader;
+    bool compute;
+    // Step 3's verdict and the inputs it saw.
+    bool motion_clear;
+    int encoding;
+    int colour_slot, history_slot, velocity_slot, depth_slot;
+    uint32_t colour_fmt, velocity_fmt, w, h, vel_w, vel_h;
+    float mul[2], bias;   // velocity to pixels, with the encoding's sign; the UNORM bias
+    // Step 2's pairs, one per pass captured (the first not a last-frame copy), and the one used.
+    int njit;
+    AnyJitter jits[4];
+    AnyJitter jit;
+    float unit_px[2];     // the raw pair to pixels (positive), and after the probe the sign and scale too
+    // The probe.
+    ID3D11ComputeShader* cs;
+    ID3D11SamplerState* linear;
+    ID3D11Buffer* params;
+    ID3D11Buffer* sums;
+    ID3D11UnorderedAccessView* sums_uav;
+    ID3D11Buffer* staging[kAnyRing];
+    uint64_t ring_frame[kAnyRing];  // g_frame + 1 of the copy, 0 = free
+    float ring_jit[kAnyRing][2];
+    AnyVote vote;
+    uint64_t start, last;  // the frame armed; g_frame + 1 of the last pass probed or replaced
+    uint64_t count_frame;  // g_frame + 1 of the passes counted in per_frame
+    int per_frame, max_per_frame, no_jitter, mismatched;
+    // Replacing.
+    ID3D11Buffer* motion_params;
+    int why_logged;
+} g_any = {};
+
+// The jitter's buffer as the game writes it (Map WRITE_DISCARD/Unmap or a whole UpdateSubresource): the
+// 16-byte row holding the pair, kept per write; the pass looks its bound buffer up (this frame's only).
+struct JitWrite {
+    const void* buf;      // compared only
+    uint64_t written;     // g_frame + 1
+    float row[4];
+};
+JitWrite g_jw[kJitWrites];
+int g_jw_next = 0;
+struct JitMap {
+    const void* buf;
+    const void* data;
+};
+JitMap g_jw_pending[4];
+
+// The buffers seen bound at the jitter's slot at the pass (the last kJitKnown): their writes are kept apart,
+// so a game writing many other buffers of the same size between them and the pass cannot push them out.
+JitWrite g_jw_known[kJitKnown];
+int g_jw_known_next = 0;
+
+void jw_learn(const void* buf) {
+    for (const JitWrite& k : g_jw_known)
+        if (k.buf == buf) return;
+    g_jw_known[g_jw_known_next] = {buf, 0, {}};
+    g_jw_known_next = (g_jw_known_next + 1) % kJitKnown;
+}
+
+void jw_store(const void* buf, const void* data) {
+    for (JitWrite& k : g_jw_known)
+        if (k.buf == buf) {
+            k.written = g_frame + 1;
+            memcpy(k.row, static_cast<const char*>(data) + (g_any.jit.index / 4) * 16, 16);
+            return;
+        }
+    JitWrite& w = g_jw[g_jw_next];
+    g_jw_next = (g_jw_next + 1) % kJitWrites;
+    w.buf = buf;
+    w.written = g_frame + 1;
+    memcpy(w.row, static_cast<const char*>(data) + (g_any.jit.index / 4) * 16, 16);
+}
+
+// This frame's jitter pair in buffer b, raw; false when the game did not write it this frame.
+bool jw_lookup(const void* b, float* x, float* y) {
+    for (const JitWrite& k : g_jw_known)
+        if (k.buf == b) {
+            if (k.written != g_frame + 1) break;  // maybe in the ring, written before it was known
+            *x = k.row[g_any.jit.index % 4], *y = k.row[g_any.jit.index % 4 + 1];
+            return true;
+        }
+    for (int i = 1; i <= kJitWrites; ++i) {
+        const JitWrite& w = g_jw[(g_jw_next - i + kJitWrites) % kJitWrites];
+        if (w.buf != b) continue;
+        if (w.written != g_frame + 1) return false;
+        *x = w.row[g_any.jit.index % 4], *y = w.row[g_any.jit.index % 4 + 1];
+        return true;
+    }
+    return false;
+}
+
 // The device mapping pass's constants as the game last wrote them (UpdateSubresource).
 const void* g_dm_src = nullptr;  // the buffer (compared only)
 UINT g_dm_src_bytes = 0;         // its size (at most sizeof g_dm_data)
@@ -616,7 +725,9 @@ bool upscale_pipeline(ID3D11Device* dev) {
     snprintf(rect, sizeof rect, "%d", g_layout.rect_min);
     snprintf(size, sizeof size, "%d", g_layout.view_size);
     const D3D_SHADER_MACRO rows[] = {{"ROW_CLIP", clip}, {"ROW_RECT", rect}, {"ROW_SIZE", size}, {nullptr, nullptr}};
-    if (!compile || !(g_up.cs = compile_cs(dev, compile, kMotionCs, sizeof kMotionCs - 1, "tessera_motion", rows))) {
+    // Q5 step 4: the velocity converted by the encoding step 3 found (no view buffer).
+    if (!compile || !(g_up.cs = g_any_mode ? compile_cs(dev, compile, kAnyMotionCs, sizeof kAnyMotionCs - 1, "tessera_any_motion")
+                                           : compile_cs(dev, compile, kMotionCs, sizeof kMotionCs - 1, "tessera_motion", rows))) {
         logf("upscaler: no motion vector shader");
         return false;
     }
@@ -767,6 +878,8 @@ bool tex_desc(ID3D11View* v, D3D11_TEXTURE2D_DESC* d, ID3D11Resource** r) {
 // they are on only for this).
 constexpr uint64_t kFindStart = 600, kFindEvery = 300, kFindFrames = 4, kFindWindows = 20;
 TaaFinder g_find;
+// The search runs for its diagnostics (taa_find) or for the replacement (taa_any, step 4).
+bool find_on() { return config().taa_find || (config().taa_any && !config().taa_ps[0]); }
 bool g_find_frame = false;  // this frame is in a window
 bool g_in_layer = false;    // inside a draw's own work: Tessera's dispatches and copies are not the game's
 
@@ -1007,6 +1120,14 @@ void jit_report(const JitCapture& c) {
                                   static_cast<float>(c.h), hits, 8);
         for (int i = 0; i < n; ++i, ++total) {
             const JitterHit& h = hits[i];
+            // Step 4: the pass's first pair that is not a last-frame copy (periodic ones come first; any
+            // of several copies of the same sequence gives this frame's jitter).
+            AnyJitter* a = nullptr;
+            for (int k = 0; k < g_any.njit; ++k)
+                if (g_any.jits[k].shader == c.shader && g_any.jits[k].compute == c.compute) a = &g_any.jits[k];
+            if (!a && h.lags < 0 && g_any.njit < 4) {
+                g_any.jits[g_any.njit++] = {c.shader, c.compute, s, h.index, c.bytes[s], h.unit, h.ambiguous};
+            }
             char lag[48] = "";
             if (h.lags >= 0) snprintf(lag, sizeof lag, ", the last frame's copy of float %d", h.lags);
             logf("taa jitter:   b%d floats %d-%d (row %d %c%c): %s%s, up to %.2f px, period %d%s", s, h.index, h.index + 1,
@@ -1306,9 +1427,22 @@ void mv_report() {
     for (int i = 0; i < 4; ++i)
         logf("taa motion:   %s: error %.2f of no motion's, best in %d frames", motion_name(order[i], name, sizeof name),
              v.mean(order[i]), v.wins[order[i]]);
-    if (v.clear())
+    if (v.clear()) {
         logf("taa motion:   encoding: %s", motion_name(order[0], name, sizeof name));
-    else
+        // Step 4: the encoding and the inputs it was found with.
+        const int k = order[0] - 1, scale = k / 4;
+        const float f[4] = {1.0f, 0.5f, 1.0f, 2.0f};
+        g_any.motion_clear = true;
+        g_any.encoding = order[0];
+        g_any.shader = g_mv.shader, g_any.compute = g_mv.compute;
+        g_any.colour_slot = g_mv.colour_slot, g_any.history_slot = g_mv.history_slot;
+        g_any.velocity_slot = g_mv.velocity_slot;
+        g_any.colour_fmt = g_mv.colour_fmt, g_any.velocity_fmt = g_mv.velocity_fmt;
+        g_any.w = g_mv.w, g_any.h = g_mv.h, g_any.vel_w = g_mv.vel_w, g_any.vel_h = g_mv.vel_h;
+        g_any.mul[0] = (scale ? f[scale] * static_cast<float>(g_mv.w) : 1.0f) * ((k & 1) ? -1.0f : 1.0f);
+        g_any.mul[1] = (scale ? f[scale] * static_cast<float>(g_mv.h) : 1.0f) * ((k & 2) ? -1.0f : 1.0f);
+        g_any.bias = g_mv.bias;
+    } else
         logf("taa motion:   no clear encoding (moving frames %d; best %s vs %s)", v.moving,
              motion_name(order[0], name, sizeof name), motion_name(order[1], other, sizeof other));
 }
@@ -1723,6 +1857,382 @@ bool upscale_taa(ID3D11DeviceContext* ctx) {
     return ok;
 }
 
+// ---- Q5 step 4 (taa_any=1): the probe (any_find.h), then the replacement ----
+void any_release() {
+    release(g_any.cs);
+    release(g_any.linear);
+    release(g_any.params);
+    release(g_any.sums_uav);
+    release(g_any.sums);
+    for (int r = 0; r < kAnyRing; ++r) release(g_any.staging[r]), g_any.ring_frame[r] = 0;
+    release(g_any.motion_params);
+}
+
+// Step 4 does not apply to this game (logged once): the game's TAA stays.
+void any_off(const char* why) {
+    any_release();
+    g_any.state = 3;
+    g_any.jit.bytes = 0;  // no more jitter copies at Map/Unmap
+    logf("taa any: not replaced: %s; the game's TAA stays", why);
+}
+
+// A depth buffer as a shader reads it: a typeless depth resource, read through a single-channel view.
+bool any_depth_view(ID3D11ShaderResourceView* v, uint32_t w, uint32_t h) {
+    uint32_t f, vw, vh;
+    if (!mv_view(v, &f, &vw, &vh) || vw != w || vh != h) return false;
+    if (f != DXGI_FORMAT_R24_UNORM_X8_TYPELESS && f != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS && f != DXGI_FORMAT_R32_FLOAT &&
+        f != DXGI_FORMAT_R16_UNORM)
+        return false;
+    D3D11_TEXTURE2D_DESC d;
+    ID3D11Resource* r = nullptr;
+    const bool ok = tex_desc(v, &d, &r) && (d.Format == DXGI_FORMAT_R24G8_TYPELESS || d.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+                                            d.Format == DXGI_FORMAT_R32_TYPELESS || d.Format == DXGI_FORMAT_R16_TYPELESS);
+    release(r);
+    return ok;
+}
+
+// The pass's colour, history and velocity as step 3 saw them (slot, format, size), and the depth when known.
+bool any_inputs_ok(ID3D11ShaderResourceView* const* srv) {
+    uint32_t f, w, h;
+    return mv_view(srv[g_any.colour_slot], &f, &w, &h) && f == g_any.colour_fmt && w == g_any.w && h == g_any.h &&
+           mv_view(srv[g_any.history_slot], &f, &w, &h) && w == g_any.w && h == g_any.h &&
+           mv_view(srv[g_any.velocity_slot], &f, &w, &h) && f == g_any.velocity_fmt && w == g_any.vel_w &&
+           h == g_any.vel_h && (g_any.depth_slot < 0 || any_depth_view(srv[g_any.depth_slot], g_any.w, g_any.h));
+}
+
+// This frame's jitter in pixels (the raw pair times unit_px); false when the game did not write it this frame.
+bool any_jitter(ID3D11DeviceContext* ctx, bool compute, float* x, float* y) {
+    ID3D11Buffer* cb = nullptr;
+    if (compute) ctx->CSGetConstantBuffers(g_any.jit.slot, 1, &cb);
+    else ctx->PSGetConstantBuffers(g_any.jit.slot, 1, &cb);
+    float rx = 0, ry = 0;
+    if (cb) jw_learn(cb);
+    const bool ok = cb && jw_lookup(cb, &rx, &ry) && fabsf(rx) <= 1.0f && fabsf(ry) <= 1.0f;
+    release(cb);
+    if (ok) *x = rx * g_any.unit_px[0], *y = ry * g_any.unit_px[1];
+    return ok;
+}
+
+// Every run of the pass: how many in this frame (the replacement needs one).
+void any_count() {
+    if (g_any.count_frame != g_frame + 1) g_any.count_frame = g_frame + 1, g_any.per_frame = 0;
+    if (++g_any.per_frame > g_any.max_per_frame) g_any.max_per_frame = g_any.per_frame;
+}
+
+// At Present, once steps 2 and 3 are done: the jitter to use and the probe's pipeline.
+void any_arm() {
+    if (g_mv.state != 2 || !g_imm) return;
+    if (!g_any.motion_clear) return any_off("step 3 found no clear velocity encoding");
+    if (g_jit.state != 2) return;
+    const AnyJitter* j = nullptr;
+    for (int k = 0; k < g_any.njit; ++k)
+        if (g_any.jits[k].shader == g_any.shader && g_any.jits[k].compute == g_any.compute) j = &g_any.jits[k];
+    if (!j) return any_off("step 2 found no jitter in the pass's constants");
+    g_any.jit = *j;
+    const float w = static_cast<float>(g_any.w), h = static_cast<float>(g_any.h);
+    g_any.unit_px[0] = j->unit == kJitterPixels ? 1.0f : j->unit == kJitterUv ? w : w * 0.5f;
+    g_any.unit_px[1] = j->unit == kJitterPixels ? 1.0f : j->unit == kJitterUv ? h : h * 0.5f;
+    g_any.depth_slot = -1;
+    g_any.vote = {};
+    g_any.last = g_any.count_frame = 0;
+    g_any.per_frame = g_any.max_per_frame = g_any.no_jitter = g_any.mismatched = 0;
+    ID3D11Device* dev = nullptr;
+    g_imm->GetDevice(&dev);
+    const pD3DCompile compile = system_compiler();
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    D3D11_BUFFER_DESC pd = {};
+    pd.ByteWidth = 48;
+    pd.Usage = D3D11_USAGE_DEFAULT;
+    pd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = kAnySums * 4;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_TYPELESS;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = kAnySums;
+    ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    D3D11_BUFFER_DESC rd = {};
+    rd.ByteWidth = bd.ByteWidth;
+    rd.Usage = D3D11_USAGE_STAGING;
+    rd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    bool ok = dev && compile &&
+              (g_any.cs = compile_cs(dev, compile, kAnyProbeCs, sizeof kAnyProbeCs - 1, "tessera_any_probe")) &&
+              SUCCEEDED(dev->CreateSamplerState(&sd, &g_any.linear)) &&
+              SUCCEEDED(dev->CreateBuffer(&pd, nullptr, &g_any.params)) &&
+              SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &g_any.sums)) &&
+              SUCCEEDED(dev->CreateUnorderedAccessView(g_any.sums, &ud, &g_any.sums_uav));
+    for (int r = 0; r < kAnyRing && ok; ++r) ok = SUCCEEDED(dev->CreateBuffer(&rd, nullptr, &g_any.staging[r]));
+    release(dev);
+    if (!ok) return any_off("probe not set up (no compiler, shader or buffers)");
+    g_any.state = 1;
+    g_any.start = g_frame;
+    static const char* const kUnit[] = {"pixels", "UV", "clip space"};
+    char enc[32];
+    logf("taa any: probing %s %016llx for up to %llu frames: jitter b%d floats %d-%d (%s%s), velocity %s", g_any.compute ? "cs" : "ps",
+         static_cast<unsigned long long>(g_any.shader), static_cast<unsigned long long>(kAnyTimeout), j->slot, j->index,
+         j->index + 1, kUnit[j->unit], j->ambiguous ? " or half" : "", motion_name(g_any.encoding, enc, sizeof enc));
+}
+
+// At the pass while probing, before it runs: the probe on its inputs, its sums copied for the readback.
+void any_probe(ID3D11DeviceContext* ctx, bool compute) {
+    any_count();
+    if (g_any.last == g_frame + 1) return;
+    g_any.last = g_frame + 1;
+    int r = 0;
+    while (r < kAnyRing && g_any.ring_frame[r]) ++r;
+    if (r == kAnyRing) return;  // readbacks behind: this frame is skipped
+    ID3D11ShaderResourceView* srv[16] = {};
+    if (compute) ctx->CSGetShaderResources(0, 16, srv);
+    else ctx->PSGetShaderResources(0, 16, srv);
+    if (g_any.depth_slot < 0 && any_inputs_ok(srv)) {
+        for (int i = 0; i < 16 && g_any.depth_slot < 0; ++i)
+            if (i != g_any.colour_slot && i != g_any.history_slot && i != g_any.velocity_slot &&
+                any_depth_view(srv[i], g_any.w, g_any.h))
+                g_any.depth_slot = i;
+        if (g_any.depth_slot < 0) {
+            find_release(srv, 16);
+            return any_off("no depth buffer of the colour's size among the pass's inputs");
+        }
+    }
+    float jx = 0, jy = 0;
+    if (!any_inputs_ok(srv)) {
+        ++g_any.mismatched;
+    } else if (!any_jitter(ctx, compute, &jx, &jy)) {
+        ++g_any.no_jitter;
+    } else {
+        const bool was = g_in_layer;
+        g_in_layer = true;
+        CsState s;
+        cs_save(ctx, s);
+        const float fw = static_cast<float>(g_any.w), fh = static_cast<float>(g_any.h);
+        const float p[12] = {fw, fh, 1 / fw, 1 / fh, static_cast<float>(g_any.vel_w), static_cast<float>(g_any.vel_h),
+                             g_any.bias, 4, g_any.mul[0], g_any.mul[1], jx, jy};
+        ctx->UpdateSubresource(g_any.params, 0, nullptr, p, 0, 0);
+        ID3D11ShaderResourceView* in[4] = {srv[g_any.colour_slot], srv[g_any.history_slot], srv[g_any.velocity_slot],
+                                           srv[g_any.depth_slot]};
+        ID3D11UnorderedAccessView* uav[2] = {g_any.sums_uav, nullptr};
+        ctx->CSSetShader(g_any.cs, nullptr, 0);
+        ctx->CSSetShaderResources(0, 4, in);
+        ctx->CSSetUnorderedAccessViews(0, 2, uav, nullptr);
+        ctx->CSSetSamplers(0, 1, &g_any.linear);
+        ctx->CSSetConstantBuffers(0, 1, &g_any.params);
+        const UINT zero[4] = {};
+        ctx->ClearUnorderedAccessViewUint(g_any.sums_uav, zero);
+        ctx->Dispatch((g_any.w + 31) / 32, (g_any.h + 31) / 32, 1);
+        ctx->CopyResource(g_any.staging[r], g_any.sums);
+        cs_restore(ctx, s);
+        g_in_layer = was;
+        g_any.ring_frame[r] = g_frame + 1;
+        g_any.ring_jit[r][0] = jx, g_any.ring_jit[r][1] = jy;
+    }
+    find_release(srv, 16);
+}
+
+// The probe's frames read: replace the pass, or leave it to the game and say why.
+void any_verdict() {
+    const AnyVote& v = g_any.vote;
+    const bool half = g_any.jit.ambiguous;
+    int a = 0, b = 0;
+    v.best(half, &a, &b);
+    char an[24], bn[24];
+    logf("taa any: %d frames read, %d with jitter counted: jitter %s %.3f of no jitter's error, next %s %.3f; depth under 0.5 "
+         "at %llu samples, over at %llu; %d frames with motion: velocity 0 at %llu samples (error %.1f), written at %llu "
+         "(error %.1f); the pass ran up to %d times a frame; %d frames without this frame's jitter, %d with other inputs",
+         v.seen, v.counted, jitter_name(a, an, sizeof an), v.mean(a), jitter_name(b, bn, sizeof bn), v.mean(b),
+         static_cast<unsigned long long>(v.near_n), static_cast<unsigned long long>(v.far_n), v.moving,
+         static_cast<unsigned long long>(v.zero_n), v.zero_n ? static_cast<double>(v.zero_err) / v.zero_n : 0.0,
+         static_cast<unsigned long long>(v.move_n), v.move_n ? static_cast<double>(v.move_err) / v.move_n : 0.0,
+         g_any.max_per_frame, g_any.no_jitter, g_any.mismatched);
+    const char* why = g_any.max_per_frame > 1       ? "the pass runs more than once a frame"
+                      : v.depth() < 0               ? "the depth is not reversed Z (not supported yet)"
+                      : v.depth() == 0              ? "the depth's direction is not clear"
+                      : v.velocity_partial()        ? "the velocity is written only where objects move (no camera motion)"
+                      : !v.jitter_clear(half)       ? "the jitter's sign is not clear"
+                                                    : nullptr;
+    if (why) return any_off(why);
+    any_release();  // the probe's buffers
+    const int k = a - 1;
+    const float scale = (k & 4) ? 0.5f : 1.0f;
+    g_any.unit_px[0] *= ((k & 1) ? -1.0f : 1.0f) * scale;
+    g_any.unit_px[1] *= ((k & 2) ? -1.0f : 1.0f) * scale;
+    g_any.state = 2;
+    logf("taa any: ready: %s %016llx is replaced by the upscaler at native size (depth t%d)%s", g_any.compute ? "cs" : "ps",
+         static_cast<unsigned long long>(g_any.shader), g_any.depth_slot, g_on ? "" : "; upscaler=0, so not yet");
+}
+
+// At Present: the probe armed, its sums read in frame order, the verdict at the end.
+void any_present(ID3D11DeviceContext* ctx) {
+    if (g_any.state == 0) return any_arm();
+    if (g_any.state != 1) return;
+    for (;;) {
+        int r = -1;
+        for (int i = 0; i < kAnyRing; ++i)
+            if (g_any.ring_frame[i] && (r < 0 || g_any.ring_frame[i] < g_any.ring_frame[r])) r = i;
+        if (r < 0) break;
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        if (ctx->Map(g_any.staging[r], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK) break;
+        uint32_t sums[kAnySums];
+        memcpy(sums, m.pData, sizeof sums);
+        ctx->Unmap(g_any.staging[r], 0);
+        g_any.ring_frame[r] = 0;
+        g_any.vote.add(sums, g_any.ring_jit[r][0], g_any.ring_jit[r][1]);
+    }
+    if (g_any.vote.counted < kAnyFrames && g_frame - g_any.start < kAnyTimeout) return;
+    any_verdict();
+}
+
+// At the pass, once ready: the upscaler at native size writes its targets instead. False leaves it to the
+// game (inputs or targets not as found, a second run this frame, no jitter written this frame, the upscaler
+// unavailable).
+bool any_replace(ID3D11DeviceContext* ctx, bool compute) {
+    // The pipeline is made at a Present (shader compile and upscaler start), never inside the game's pass.
+    if (!g_up.tried || !g_up.ok) return false;
+    any_count();
+    const UINT w = g_any.w, h = g_any.h;
+    ID3D11ShaderResourceView* srv[16] = {};
+    ID3D11RenderTargetView* rtv[8] = {};
+    ID3D11UnorderedAccessView* uav[8] = {};
+    if (compute) {
+        ctx->CSGetShaderResources(0, 16, srv);
+        ctx->CSGetUnorderedAccessViews(0, 8, uav);
+    } else {
+        ctx->PSGetShaderResources(0, 16, srv);
+        ctx->OMGetRenderTargetsAndUnorderedAccessViews(8, rtv, nullptr, 0, 8, uav);
+    }
+    // Its targets: whole single-mip textures of the colour's size, all of one format.
+    ID3D11Resource* out[16] = {};
+    int nout = 0;
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    bool targets_ok = true;
+    for (int i = 0; i < 16; ++i) {
+        ID3D11View* v = i < 8 ? static_cast<ID3D11View*>(rtv[i]) : static_cast<ID3D11View*>(uav[i - 8]);
+        if (!v) continue;
+        D3D11_TEXTURE2D_DESC d;
+        ID3D11Resource* r = nullptr;
+        const bool tex = tex_desc(v, &d, &r);
+        if (!tex || d.Width != w || d.Height != h || d.MipLevels != 1 || d.ArraySize != 1 || d.SampleDesc.Count != 1 ||
+            (nout && d.Format != fmt)) {
+            targets_ok = false;
+            release(r);
+            continue;
+        }
+        fmt = d.Format;
+        out[nout++] = r;
+    }
+    if (!compute && targets_ok) {
+        D3D11_VIEWPORT vp = {};
+        UINT nvp = 1;
+        ctx->RSGetViewports(&nvp, &vp);
+        targets_ok = nvp >= 1 && vp.TopLeftX == 0 && vp.TopLeftY == 0 && vp.Width == static_cast<float>(w) &&
+                     vp.Height == static_cast<float>(h);
+    }
+    ID3D11Device* dev = nullptr;
+    ctx->GetDevice(&dev);
+    UINT support = 0;
+    const bool writable = dev && fmt != DXGI_FORMAT_UNKNOWN && SUCCEEDED(dev->CheckFormatSupport(fmt, &support)) &&
+                          (support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW);
+    float jx = 0, jy = 0;
+    static const char kSecond[] = "a second run this frame";
+    const char* why = g_any.per_frame > 1     ? kSecond
+                      : !nout || !targets_ok  ? "targets"
+                      : !any_inputs_ok(srv)   ? "inputs"
+                      : !writable             ? "target format not writable"
+                      : !any_jitter(ctx, compute, &jx, &jy) ? "jitter"
+                                              : nullptr;
+    if (!why && !g_any.motion_params) {
+        D3D11_BUFFER_DESC pd = {};
+        pd.ByteWidth = 32;
+        pd.Usage = D3D11_USAGE_DEFAULT;
+        pd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(dev->CreateBuffer(&pd, nullptr, &g_any.motion_params))) g_any.motion_params = nullptr;
+    }
+    if (!why && !(g_any.motion_params && upscale_pipeline(dev) && upscale_targets(dev, w, h, fmt))) why = "pipeline";
+    if (!why && !(g_path == kPathVk    ? upvk::prepare(ctx, w, h, w, h)
+                  : g_path == kPathNgx ? ngx::prepare(ctx, w, h, w, h)
+                                       : up12::prepare(ctx, w, h, w, h)))
+        why = "feature";
+    bool ok = !why;
+    if (ok) {
+        const bool was = g_in_layer;
+        g_in_layer = true;  // the layer's own dispatches and copies (a replaced dispatch is already inside one)
+        CsState cs;
+        cs_save(ctx, cs);
+        gpu_mark(ctx, kMarkUp);
+        const float p[8] = {static_cast<float>(w), static_cast<float>(h), static_cast<float>(g_any.vel_w) / w,
+                            static_cast<float>(g_any.vel_h) / h, g_any.mul[0], g_any.mul[1], g_any.bias, 0};
+        ctx->UpdateSubresource(g_any.motion_params, 0, nullptr, p, 0, 0);
+        ctx->CSSetShader(g_up.cs, nullptr, 0);
+        ctx->CSSetShaderResources(0, 1, &srv[g_any.velocity_slot]);
+        ctx->CSSetConstantBuffers(0, 1, &g_any.motion_params);
+        ctx->CSSetUnorderedAccessViews(0, 1, &g_up.motion_uav, nullptr);
+        ctx->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        ID3D11UnorderedAccessView* no_uav = nullptr;
+        ID3D11ShaderResourceView* no_srv = nullptr;
+        ctx->CSSetUnorderedAccessViews(0, 1, &no_uav, nullptr);
+        ctx->CSSetShaderResources(0, 1, &no_srv);
+        ID3D11Resource *colour = nullptr, *depth = nullptr;
+        srv[g_any.colour_slot]->GetResource(&colour);
+        srv[g_any.depth_slot]->GetResource(&depth);
+        const ngx::Inputs in = {colour, depth, g_up.motion, g_up.out, w, h, jx, jy, g_up.dirty, srv[g_any.depth_slot]};
+        ok = g_path == kPathVk    ? upvk::evaluate(ctx, in)
+             : g_path == kPathNgx ? ngx::evaluate(ctx, in)
+                                  : up12::evaluate(ctx, in);
+        gpu_mark(ctx, kMarkUpDone);
+        if (!ok) why = "evaluate";
+        // Sharpening writes FP16: only a target of that format takes it.
+        ID3D11ShaderResourceView* sharp =
+            ok && fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? sharpen(ctx, dev, g_up.out_srv, w, h, w, h) : nullptr;
+        if (ok)
+            for (int i = 0; i < nout; ++i)
+                ctx->CopyResource(out[i], sharp ? static_cast<ID3D11Resource*>(g_up.sharp) : g_up.out);
+        gpu_mark(ctx, kMarkDown);
+        cs_restore(ctx, cs);
+        release(colour);
+        release(depth);
+        g_in_layer = was;
+    }
+    // The game's TAA ran in place of ours: our history skipped a frame (a second run leaves it as it is).
+    if (why != kSecond) g_up.dirty = !ok;
+    if (why && g_any.why_logged < 20) {
+        ++g_any.why_logged;
+        logf("taa any: frame %llu left to the game (%s; %d target(s), format %u)", static_cast<unsigned long long>(g_frame), why,
+             nout, static_cast<unsigned>(fmt));
+    }
+    for (int i = 0; i < nout; ++i) release(out[i]);
+    find_release(srv, 16);
+    find_release(rtv, 8);
+    find_release(uav, 8);
+    release(dev);
+    return ok;
+}
+
+// A dispatch: the probe or the replacement when it runs the pass (true: replaced, not to reach the device).
+bool any_dispatch(ID3D11DeviceContext* ctx) {
+    if (!g_any.compute || (g_any.state != 1 && g_any.state != 2) || (g_any.state == 2 && !g_on)) return false;
+    ID3D11ComputeShader* cs = nullptr;
+    ctx->CSGetShader(&cs, nullptr, nullptr);
+    const uint64_t h = ps_hash(reinterpret_cast<uintptr_t>(cs));
+    const bool match = (h ? h : reinterpret_cast<uintptr_t>(cs)) == g_any.shader;
+    release(cs);
+    if (!match) return false;
+    if (g_any.state == 1) {
+        any_probe(ctx, true);
+        return false;
+    }
+    if (any_replace(ctx, true)) {
+        ++g_up.replaced;
+        return true;
+    }
+    ++g_up.skipped;
+    return false;
+}
+
 // Bindings the full-size passes change, saved to be put back as they were.
 struct Saved {
     ID3D11RenderTargetView* rtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
@@ -2050,6 +2560,17 @@ bool on_draw(ID3D11DeviceContext* ctx) {
     const uint64_t h = ps_hash(g_bound_ps);
     if (g_jit.state == 1) jit_on_pass(ctx, h ? h : g_bound_ps, false);
     if (g_mv.state == 1) mv_on_pass(ctx, h ? h : g_bound_ps, false);
+    if (g_any_mode && !g_any.compute && (h ? h : g_bound_ps) == g_any.shader) {
+        if (g_any.state == 1) {
+            any_probe(ctx, false);
+        } else if (g_any.state == 2 && g_on) {
+            if (any_replace(ctx, false)) {
+                ++g_up.replaced;
+                return true;
+            }
+            ++g_up.skipped;
+        }
+    }
     if (h && is_taa(h)) {
         ++g_taa_draws;
         if (!g_first_taa) {
@@ -2101,7 +2622,7 @@ VtHook g_h_map = {kMap, reinterpret_cast<void*>(&hk_Map), 0, {}, {}, nullptr, nu
 VtHook g_h_unmap = {kUnmap, reinterpret_cast<void*>(&hk_Unmap), 0, {}, {}, nullptr, nullptr, false};
 VtHook g_h_update = {kUpdateSubresource, reinterpret_cast<void*>(&hk_Update), 0, {}, {}, nullptr, nullptr, false};
 
-// Q5 step 1 only (taa_find=1): dispatches and copies, for the history loop.
+// Q5 only (taa_find=1 or taa_any=1): dispatches and copies, for the history loop; a TAA dispatch replaced.
 void STDMETHODCALLTYPE hk_Dispatch(ID3D11DeviceContext*, UINT, UINT, UINT);
 void STDMETHODCALLTYPE hk_DispatchIndirect(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
 void STDMETHODCALLTYPE hk_CopyRegion(ID3D11DeviceContext*, ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*,
@@ -2199,15 +2720,25 @@ void STDMETHODCALLTYPE hk_DrawIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, 
 HRESULT STDMETHODCALLTYPE hk_Map(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type, UINT flags,
                                  D3D11_MAPPED_SUBRESOURCE* out) {
     const HRESULT hr = orig<decltype(&hk_Map)>(g_h_map, c)(c, r, sub, type, flags, out);
-    if (c == g_imm && g_view_bytes && type == D3D11_MAP_WRITE_DISCARD && out && SUCCEEDED(hr)) {
+    if (c == g_imm && (g_view_bytes || g_any.jit.bytes) && type == D3D11_MAP_WRITE_DISCARD && out && SUCCEEDED(hr)) {
         D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
         r->GetType(&dim);
         D3D11_BUFFER_DESC bd = {};
         if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) static_cast<ID3D11Buffer*>(r)->GetDesc(&bd);
-        if (bd.ByteWidth == g_view_bytes) {
+        if (g_view_bytes && bd.ByteWidth == g_view_bytes) {
             // A second Map of the same buffer replaces its entry (its Unmap may have bypassed the hook).
             PendingMap* slot = nullptr;
             for (PendingMap& p : g_pending)
+                if (p.buf == r || (!p.buf && !slot)) {
+                    slot = &p;
+                    if (p.buf == r) break;
+                }
+            if (slot) *slot = {r, out->pData};
+        }
+        if (g_any.jit.bytes && bd.ByteWidth == g_any.jit.bytes) {
+            // Q5 step 4: a buffer of the jitter's size; the same rule.
+            JitMap* slot = nullptr;
+            for (JitMap& p : g_jw_pending)
                 if (p.buf == r || (!p.buf && !slot)) {
                     slot = &p;
                     if (p.buf == r) break;
@@ -2231,6 +2762,13 @@ void STDMETHODCALLTYPE hk_Unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT 
                 p = {};
                 break;
             }
+    if (c == g_imm && g_any.jit.bytes)
+        for (JitMap& p : g_jw_pending)
+            if (p.buf == r) {
+                jw_store(r, p.data);
+                p = {};
+                break;
+            }
     orig<decltype(&hk_Unmap)>(g_h_unmap, c)(c, r, sub);
     if (g_active && c == g_imm) repatch_draws(c, kUnmap);
 }
@@ -2238,12 +2776,14 @@ void STDMETHODCALLTYPE hk_Dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT 
     if (g_find_frame && g_active && c == g_imm && !g_in_layer) find_dispatch(c);
     if (g_jit.state == 1 && g_active && c == g_imm && !g_in_layer) jit_dispatch(c);
     if (g_mv.state == 1 && g_active && c == g_imm && !g_in_layer) mv_dispatch(c);
+    if (g_any_mode && g_active && c == g_imm && !g_in_layer && any_dispatch(c)) return;
     orig<decltype(&hk_Dispatch)>(g_h_dispatch, c)(c, x, y, z);
 }
 void STDMETHODCALLTYPE hk_DispatchIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) {
     if (g_find_frame && g_active && c == g_imm && !g_in_layer) find_dispatch(c);
     if (g_jit.state == 1 && g_active && c == g_imm && !g_in_layer) jit_dispatch(c);
     if (g_mv.state == 1 && g_active && c == g_imm && !g_in_layer) mv_dispatch(c);
+    if (g_any_mode && g_active && c == g_imm && !g_in_layer && any_dispatch(c)) return;
     orig<decltype(&hk_DispatchIndirect)>(g_h_dispatch_ind, c)(c, b, o);
 }
 void STDMETHODCALLTYPE hk_CopyRegion(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT ds, UINT x, UINT y, UINT z,
@@ -2271,6 +2811,14 @@ void STDMETHODCALLTYPE hk_Update(ID3D11DeviceContext* c, ID3D11Resource* r, UINT
             memcpy(g_dm_data, data, g_dm_src_bytes);
             g_dm_written = g_frame + 1;
         }
+    }
+    // Q5 step 4: a whole update of a buffer of the jitter's size.
+    if (c == g_imm && g_any.jit.bytes && sub == 0 && !box && data) {
+        D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+        r->GetType(&dim);
+        D3D11_BUFFER_DESC bd = {};
+        if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) static_cast<ID3D11Buffer*>(r)->GetDesc(&bd);
+        if (bd.ByteWidth == g_any.jit.bytes) jw_store(r, data);
     }
     orig<decltype(&hk_Update)>(g_h_update, c)(c, r, sub, box, data, row, depth);
     if (g_active && c == g_imm) repatch_draws(c, kUpdateSubresource);
@@ -2330,6 +2878,11 @@ bool setup(ID3D11DeviceContext* ctx) {
     if (g_jit.state == 1) g_jit.state = 0;
     mv_release();  // the same
     if (g_mv.state == 1) g_mv.state = 0;
+    any_release();  // the same; the probe starts over on this device, a verdict stays
+    if (g_any.state == 1) g_any.state = 0;
+    for (JitWrite& w : g_jw) w = {};
+    for (JitWrite& w : g_jw_known) w = {};
+    for (JitMap& p : g_jw_pending) p = {};
     g_find.reset_all();  // its passes belong to the earlier device too
     g_find_logged = -1;
     upscale_release();
@@ -2339,7 +2892,7 @@ bool setup(ID3D11DeviceContext* ctx) {
     }
     bool ok = true;
     for (VtHook* h : kHooks) ok = vt_hook(*h, ctx, true) && ok;
-    if (config().taa_find)  // diagnostics: a hook that fails leaves the rest of the layer on
+    if (find_on())  // diagnostics: a hook that fails leaves the rest of the layer on
         for (VtHook* h : kFindHooks)
             if (!vt_hook(*h, ctx, true)) logf("taa find: slot %d not hooked; dispatches or copies not followed", h->slot);
     g_imm = ctx;
@@ -2372,7 +2925,7 @@ void parse_hashes() {
 void taa_on_shader(const void* ps, uint64_t hash) {
     // With the TAA hashes known (an Unreal game the app scanned), shaders are remembered even with the
     // upscaler off, so it can be turned on while the game runs.
-    if (!(config().taa_probe || config().taa_find || config().upscaler || config().taa_ps[0]) || !ps) return;
+    if (!(config().taa_probe || find_on() || config().upscaler || config().taa_ps[0]) || !ps) return;
     static std::atomic<PsEntry*> s_table{nullptr};
     PsEntry* t = s_table.load(std::memory_order_acquire);
     if (!t) {
@@ -2399,7 +2952,7 @@ void taa_on_shader(const void* ps, uint64_t hash) {
     g_ps_full.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool taa_wanted() { return config().taa_probe || config().taa_find || config().upscaler || g_on || g_up.tried; }
+bool taa_wanted() { return config().taa_probe || find_on() || config().upscaler || g_on || g_up.tried; }
 
 bool taa_can_upscale() {
     const Config& c = config();
@@ -2414,11 +2967,13 @@ void taa_present(IDXGISwapChain* chain) {
     ID3D11DeviceContext* const ctx = chain_context(chain);
     if (!g_active) {
         parse_hashes();
-        g_failed = (g_ntaa == 0 && !config().taa_find) || !ctx || !setup(ctx);
+        g_any_mode = config().taa_any && g_ntaa == 0;
+        g_failed = (g_ntaa == 0 && !find_on()) || !ctx || !setup(ctx);
         g_active = !g_failed;
-        logf("taa: %s (%d shader hashes%s%s)", g_active ? "hooks on" : "off, no hashes, device or hooks", g_ntaa,
-             config().taa_probe ? ", probe" : "", config().upscaler ? ", upscaler" : "");
-        if (g_active && config().taa_find)
+        logf("taa: %s (%d shader hashes%s%s%s)", g_active ? "hooks on" : "off, no hashes, device or hooks", g_ntaa,
+             config().taa_probe ? ", probe" : "", config().upscaler ? ", upscaler" : "",
+             g_any_mode ? ", any engine (taa_any)" : config().taa_any ? "; taa_any ignored: the TAA hashes are known" : "");
+        if (g_active && find_on())
             logf("taa find: on; %llu windows of %llu frames from frame %llu, every %llu", static_cast<unsigned long long>(kFindWindows),
                  static_cast<unsigned long long>(kFindFrames), static_cast<unsigned long long>(kFindStart),
                  static_cast<unsigned long long>(kFindEvery));
@@ -2431,7 +2986,7 @@ void taa_present(IDXGISwapChain* chain) {
         logf("taa probe: presents from another device, hooking its context");
         setup(ctx);
     }
-    if (config().upscaler || config().taa_find) {
+    if (config().upscaler || find_on()) {
         DXGI_SWAP_CHAIN_DESC sd;
         if (SUCCEEDED(chain->GetDesc(&sd))) g_out_w = sd.BufferDesc.Width, g_out_h = sd.BufferDesc.Height;
     }
@@ -2457,7 +3012,8 @@ void taa_present(IDXGISwapChain* chain) {
         }
     }
     g_on = config().upscaler;
-    if (config().upscaler && !g_up.tried && g_layout_found) {  // its shader needs the view buffer rows
+    if (config().upscaler && !g_up.tried && (g_any_mode ? g_any.state == 2 : g_layout_found)) {
+        // Its shader needs the view buffer rows (Unreal 4) or the velocity's encoding (Q5 step 4).
         // The shader compile and the DLSS start (hundreds of ms) at a Present, not in a TAA draw.
         ID3D11Device* dev = nullptr;
         ctx->GetDevice(&dev);
@@ -2524,11 +3080,13 @@ void taa_present(IDXGISwapChain* chain) {
     for (int& n : g_repatch_by) n = 0;
     g_repatch_failed = g_remap_failed = false;
     for (PendingMap& p : g_pending) p = {};  // a Map left open past Present is not trusted
-    if (config().taa_find) jit_present(g_imm);
-    if (config().taa_find) mv_present(g_imm);
+    for (JitMap& p : g_jw_pending) p = {};
+    if (find_on()) jit_present(g_imm);
+    if (find_on()) mv_present(g_imm);
+    if (g_any_mode) any_present(g_imm);
     ++g_frame;
     g_capture = false;
-    if (config().taa_find && g_frame >= kFindStart) {
+    if (find_on() && g_frame >= kFindStart) {
         const uint64_t d = g_frame - kFindStart;
         const bool was = g_find_frame;
         g_find_frame = d / kFindEvery < kFindWindows && d % kFindEvery < kFindFrames;
@@ -2565,11 +3123,11 @@ void taa_after_present() {
         static int s_logged = 0;
         if (s_logged++ < 5) logf("taa probe: immediate context moved to vtable %08x, hooking it", short_ptr(vt));
         for (VtHook* h : kHooks) vt_hook(*h, g_imm, true);
-        if (config().taa_find)
+        if (find_on())
             for (VtHook* h : kFindHooks) vt_hook(*h, g_imm, true);
         return;
     }
-    if (config().taa_find && g_find_frame)
+    if (find_on() && (g_find_frame || (g_any_mode && g_any.compute && (g_any.state == 1 || g_any.state == 2))))
         for (VtHook* h : kFindHooks) vt_rehook(*h, g_imm);  // diagnostics: a slot held by another hook stays
     static int s_failed = 0;
     for (VtHook* h : kHooks) {

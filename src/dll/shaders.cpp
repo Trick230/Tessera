@@ -189,7 +189,7 @@ HRESULT STDMETHODCALLTYPE hk_create(ID3D11Device* self, const void* code, SIZE_T
             if (out && *out) taa_on_shader(*out, record.bytes);
         }
         if constexpr (Stage == TESSERA_STAGE_CS) {
-            if (out && *out && config().taa_find) taa_on_shader(*out, record.bytes);  // Q5: a TAA pass may be a dispatch
+            if (out && *out && (config().taa_find || (config().taa_any && !config().taa_ps[0]))) taa_on_shader(*out, record.bytes);  // Q5: a TAA pass may be a dispatch
         }
         if constexpr (Stage == TESSERA_STAGE_PS) {
             if (out && *out) taa_on_shader(*out, record.bytes);

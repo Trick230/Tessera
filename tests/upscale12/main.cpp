@@ -10,6 +10,7 @@
 //   upscale12_test.exe find: any engine's TAA pass by its history loop (taa_find.h) in synthetic frames
 //   upscale12_test.exe jitter: the jitter in a pass's constants (jitter_find.h) in synthetic series
 //   upscale12_test.exe motion: the velocity encoding probe (motion_find.h) on synthetic sums and images
+//   upscale12_test.exe any: Q5 step 4's probe and velocity conversion (any_find.h) on synthetic sums and images
 // Exit 0: the output is the input's size x1.5 and its mean colour matches the
 // input's; 2: the backend is not available here (skipped); 1: failure.
 #include <windows.h>
@@ -30,6 +31,7 @@
 #include "taa_find.h"
 #include "jitter_find.h"
 #include "motion_find.h"
+#include "any_find.h"
 
 #include <d3dcompiler.h>
 
@@ -526,6 +528,232 @@ int motion_test() {
     printf("%s motion: %d wrong\n", bad ? "FAIL" : "PASS", bad);
     return bad ? 1 : 0;
 }
+
+// `any`: Q5 step 4 (any_find.h). First the vote on synthetic sums: a jitter convention ahead of the rest is
+// clear, reversed Z and a complete velocity pass, an Unreal-like frame (standard depth here, velocity 0
+// where the camera alone moved) fails both. Then the probe shader on a 256x192 FP16 history (the pattern
+// unjittered) and this frame's colour moved by a known motion and shifted by a known jitter J (colour at p
+// = history at p + motion - J), with its R32 depth: a Unity-like case (R16G16_FLOAT "UV x+ y+", jitter in
+// UV with J = (x w, -y h), reversed Z) must give "x+ y-", reversed Z and no partial velocity; an Unreal-like
+// one (R16G16_UNORM "2x UV x- y+" written only in a block, the camera moving everywhere, standard depth)
+// must give a standard depth and partial velocity. Last, the conversion for the upscaler
+// (kAnyMotionCs) of both encodings, in pixels. A hardware device, else WARP (the CI runner has no GPU).
+int any_test() {
+    using tessera::AnyVote;
+    using tessera::kAnySums;
+    char name[32], other[32];
+    int bad = 0;
+    {
+        uint32_t s[kAnySums];
+        AnyVote a = {};
+        for (int f = 0; f < 40; ++f) {
+            for (int c = 0; c < 9; ++c) s[c] = 50000;
+            s[3] = 20000, s[1] = 40000, s[7] = 30000;
+            s[9] = 3000, s[10] = 2900, s[11] = 100, s[12] = 3000, s[13] = 500, s[14] = 9000, s[15] = 40000, s[16] = 2500;
+            a.add(s, f % 2 ? 0.3f : -0.3f, 0.2f);
+        }
+        int x, y;
+        a.best(false, &x, &y);
+        const bool ok_a = x == 3 && a.jitter_clear(false) && a.depth() == 1 && !a.velocity_partial();
+        printf("any vote: %d counted, first %s %.2f, next %s %.2f, depth %d, partial %d: %s\n", a.counted,
+               tessera::jitter_name(x, name, sizeof name), a.mean(x), tessera::jitter_name(y, other, sizeof other), a.mean(y),
+               a.depth(), a.velocity_partial(), ok_a ? "ok" : "WRONG");
+        AnyVote b = {};
+        for (int f = 0; f < 40; ++f) {
+            for (int c = 0; c < 9; ++c) s[c] = 50000;
+            s[9] = 4500, s[10] = 100, s[11] = 4400, s[12] = 200000, s[13] = 2000, s[14] = 9000, s[15] = 40000, s[16] = 2500;
+            b.add(s, 0.3f, 0.3f);
+        }
+        const bool ok_b = !b.jitter_clear(false) && b.depth() == -1 && b.velocity_partial();
+        printf("any vote, Unreal-like: clear %d, depth %d, partial %d: %s\n", b.jitter_clear(false), b.depth(),
+               b.velocity_partial(), ok_b ? "ok" : "WRONG");
+        bad += !ok_a + !ok_b;
+    }
+    if (bad) {
+        printf("FAIL any: the vote\n");
+        return 1;
+    }
+    constexpr UINT kW = 256, kH = 192, kFrames = 12;
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    const D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx)) &&
+        FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+        printf("SKIP no D3D11 device\n");
+        return 2;
+    }
+    HMODULE dc = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto compile = dc ? reinterpret_cast<pD3DCompile>(GetProcAddress(dc, "D3DCompile")) : nullptr;
+    ID3D11ComputeShader *cs = nullptr, *conv = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        ID3DBlob *code = nullptr, *errors = nullptr;
+        const char* src = i ? tessera::kAnyMotionCs : tessera::kAnyProbeCs;
+        const size_t n = i ? sizeof tessera::kAnyMotionCs - 1 : sizeof tessera::kAnyProbeCs - 1;
+        if (!compile || FAILED(compile(src, n, "any", nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                                       &code, &errors)) ||
+            FAILED(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, i ? &conv : &cs))) {
+            printf("FAIL any shader: %s\n", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "no compiler");
+            return 1;
+        }
+        code->Release();
+    }
+    static uint16_t hist[kW * kH * 4], colour[kW * kH * 4], vel[kW * kH * 2];
+    static float depth[kW * kH];
+    for (UINT y = 0; y < kH; ++y)
+        for (UINT x = 0; x < kW; ++x)
+            for (int ch = 0; ch < 4; ++ch)
+                hist[(y * kW + x) * 4 + ch] = half(ch < 3 ? motion_pattern(static_cast<float>(x), static_cast<float>(y)) : 1.0f);
+    ID3D11Texture2D* hist_tex = tex(dev, kW, kH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE, hist, kW * 8);
+    ID3D11Texture2D* colour_tex = tex(dev, kW, kH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE, nullptr, 0);
+    ID3D11Texture2D* vel_unorm = tex(dev, kW, kH, DXGI_FORMAT_R16G16_UNORM, D3D11_BIND_SHADER_RESOURCE, nullptr, 0);
+    ID3D11Texture2D* vel_float = tex(dev, kW, kH, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE, nullptr, 0);
+    ID3D11Texture2D* depth_tex = tex(dev, kW, kH, DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_SHADER_RESOURCE, nullptr, 0);
+    ID3D11Texture2D* motion = tex(dev, kW, kH, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_UNORDERED_ACCESS, nullptr, 0);
+    D3D11_TEXTURE2D_DESC md = {};
+    if (motion) motion->GetDesc(&md);
+    md.Usage = D3D11_USAGE_STAGING, md.BindFlags = 0, md.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Texture2D* motion_st = nullptr;
+    ID3D11ShaderResourceView *hist_srv = nullptr, *colour_srv = nullptr, *unorm_srv = nullptr, *float_srv = nullptr, *depth_srv = nullptr;
+    ID3D11UnorderedAccessView* motion_uav = nullptr;
+    D3D11_SHADER_RESOURCE_VIEW_DESC dv = {};
+    dv.Format = DXGI_FORMAT_R32_FLOAT;
+    dv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    dv.Texture2D.MipLevels = 1;
+    D3D11_SAMPLER_DESC smp = {};
+    smp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    smp.AddressU = smp.AddressV = smp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    smp.MaxLOD = D3D11_FLOAT32_MAX;
+    ID3D11SamplerState* linear = nullptr;
+    D3D11_BUFFER_DESC pd = {48, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    D3D11_BUFFER_DESC bd = {kAnySums * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                            D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+    D3D11_BUFFER_DESC rd = {kAnySums * 4, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_TYPELESS;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = kAnySums;
+    ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    ID3D11Buffer *params = nullptr, *sums = nullptr, *st = nullptr;
+    ID3D11UnorderedAccessView* uav = nullptr;
+    if (!hist_tex || !colour_tex || !vel_unorm || !vel_float || !depth_tex || !motion ||
+        FAILED(dev->CreateTexture2D(&md, nullptr, &motion_st)) ||
+        FAILED(dev->CreateUnorderedAccessView(motion, nullptr, &motion_uav)) ||
+        FAILED(dev->CreateShaderResourceView(hist_tex, nullptr, &hist_srv)) ||
+        FAILED(dev->CreateShaderResourceView(colour_tex, nullptr, &colour_srv)) ||
+        FAILED(dev->CreateShaderResourceView(vel_unorm, nullptr, &unorm_srv)) ||
+        FAILED(dev->CreateShaderResourceView(vel_float, nullptr, &float_srv)) ||
+        FAILED(dev->CreateShaderResourceView(depth_tex, &dv, &depth_srv)) ||
+        FAILED(dev->CreateSamplerState(&smp, &linear)) || FAILED(dev->CreateBuffer(&pd, nullptr, &params)) ||
+        FAILED(dev->CreateBuffer(&bd, nullptr, &sums)) || FAILED(dev->CreateUnorderedAccessView(sums, &ud, &uav)) ||
+        FAILED(dev->CreateBuffer(&rd, nullptr, &st))) {
+        printf("FAIL any textures\n");
+        return 1;
+    }
+    struct Case {
+        const char* what;
+        bool unorm;
+        int encoding;       // motion_find.h's candidate the velocity is written in
+        bool block_only;    // velocity written only in a block (the rest 0 though the camera moves)
+        bool reversed;
+        float unit[2];      // raw jitter to J in pixels, with the engine's sign
+        float unit_px[2];   // what the layer multiplies the raw jitter by before the probe (positive)
+        int want_jitter;    // candidate expected, 0 = not checked
+        bool want_partial;
+    } cases[] = {{"Unity-like", false, 9, false, true, {kW * 1.0f, -1.0f * kH}, {kW * 1.0f, kH * 1.0f}, 3, false},
+                 {"Unreal-like", true, 14, true, false, {kW * 0.5f, kH * 0.5f}, {kW * 0.5f, kH * 0.5f}, 0, true}};
+    const float motions[kFrames][2] = {{3.2f, -1.7f}, {-2.5f, 2.1f}, {4.0f, 1.3f}, {-1.8f, -3.1f}, {2.7f, 2.9f}, {-3.6f, 1.2f},
+                                       {1.4f, -2.6f}, {-1.3f, 3.4f}, {2.2f, 1.9f}, {-2.9f, -1.1f}, {3.3f, 2.4f}, {-1.6f, 2.8f}};
+    const float jitter_px[8][2] = {{0.25f, -0.17f}, {-0.31f, 0.28f}, {0.38f, 0.05f}, {-0.12f, -0.36f},
+                                   {0.19f, 0.33f}, {-0.42f, -0.21f}, {0.06f, 0.41f}, {-0.27f, 0.14f}};
+    for (const Case& k : cases) {
+        const int e = k.encoding - 1, scale = e / 4;
+        const float mul[2] = {(scale == 0 ? 1.0f : scale == 1 ? kW * 0.5f : scale == 2 ? kW * 1.0f : kW * 2.0f) * ((e & 1) ? -1.0f : 1.0f),
+                              (scale == 0 ? 1.0f : scale == 1 ? kH * 0.5f : scale == 2 ? kH * 1.0f : kH * 2.0f) * ((e & 2) ? -1.0f : 1.0f)};
+        const float bias = k.unorm ? 0.5f : 0.0f;
+        for (UINT i = 0; i < kW * kH; ++i) depth[i] = k.reversed ? 0.02f + 0.001f * (i % 7) : 0.97f + 0.001f * (i % 7);
+        ctx->UpdateSubresource(depth_tex, 0, nullptr, depth, kW * 4, 0);
+        AnyVote v = {};
+        for (int round = 0; round < 4; ++round)
+            for (UINT f = 0; f < kFrames; ++f) {
+                const float mx = motions[f][0], my = motions[f][1];
+                const float* j = jitter_px[(f + round * 3) % 8];  // J in pixels
+                const float raw[2] = {j[0] / k.unit[0], j[1] / k.unit[1]};
+                for (UINT y = 0; y < kH; ++y)
+                    for (UINT x = 0; x < kW; ++x) {
+                        const float c = motion_pattern(static_cast<float>(x) + mx - j[0], static_cast<float>(y) + my - j[1]);
+                        for (int ch = 0; ch < 4; ++ch) colour[(y * kW + x) * 4 + ch] = half(ch < 3 ? c : 1.0f);
+                        const bool written = !k.block_only || (x >= 64 && x < 160 && y >= 48 && y < 144);
+                        const float enc[2] = {bias + mx / mul[0], bias + my / mul[1]};
+                        for (int ch = 0; ch < 2; ++ch)
+                            vel[(y * kW + x) * 2 + ch] =
+                                !written ? 0 : k.unorm ? static_cast<uint16_t>(enc[ch] * 65535.0f + 0.5f) : half(enc[ch]);
+                    }
+                ctx->UpdateSubresource(colour_tex, 0, nullptr, colour, kW * 8, 0);
+                ctx->UpdateSubresource(k.unorm ? vel_unorm : vel_float, 0, nullptr, vel, kW * 4, 0);
+                const float jx = raw[0] * k.unit_px[0], jy = raw[1] * k.unit_px[1];
+                const float p[12] = {kW, kH, 1.0f / kW, 1.0f / kH, kW, kH, bias, 4, mul[0], mul[1], jx, jy};
+                ctx->UpdateSubresource(params, 0, nullptr, p, 0, 0);
+                ID3D11ShaderResourceView* in[4] = {colour_srv, hist_srv, k.unorm ? unorm_srv : float_srv, depth_srv};
+                ctx->CSSetShader(cs, nullptr, 0);
+                ctx->CSSetShaderResources(0, 4, in);
+                ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+                ctx->CSSetSamplers(0, 1, &linear);
+                ctx->CSSetConstantBuffers(0, 1, &params);
+                const UINT zero[4] = {};
+                ctx->ClearUnorderedAccessViewUint(uav, zero);
+                ctx->Dispatch((kW + 31) / 32, (kH + 31) / 32, 1);
+                ctx->CopyResource(st, sums);
+                D3D11_MAPPED_SUBRESOURCE map = {};
+                if (FAILED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &map))) return printf("FAIL any readback\n"), 1;
+                uint32_t s[kAnySums];
+                memcpy(s, map.pData, sizeof s);
+                ctx->Unmap(st, 0);
+                v.add(s, jx, jy);
+            }
+        int a, b;
+        v.best(false, &a, &b);
+        // Unreal-like: the unwritten velocity spoils most samples, so the jitter is not required there.
+        const bool ok = (!k.want_jitter || (a == k.want_jitter && v.jitter_clear(false))) && v.depth() == (k.reversed ? 1 : -1) &&
+                        v.velocity_partial() == k.want_partial;
+        printf("any %s: %d counted, jitter first %s %.3f, next %s %.3f, %s; depth %d; %d with motion, velocity 0 at %llu (error %.1f), written at %llu (error %.1f), partial %d: %s\n",
+               k.what, v.counted, tessera::jitter_name(a, name, sizeof name), v.mean(a), tessera::jitter_name(b, other, sizeof other),
+               v.mean(b), v.jitter_clear(false) ? "clear" : "not clear", v.depth(), v.moving,
+               static_cast<unsigned long long>(v.zero_n), v.zero_n ? static_cast<double>(v.zero_err) / v.zero_n : 0.0,
+               static_cast<unsigned long long>(v.move_n), v.move_n ? static_cast<double>(v.move_err) / v.move_n : 0.0,
+               v.velocity_partial(), ok ? "ok" : "WRONG");
+        bad += !ok;
+        // The conversion for the upscaler, from the last frame's velocity: pixels to the last position, 0 where unwritten.
+        const float cp[8] = {kW, kH, 1, 1, mul[0], mul[1], bias, 0};
+        ctx->UpdateSubresource(params, 0, nullptr, cp, 0, 0);
+        ID3D11ShaderResourceView* vin = k.unorm ? unorm_srv : float_srv;
+        ctx->CSSetShader(conv, nullptr, 0);
+        ctx->CSSetShaderResources(0, 1, &vin);
+        ctx->CSSetUnorderedAccessViews(0, 1, &motion_uav, nullptr);
+        ctx->CSSetConstantBuffers(0, 1, &params);
+        ctx->Dispatch((kW + 7) / 8, (kH + 7) / 8, 1);
+        ctx->CopyResource(motion_st, motion);
+        D3D11_MAPPED_SUBRESOURCE mm = {};
+        if (FAILED(ctx->Map(motion_st, 0, D3D11_MAP_READ, 0, &mm))) return printf("FAIL any motion readback\n"), 1;
+        int wrong = 0;
+        float worst = 0;
+        for (UINT y = 0; y < kH; ++y)
+            for (UINT x = 0; x < kW; ++x) {
+                const uint16_t* m = reinterpret_cast<const uint16_t*>(static_cast<const char*>(mm.pData) + y * mm.RowPitch) + x * 2;
+                const bool written = !k.block_only || (x >= 64 && x < 160 && y >= 48 && y < 144);
+                const float want[2] = {written ? motions[kFrames - 1][0] : 0.0f, written ? motions[kFrames - 1][1] : 0.0f};
+                for (int ch = 0; ch < 2; ++ch) {
+                    const float d = fabsf(from_half(m[ch]) - want[ch]);
+                    worst = d > worst ? d : worst;
+                    wrong += d > 0.05f;
+                }
+            }
+        ctx->Unmap(motion_st, 0);
+        printf("any %s motion conversion: largest error %.4f px, %d values off: %s\n", k.what, worst, wrong, wrong ? "WRONG" : "ok");
+        bad += wrong != 0;
+    }
+    printf("%s any: %d wrong\n", bad ? "FAIL" : "PASS", bad);
+    return bad ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -534,6 +762,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "find") == 0) return find_test();
     if (argc > 1 && strcmp(argv[1], "jitter") == 0) return jitter_test();
     if (argc > 1 && strcmp(argv[1], "motion") == 0) return motion_test();
+    if (argc > 1 && strcmp(argv[1], "any") == 0) return any_test();
     const int backend = argc > 1 ? atoi(argv[1]) : 2;
     const bool inplace = argc > 2 && strcmp(argv[2], "inplace") == 0;
     const bool dxvk = argc > 2 && strcmp(argv[2], "dxvk") == 0;

@@ -280,7 +280,16 @@ design, the one exception to "invisible". Never in anti-cheat games (the app onl
   Step 3 built as the motion probe (`motion_find.h`, logs `taa motion:`) and checked on synthetic frames
   (`upscale12_test motion`): the correct encoding's error is about 0.04 of no motion's, the next best 0.55
   or more. Not yet run in a game: expected FF7 Remake "2x UV x- y+" (Unreal 4's (enc - 0.5) * 4 clip
-  space); P-06 unknown. Next: step 3 in FF7 Remake and P-06, then step 4.
+  space); P-06 unknown. Step 4 built as `taa_any=1` (`any_find.h`, in a game without TAA hashes): after
+  steps 2-3, a probe of its own settles from the images the jitter's sign and scale (J such that the colour
+  at p shows the history at p + motion - J, the convention the Unreal 4 path passes), the depth's direction
+  (reversed Z only for now) and whether the velocity covers the camera (Unreal 4's does not: it stays on
+  its own path); the pass is replaced only when all hold and it runs once a frame. The jitter is read on
+  the CPU as the game writes its buffer (Map or UpdateSubresource), the velocity converted to pixels, the
+  upscaler run at native size and copied into every target of the pass. Checked so far on synthetic
+  frames only (`upscale12_test any`); not built here (no Windows SDK in the cloud session) nor run in a
+  game. Next: step 3 in FF7 Remake and P-06, then `taa_any` in P-06; camera cuts (an error jump) and
+  standard depth later.
 
 ### Infrastructure and coexistence (C)
 
