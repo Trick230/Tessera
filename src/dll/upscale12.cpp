@@ -488,9 +488,13 @@ bool init(ID3D11Device* dev, int backend) {
     return true;
 }
 
-bool prepare(ID3D11DeviceContext*, unsigned max_render_w, unsigned max_render_h, unsigned out_w, unsigned out_h) {
+static bool s_inverted = true;  // the depth direction the upscaler was made for
+
+bool prepare(ID3D11DeviceContext*, unsigned max_render_w, unsigned max_render_h, unsigned out_w, unsigned out_h,
+             bool depth_inverted) {
     if (!g_ok) return false;
-    const bool same = max_render_w == g_rw && max_render_h == g_rh && out_w == g_ow && out_h == g_oh;
+    const bool same = max_render_w == g_rw && max_render_h == g_rh && out_w == g_ow && out_h == g_oh &&
+                      depth_inverted == s_inverted;
     if (same && (g_ffx || g_xess_ready)) return true;
     if (max_render_w == g_fail_w && max_render_h == g_fail_h && !g_ffx && !g_xess_ready) return false;
     if (g_backend == kXess && g_xess_status(g_xess) == kXessInProgress) return false;  // shaders still building
@@ -510,7 +514,9 @@ bool prepare(ID3D11DeviceContext*, unsigned max_render_w, unsigned max_render_h,
         const bool fsr4 = g_backend == kFsr4 && (ov.id = fsr4_version()) != 0;
         FfxCreateUpscale cd = {};
         cd.header = {kFfxCreateUpscale, fsr4 ? &ov.header : &be.header};
-        cd.flags = kFfxHdr | kFfxDepthInverted | kFfxDepthInfinite | kFfxAutoExposure | kFfxDynamicResolution;
+        // A standard depth buffer: neither inverted nor infinite (its far plane is finite).
+        cd.flags = kFfxHdr | (depth_inverted ? kFfxDepthInverted | kFfxDepthInfinite : 0u) | kFfxAutoExposure |
+                   kFfxDynamicResolution;
         cd.max_render = {max_render_w, max_render_h};
         cd.max_upscale = {out_w, out_h};
         cd.message = &on_ffx_message;
@@ -537,7 +543,7 @@ bool prepare(ID3D11DeviceContext*, unsigned max_render_w, unsigned max_render_h,
         XessInit ip = {};
         ip.output = {out_w, out_h};
         ip.quality = best->quality;
-        ip.flags = kXessInvertedDepth | kXessAutoExposure;
+        ip.flags = (depth_inverted ? kXessInvertedDepth : 0u) | kXessAutoExposure;
         ip.creation_mask = ip.visible_mask = 1;
         const int r = g_xess_init(g_xess, &ip);
         ok = r == kXessOk;
@@ -560,7 +566,9 @@ bool prepare(ID3D11DeviceContext*, unsigned max_render_w, unsigned max_render_h,
         return false;
     }
     g_rw = max_render_w, g_rh = max_render_h, g_ow = out_w, g_oh = out_h;
-    logf("upscaler: %s %ux%u -> %ux%u", name(), max_render_w, max_render_h, out_w, out_h);
+    s_inverted = depth_inverted;
+    logf("upscaler: %s %ux%u -> %ux%u%s", name(), max_render_w, max_render_h, out_w, out_h,
+         depth_inverted ? "" : " (standard depth)");
     return true;
 }
 
@@ -638,10 +646,11 @@ bool evaluate(ID3D11DeviceContext* ctx, const ngx::Inputs& in) {
         d.pre_exposure = 1.0f;
         d.reset = in.reset;
         // Unreal: reversed infinite depth in centimetres; the vertical field of view is not read (60 degrees).
-        d.camera_near = 10.0f;
-        d.camera_far = 3.0e38f;
+        // A standard depth buffer (Q5, an engine not known): a finite far plane, in metres (a guess).
+        d.camera_near = s_inverted ? 10.0f : 0.1f;
+        d.camera_far = s_inverted ? 3.0e38f : 1000.0f;
         d.fov_y = 1.0472f;
-        d.meters_per_unit = 0.01f;
+        d.meters_per_unit = s_inverted ? 0.01f : 1.0f;
         const uint32_t r = g_ffx_dispatch(&g_ffx, &d.header);
         if (r != 0) {
             static int s_logged = 0;
@@ -732,7 +741,7 @@ bool init(ID3D11Device*, int) {
     logf("upscaler: FSR and XeSS need a 64-bit game");
     return false;
 }
-bool prepare(ID3D11DeviceContext*, unsigned, unsigned, unsigned, unsigned) { return false; }
+bool prepare(ID3D11DeviceContext*, unsigned, unsigned, unsigned, unsigned, bool) { return false; }
 bool evaluate(ID3D11DeviceContext*, const ngx::Inputs&) { return false; }
 bool files_present(int) { return false; }
 ID3D11Texture2D* shared_output(unsigned, unsigned, DXGI_FORMAT) { return nullptr; }

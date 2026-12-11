@@ -154,6 +154,7 @@ struct Tag {
 struct Config {
     int backend, preset;
     uint32_t rw, rh, ow, oh;
+    uint32_t flags;  // kStandardDepth
     uint64_t marker;
     uint32_t gen;  // bumped on every change
 };
@@ -184,6 +185,7 @@ int g_next_slot = 0;
 uint64_t g_serial = 0;  // recordings started
 uint32_t g_made_gen = 0;  // the config the upscaler was made for
 uint32_t g_made_ow = 0, g_made_oh = 0;  // its output size (the output texture may be larger)
+uint32_t g_made_flags = 0;               // its configure flags (kStandardDepth)
 int g_made_backend = 0;
 bool g_failed = false;
 bool g_ready = false;              // the upscaler of g_made_gen can record
@@ -491,6 +493,7 @@ void set_state() {
 void make_upscaler(const Config& c) {
     g_made_gen = c.gen;
     g_made_ow = c.ow, g_made_oh = c.oh;
+    g_made_flags = c.flags;
     g_drops.store(0, std::memory_order_relaxed);
     if (!ring_idle(1000)) {  // the old one's work first; never released under the GPU
         logf("upscaler (Vulkan): our queue is still busy; %s off", backend_name(c.backend));
@@ -505,7 +508,8 @@ void make_upscaler(const Config& c) {
         FfxBackendVk be = {{kFfxBackendVk, nullptr}, g_device, g_app_phys, reinterpret_cast<PFN_Void (*)(void*, const char*)>(g_gdpa)};
         FfxCreateUpscale cd = {};
         cd.header = {kFfxCreateUpscale, &be.header};
-        cd.flags = kFfxHdr | kFfxDepthInverted | kFfxDepthInfinite | kFfxAutoExposure | kFfxDynamicResolution;
+        cd.flags = kFfxHdr | ((c.flags & kStandardDepth) ? 0u : kFfxDepthInverted | kFfxDepthInfinite) | kFfxAutoExposure |
+                   kFfxDynamicResolution;
         cd.max_render = {c.rw, c.rh};
         cd.max_upscale = {c.ow, c.oh};
         cd.message = &on_ffx_message;
@@ -525,7 +529,7 @@ void make_upscaler(const Config& c) {
             return;
         }
         if (g_xess_set_log) g_xess_set_log(g_xess, 2, &on_xess_log);
-        r = g_xess_build(g_xess, 0, false, kXessInvertedDepth | kXessAutoExposure);
+        r = g_xess_build(g_xess, 0, false, ((c.flags & kStandardDepth) ? 0u : kXessInvertedDepth) | kXessAutoExposure);
         if (r != kXessOk) {
             logf("upscaler (Vulkan): XeSS pipelines not built (%d)", r);
             return;
@@ -559,7 +563,7 @@ void finish_upscaler(const Config& c) {
     for (const XessMode& m : kXessModes)
         if (fabsf(m.ratio - ratio) < fabsf(best->ratio - ratio)) best = &m;
     ip.quality = best->quality;
-    ip.flags = kXessInvertedDepth | kXessAutoExposure;
+    ip.flags = ((c.flags & kStandardDepth) ? 0u : kXessInvertedDepth) | kXessAutoExposure;
     const int r = st == kXessOk ? g_xess_init(g_xess, &ip) : st;
     if (r != kXessOk) {
         logf("upscaler (Vulkan): XeSS %ux%u not initialised (%d)", c.ow, c.oh, r);
@@ -681,7 +685,8 @@ using NgxShutdownFn = uint32_t (*)(Handle device);
 bool ngx_failed(uint32_t r) { return (r & 0xFFF00000u) == 0xBAD00000u; }
 constexpr char kNgxProject[] = "6f1c2a7e-3b5d-4e8a-9c21-7d4b0e5f3a19";  // Tessera's own (as ngx.cpp)
 constexpr int kNgxApiVersion = 0x15, kNgxSuperSampling = 1, kNgxQualityMax = 2, kNgxQualityDlaa = 5;
-constexpr int kNgxFlags = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 6);  // HDR, low-res MV, inverted depth, auto exposure
+constexpr int kNgxFlags = (1 << 0) | (1 << 1) | (1 << 6);  // HDR, low-res MV, auto exposure
+constexpr int kNgxDepthInverted = 1 << 3;
 
 HMODULE g_ngx_rt = nullptr;
 NgxInitFn g_ngx_init = nullptr;
@@ -785,7 +790,7 @@ bool make_ngx(const Config& c) {
     p->Set("OutWidth", c.ow);
     p->Set("OutHeight", c.oh);
     p->Set("PerfQualityValue", dlaa ? kNgxQualityDlaa : kNgxQualityMax);
-    p->Set("DLSS.Feature.Create.Flags", kNgxFlags);
+    p->Set("DLSS.Feature.Create.Flags", kNgxFlags | ((c.flags & kStandardDepth) ? 0 : kNgxDepthInverted));
     p->Set("DLSS.Enable.Output.Subrects", 0);
     if (const unsigned preset = static_cast<unsigned>(c.preset)) {
         static const char* const kModes[] = {"DLAA", "Quality", "Balanced", "Performance", "UltraPerformance", "UltraQuality"};
@@ -878,10 +883,12 @@ bool record(Handle cmd, const Request& q) {
         d.pre_exposure = 1.0f;
         d.reset = q.reset != 0;
         // Unreal: reversed infinite depth in centimetres; the vertical field of view is not read (60 degrees).
-        d.camera_near = 10.0f;
-        d.camera_far = 3.0e38f;
+        // A standard depth buffer (Q5, an engine not known): a finite far plane, in metres (a guess).
+        const bool standard = (g_made_flags & kStandardDepth) != 0;
+        d.camera_near = standard ? 0.1f : 10.0f;
+        d.camera_far = standard ? 1000.0f : 3.0e38f;
         d.fov_y = 1.0472f;
-        d.meters_per_unit = 0.01f;
+        d.meters_per_unit = standard ? 1.0f : 0.01f;
         const uint32_t r = g_ffx_dispatch(&g_ffx, &d.header);
         if (r != 0) {
             static int s_logged = 0;
@@ -986,14 +993,14 @@ void copy_image2khr(Handle cmd, const CopyImageInfo2* info) {
 }
 
 // ---- The table the D3D11 layer calls ----
-bool api_configure(int backend, int preset, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, uint64_t marker,
-                   void* instance, void* phys) {
+bool api_configure(int backend, int preset, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, uint32_t flags,
+                   uint64_t marker, void* instance, void* phys) {
     AcquireSRWLockExclusive(&g_lock);
     const bool have = g_device != nullptr;
     if (have && instance && phys) g_app_instance = instance, g_app_phys = phys;
     if (have && (g_cfg.backend != backend || g_cfg.preset != preset || g_cfg.rw != rw || g_cfg.rh != rh || g_cfg.ow != ow || g_cfg.oh != oh ||
-                 g_cfg.marker != marker))
-        g_cfg = {backend, preset, rw, rh, ow, oh, marker, g_cfg.gen + 1};
+                 g_cfg.flags != flags || g_cfg.marker != marker))
+        g_cfg = {backend, preset, rw, rh, ow, oh, flags, marker, g_cfg.gen + 1};
     const Config c = g_cfg;
     ReleaseSRWLockExclusive(&g_lock);
     if (!have) return false;

@@ -9,7 +9,9 @@ namespace tessera::upvk {
 // DXVK's interop and Tessera's Vulkan layer are both there (once; false when not, logged).
 bool init(ID3D11Device* dev, int backend);
 // The upscaler for these sizes (made by the Vulkan layer before its first use).
-bool prepare(ID3D11DeviceContext* ctx, unsigned max_render_w, unsigned max_render_h, unsigned out_w, unsigned out_h);
+// depth_inverted: as ngx::prepare's (a change remakes the upscaler).
+bool prepare(ID3D11DeviceContext* ctx, unsigned max_render_w, unsigned max_render_h, unsigned out_w, unsigned out_h,
+             bool depth_inverted = true);
 // Queues the upscale: input copies, the marker copy and a flush on ctx. Changes the compute
 // stage's shader, t0 and u0 (the caller keeps the game's state safe).
 bool evaluate(ID3D11DeviceContext* ctx, const ngx::Inputs& in);

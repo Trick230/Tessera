@@ -826,7 +826,7 @@ int main(int argc, char** argv) {
     // XeSS builds its shaders in the background: prepare is retried until they are ready.
     bool ready = false;
     for (int i = 0; i < 600 && !ready; ++i) {
-        ready = prepare(ctx, kRw, kRh, kOw, kOh);
+        ready = prepare(ctx, kRw, kRh, kOw, kOh, true);
         if (!ready) Sleep(50);
     }
     if (!ready) {

@@ -487,6 +487,7 @@ struct AnyState {
     int colour_slot, history_slot, velocity_slot, depth_slot;
     uint32_t colour_fmt, velocity_fmt, w, h, vel_w, vel_h;
     float mul[2], bias;   // velocity to pixels, with the encoding's sign; the UNORM bias
+    bool depth_inverted;  // the probe's verdict: reversed Z (else a standard depth buffer)
     // Step 2's pairs, one per pass captured (the first not a last-frame copy), and the one used.
     int njit;
     AnyJitter jits[4];
@@ -2050,7 +2051,6 @@ void any_verdict() {
          static_cast<unsigned long long>(v.move_n), v.move_n ? static_cast<double>(v.move_err) / v.move_n : 0.0,
          g_any.max_per_frame, g_any.no_jitter, g_any.mismatched);
     const char* why = g_any.max_per_frame > 1       ? "the pass runs more than once a frame"
-                      : v.depth() < 0               ? "the depth is not reversed Z (not supported yet)"
                       : v.depth() == 0              ? "the depth's direction is not clear"
                       : v.velocity_partial()        ? "the velocity is written only where objects move (no camera motion)"
                       : !v.jitter_clear(half)       ? "the jitter's sign is not clear"
@@ -2061,9 +2061,11 @@ void any_verdict() {
     const float scale = (k & 4) ? 0.5f : 1.0f;
     g_any.unit_px[0] *= ((k & 1) ? -1.0f : 1.0f) * scale;
     g_any.unit_px[1] *= ((k & 2) ? -1.0f : 1.0f) * scale;
+    g_any.depth_inverted = v.depth() > 0;
     g_any.state = 2;
-    logf("taa any: ready: %s %016llx is replaced by the upscaler at native size (depth t%d)%s", g_any.compute ? "cs" : "ps",
-         static_cast<unsigned long long>(g_any.shader), g_any.depth_slot, g_on ? "" : "; upscaler=0, so not yet");
+    logf("taa any: ready: %s %016llx is replaced by the upscaler at native size (depth t%d, %s)%s", g_any.compute ? "cs" : "ps",
+         static_cast<unsigned long long>(g_any.shader), g_any.depth_slot, g_any.depth_inverted ? "reversed Z" : "standard",
+         g_on ? "" : "; upscaler=0, so not yet");
 }
 
 // At Present: the probe armed, its sums read in frame order, the verdict at the end.
@@ -2153,9 +2155,10 @@ bool any_replace(ID3D11DeviceContext* ctx, bool compute) {
         if (FAILED(dev->CreateBuffer(&pd, nullptr, &g_any.motion_params))) g_any.motion_params = nullptr;
     }
     if (!why && !(g_any.motion_params && upscale_pipeline(dev) && upscale_targets(dev, w, h, fmt))) why = "pipeline";
-    if (!why && !(g_path == kPathVk    ? upvk::prepare(ctx, w, h, w, h)
-                  : g_path == kPathNgx ? ngx::prepare(ctx, w, h, w, h)
-                                       : up12::prepare(ctx, w, h, w, h)))
+    const bool inv = g_any.depth_inverted;
+    if (!why && !(g_path == kPathVk    ? upvk::prepare(ctx, w, h, w, h, inv)
+                  : g_path == kPathNgx ? ngx::prepare(ctx, w, h, w, h, inv)
+                                       : up12::prepare(ctx, w, h, w, h, inv)))
         why = "feature";
     bool ok = !why;
     if (ok) {

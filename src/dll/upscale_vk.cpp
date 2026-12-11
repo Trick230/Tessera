@@ -214,10 +214,11 @@ bool init(ID3D11Device* dev, int backend) {
     return g_ok;
 }
 
-bool prepare(ID3D11DeviceContext*, unsigned max_render_w, unsigned max_render_h, unsigned out_w, unsigned out_h) {
+bool prepare(ID3D11DeviceContext*, unsigned max_render_w, unsigned max_render_h, unsigned out_w, unsigned out_h,
+             bool depth_inverted) {
     if (!g_ok) return false;
-    return g_api->configure(g_backend, g_backend == vkup::kDlss ? config().upscaler_preset : 0, max_render_w, max_render_h, out_w, out_h, g_marker_image, g_vk_instance,
-                            g_vk_phys) &&
+    return g_api->configure(g_backend, g_backend == vkup::kDlss ? config().upscaler_preset : 0, max_render_w, max_render_h, out_w, out_h,
+                            depth_inverted ? 0u : vkup::kStandardDepth, g_marker_image, g_vk_instance, g_vk_phys) &&
            (g_api->state() & (vkup::kReady | vkup::kFailed)) == vkup::kReady;  // XeSS: false while it builds
 }
 
