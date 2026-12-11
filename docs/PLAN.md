@@ -276,7 +276,9 @@ design, the one exception to "invisible". Never in anti-cheat games (the app onl
   equals-history-format rule leaves out. Sonic P-06 (Unity, under DXVK): the TAA pass (output and history
   as two targets; colour, history, depth, R16G16 velocity) and its jitter at b0 floats 120-121 (UV, period
   8). Sekiro records its whole frame in deferred contexts (no draw on the immediate one): Q5 needs
-  deferred-context support there, the replacement a split of the command list at the TAA draw; later.
+  deferred-context support there, the replacement a split of the command list at the TAA draw. Step 1
+  now follows deferred contexts (2026-12-11, built, not yet run in Sekiro): each context's passes are
+  kept with its command list and fed to the finder in execution order; steps 2-4 stay immediate-only.
   Step 3 built as the motion probe (`motion_find.h`, logs `taa motion:`) and checked on synthetic frames
   (`upscale12_test motion`): the correct encoding's error is about 0.04 of no motion's, the next best 0.55
   or more. Not yet run in a game: expected FF7 Remake "2x UV x- y+" (Unreal 4's (enc - 0.5) * 4 clip

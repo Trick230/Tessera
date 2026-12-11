@@ -882,14 +882,19 @@ TaaFinder g_find;
 // The search runs for its diagnostics (taa_find) or for the replacement (taa_any, step 4).
 bool find_on() { return config().taa_find || (config().taa_any && !config().taa_ps[0]); }
 bool g_find_frame = false;  // this frame is in a window
-bool g_in_layer = false;    // inside a draw's own work: Tessera's dispatches and copies are not the game's
+// Inside a draw's own work: Tessera's dispatches and copies are not the game's. Per thread: deferred contexts
+// record draws on the game's worker threads at the same time.
+thread_local bool g_in_layer = false;
 
 // A copy between 2D textures, for the finder.
-void find_copy(ID3D11Resource* dst, ID3D11Resource* src) {
+bool is_tex_copy(ID3D11Resource* dst, ID3D11Resource* src) {
     D3D11_RESOURCE_DIMENSION a = D3D11_RESOURCE_DIMENSION_UNKNOWN, b = a;
     if (dst) dst->GetType(&a);
     if (src) src->GetType(&b);
-    if (a == D3D11_RESOURCE_DIMENSION_TEXTURE2D && b == D3D11_RESOURCE_DIMENSION_TEXTURE2D) g_find.on_copy(dst, src);
+    return a == D3D11_RESOURCE_DIMENSION_TEXTURE2D && b == D3D11_RESOURCE_DIMENSION_TEXTURE2D;
+}
+void find_copy(ID3D11Resource* dst, ID3D11Resource* src) {
+    if (is_tex_copy(dst, src)) g_find.on_copy(dst, src);
 }
 int g_find_logged = -1;     // candidates logged at the last window's end
 
@@ -924,8 +929,9 @@ void find_inputs(FindPass& p, ID3D11ShaderResourceView** srv, ID3D11Buffer** cb)
     find_release(cb, 14);
 }
 
-void find_draw(ID3D11DeviceContext* ctx) {
-    FindPass p = {};
+// A draw as the finder sees it (ps: the pixel shader bound on ctx); false when it writes no large texture.
+bool describe_draw(ID3D11DeviceContext* ctx, uintptr_t ps, FindPass& p) {
+    p = {};
     // Render targets and the pixel shader's UAVs (a resolve may write either).
     ID3D11RenderTargetView* rtv[8] = {};
     ID3D11UnorderedAccessView* uav[8] = {};
@@ -936,26 +942,30 @@ void find_draw(ID3D11DeviceContext* ctx) {
         if (find_tex(uav[i], &p.out[p.nout])) ++p.nout;
     find_release(rtv, 8);
     find_release(uav, 8);
-    if (!p.nout) return;
-    const uint64_t h = ps_hash(g_bound_ps);
-    p.shader = h ? h : g_bound_ps;
+    if (!p.nout) return false;
+    const uint64_t h = ps_hash(ps);
+    p.shader = h ? h : ps;
     ID3D11ShaderResourceView* srv[16] = {};
     ID3D11Buffer* cb[14] = {};
     ctx->PSGetShaderResources(0, 16, srv);
     ctx->PSGetConstantBuffers(0, 14, cb);
     find_inputs(p, srv, cb);
-    g_find.on_pass(p);
+    return true;
+}
+void find_draw(ID3D11DeviceContext* ctx) {
+    FindPass p;
+    if (describe_draw(ctx, g_bound_ps, p)) g_find.on_pass(p);
 }
 
-void find_dispatch(ID3D11DeviceContext* ctx) {
-    FindPass p = {};
+bool describe_dispatch(ID3D11DeviceContext* ctx, FindPass& p) {
+    p = {};
     p.compute = true;
     ID3D11UnorderedAccessView* uav[8] = {};
     ctx->CSGetUnorderedAccessViews(0, 8, uav);
     for (int i = 0; i < 8; ++i)
         if (find_tex(uav[i], &p.out[p.nout])) ++p.nout;
     find_release(uav, 8);
-    if (!p.nout) return;
+    if (!p.nout) return false;
     ID3D11ComputeShader* cs = nullptr;
     ctx->CSGetShader(&cs, nullptr, nullptr);
     const uint64_t h = ps_hash(reinterpret_cast<uintptr_t>(cs));
@@ -966,7 +976,190 @@ void find_dispatch(ID3D11DeviceContext* ctx) {
     ctx->CSGetShaderResources(0, 16, srv);
     ctx->CSGetConstantBuffers(0, 14, cb);
     find_inputs(p, srv, cb);
-    g_find.on_pass(p);
+    return true;
+}
+void find_dispatch(ID3D11DeviceContext* ctx) {
+    FindPass p;
+    if (describe_dispatch(ctx, p)) g_find.on_pass(p);
+}
+
+// ---- Q5 step 1 in deferred contexts (taa_find=1): passes recorded on the game's worker threads ----
+// A game may record its whole frame in deferred contexts (no draw on the immediate one). The draw,
+// dispatch and copy hooks see those calls too (the contexts share the immediate one's methods); around a
+// find window each context's passes and copies are described into a buffer of its own, handed to its
+// command list at FinishCommandList and fed to the finder in execution order at ExecuteCommandList on the
+// immediate context. A context is used by one thread at a time: its buffer needs no lock; buffers and
+// contexts are claimed with atomics. Diagnostics only: nothing is replaced in a deferred context.
+constexpr int kDefContexts = 32, kDefBuffers = 32, kDefEntries = 512;
+struct DefEntry {
+    bool copy;
+    const void* dst;  // a copy's (compared only)
+    const void* src;
+    FindPass pass;    // a pass's
+};
+struct DefBuffer {
+    std::atomic<int> state;  // 0 free, 1 recording (owned by a context), 2 finished (a command list's)
+    const void* list;        // the command list (compared only)
+    uint64_t frame;          // g_frame when finished
+    int n;
+    DefEntry e[kDefEntries];
+};
+struct DefContext {
+    std::atomic<const void*> ctx;  // null = free
+    int buf;                       // the buffer it records into, -1 none
+    uintptr_t ps;                  // its bound pixel shader
+};
+// kDefBuffers, made (VirtualAlloc, 11 MB) at the first window's Present once draws from other contexts were seen;
+// kept to the end (a worker thread may be inside FinishCommandList at any time).
+std::atomic<DefBuffer*> g_def_atomic{nullptr};
+DefBuffer* g_def_buffers() { return g_def_atomic.load(std::memory_order_acquire); }
+DefContext g_def_ctx[kDefContexts];
+std::atomic<bool> g_def_record{false};      // this frame or the next is in a window
+std::atomic<bool> g_def_track{false};       // windows still to come: deferred contexts' pixel shaders are followed
+std::atomic<bool> g_def_made{false};        // a deferred context was made (and hooked)
+std::atomic<uint64_t> g_def_frame{0};       // g_frame, for the worker threads
+std::atomic<int> g_def_lost{0}, g_def_lists{0}, g_def_passes{0};  // per window: entries dropped, lists and passes fed
+
+DefContext* def_context(const void* ctx) {
+    for (DefContext& d : g_def_ctx)
+        if (d.ctx.load(std::memory_order_acquire) == ctx) return &d;
+    // Deferred contexts only: another device's immediate context never finishes a list.
+    if (static_cast<ID3D11DeviceContext*>(const_cast<void*>(ctx))->GetType() != D3D11_DEVICE_CONTEXT_DEFERRED) return nullptr;
+    for (DefContext& d : g_def_ctx) {
+        const void* expected = nullptr;
+        if (!d.ctx.load(std::memory_order_relaxed) && d.ctx.compare_exchange_strong(expected, ctx, std::memory_order_acq_rel)) {
+            d.buf = -1, d.ps = 0;
+            return &d;
+        }
+    }
+    return nullptr;
+}
+
+// The context's buffer to record into: its own, or a free one claimed; null when none is left (counted).
+DefBuffer* def_buffer(DefContext* d) {
+    DefBuffer* const g_def = g_def_buffers();
+    if (!g_def) return nullptr;
+    if (d->buf >= 0 && g_def[d->buf].state.load(std::memory_order_relaxed) == 1) return &g_def[d->buf];
+    for (int i = 0; i < kDefBuffers; ++i) {
+        int expected = 0;
+        if (g_def[i].state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            g_def[i].n = 0, g_def[i].list = nullptr;
+            d->buf = i;
+            return &g_def[i];
+        }
+    }
+    d->buf = -1;
+    g_def_lost.fetch_add(1, std::memory_order_relaxed);
+    return nullptr;
+}
+
+DefEntry* def_append(const void* ctx) {
+    DefContext* d = def_context(ctx);
+    DefBuffer* b = d ? def_buffer(d) : nullptr;
+    if (!b || b->n >= kDefEntries) {
+        if (b || !d) g_def_lost.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    return &b->e[b->n++];
+}
+
+bool def_recording(ID3D11DeviceContext* c) { return g_def_buffers() && c != g_imm && g_def_record.load(std::memory_order_relaxed); }
+
+void def_draw(ID3D11DeviceContext* c) {
+    DefContext* d = def_context(c);
+    FindPass p;
+    if (!d || !describe_draw(c, d->ps, p)) return;
+    if (DefEntry* e = def_append(c)) e->copy = false, e->pass = p;
+}
+void def_dispatch(ID3D11DeviceContext* c) {
+    FindPass p;
+    if (!describe_dispatch(c, p)) return;
+    if (DefEntry* e = def_append(c)) e->copy = false, e->pass = p;
+}
+void def_copy(ID3D11DeviceContext* c, ID3D11Resource* dst, ID3D11Resource* src) {
+    if (!is_tex_copy(dst, src)) return;
+    if (DefEntry* e = def_append(c)) e->copy = true, e->dst = dst, e->src = src;
+}
+void def_pixel_shader(ID3D11DeviceContext* c, uintptr_t ps) {
+    if (DefContext* d = def_context(c)) d->ps = ps;
+}
+
+// FinishCommandList: the context's buffer becomes the list's (or is dropped outside a window); a context
+// that does not keep its state starts the next list with no shader bound.
+void def_finish(ID3D11DeviceContext* c, const void* list, bool restore) {
+    DefBuffer* const g_def = g_def_buffers();
+    if (!g_def) return;
+    DefContext* d = nullptr;
+    for (DefContext& x : g_def_ctx)
+        if (x.ctx.load(std::memory_order_acquire) == c) d = &x;
+    if (!d) return;
+    const int bi = d->buf;
+    d->buf = -1;
+    if (!restore) {
+        // Its state is reset: the slot is free again (a context made later at this address starts clean).
+        d->ps = 0;
+        d->ctx.store(nullptr, std::memory_order_release);
+    }
+    if (bi < 0) return;
+    DefBuffer& b = g_def[bi];
+    if (!list || !g_def_record.load(std::memory_order_relaxed)) {
+        b.state.store(0, std::memory_order_release);
+        return;
+    }
+    b.list = list;
+    b.frame = g_def_frame.load(std::memory_order_relaxed);
+    b.state.store(2, std::memory_order_release);
+}
+
+// ExecuteCommandList on the immediate context: the list's passes and copies, in order, to the finder.
+void def_execute(const void* list) {
+    DefBuffer* const g_def = g_def_buffers();
+    if (!g_def) return;
+    // The newest buffer of this list (an address reused by a later list); older ones are dropped.
+    int newest = -1;
+    for (int i = 0; i < kDefBuffers; ++i) {
+        if (g_def[i].state.load(std::memory_order_acquire) != 2 || g_def[i].list != list) continue;
+        if (newest >= 0 && g_def[newest].frame <= g_def[i].frame) {
+            g_def[newest].state.store(0, std::memory_order_release);
+        } else if (newest >= 0) {
+            g_def[i].state.store(0, std::memory_order_release);
+            continue;
+        }
+        newest = i;
+    }
+    for (int i = newest; i >= 0; i = -1) {
+        DefBuffer& b = g_def[i];
+        if (g_find_frame) {
+            for (int k = 0; k < b.n; ++k) {
+                const DefEntry& e = b.e[k];
+                if (e.copy) g_find.on_copy(e.dst, e.src);
+                else g_find.on_pass(e.pass);
+            }
+            g_def_lists.fetch_add(1, std::memory_order_relaxed);
+            g_def_passes.fetch_add(b.n, std::memory_order_relaxed);
+        }
+        b.state.store(0, std::memory_order_release);
+        return;
+    }
+}
+
+// At Present: whether the worker threads record (this frame or the next in a window), and the buffers of
+// lists never executed taken back.
+void def_present(bool record, bool over) {
+    g_def_frame.store(g_frame, std::memory_order_relaxed);
+    g_def_track.store(!over, std::memory_order_relaxed);
+    DefBuffer* g_def = g_def_buffers();
+    if (record && g_def_made.load(std::memory_order_relaxed) && !g_def) {
+        g_def = static_cast<DefBuffer*>(VirtualAlloc(nullptr, sizeof(DefBuffer) * kDefBuffers, MEM_COMMIT | MEM_RESERVE,
+                                                     PAGE_READWRITE));  // zeroed: every buffer free
+        g_def_atomic.store(g_def, std::memory_order_release);
+        if (!g_def) logf("taa find: no memory for deferred contexts; their passes are not followed");
+    }
+    g_def_record.store(record && g_def, std::memory_order_relaxed);
+    if (!g_def) return;
+    for (int i = 0; i < kDefBuffers; ++i)
+        if (g_def[i].state.load(std::memory_order_acquire) == 2 && g_def[i].frame + 3 < g_frame)
+            g_def[i].state.store(0, std::memory_order_release);
 }
 
 // At a window's end: the candidates, when there are new ones or at the first and last window.
@@ -977,6 +1170,9 @@ void find_log(uint64_t window) {
     logf("taa find: window %llu of %llu: %d shader(s) read their own last-frame output%s",
          static_cast<unsigned long long>(window + 1), static_cast<unsigned long long>(kFindWindows), n,
          n ? "" : " (no TAA pass found yet)");
+    if (const int lists = g_def_lists.exchange(0); lists || g_def_lost.load())
+        logf("taa find:   deferred contexts: %d command lists with %d passes and copies followed, %d not recorded (no room)",
+             lists, g_def_passes.exchange(0), g_def_lost.exchange(0));
     for (int i = 0; i < n; ++i) {
         const FindCandidate& c = g_find.candidate(i);
         char ins[640] = {}, cbs[160] = {};
@@ -2512,7 +2708,7 @@ void devicemap_end(ID3D11DeviceContext* ctx) {
     s = {};
 }
 
-int g_calls_other = 0;  // draws through the hooks from another context
+std::atomic<int> g_calls_other{0};  // draws through the hooks from another context (worker threads too)
 
 enum class DrawAction { kPass, kSkip, kTone, kDevicemap };
 
@@ -2555,7 +2751,8 @@ void run_draw(ID3D11DeviceContext* c, F&& draw) {
 bool on_draw(ID3D11DeviceContext* ctx) {
     if (!g_active) return false;
     if (ctx != g_imm) {
-        ++g_calls_other;
+        g_calls_other.fetch_add(1, std::memory_order_relaxed);
+        if (def_recording(ctx)) def_draw(ctx);  // a deferred context's pass, for the finder (Q5 step 1)
         return false;
     }
     ++g_draw_index;
@@ -2635,7 +2832,12 @@ VtHook g_h_dispatch = {41, reinterpret_cast<void*>(&hk_Dispatch), 0, {}, {}, nul
 VtHook g_h_dispatch_ind = {42, reinterpret_cast<void*>(&hk_DispatchIndirect), 0, {}, {}, nullptr, nullptr, false};
 VtHook g_h_copy_region = {46, reinterpret_cast<void*>(&hk_CopyRegion), 0, {}, {}, nullptr, nullptr, false};
 VtHook g_h_copy = {47, reinterpret_cast<void*>(&hk_Copy), 0, {}, {}, nullptr, nullptr, false};
-VtHook* const kFindHooks[] = {&g_h_dispatch, &g_h_dispatch_ind, &g_h_copy_region, &g_h_copy};
+// Deferred contexts: a list's passes handed over when it is finished, fed to the finder when it is executed.
+void STDMETHODCALLTYPE hk_Execute(ID3D11DeviceContext*, ID3D11CommandList*, BOOL);
+HRESULT STDMETHODCALLTYPE hk_Finish(ID3D11DeviceContext*, BOOL, ID3D11CommandList**);
+VtHook g_h_execute = {58, reinterpret_cast<void*>(&hk_Execute), 0, {}, {}, nullptr, nullptr, false};
+VtHook g_h_finish = {114, reinterpret_cast<void*>(&hk_Finish), 0, {}, {}, nullptr, nullptr, false};
+VtHook* const kFindHooks[] = {&g_h_dispatch, &g_h_dispatch_ind, &g_h_copy_region, &g_h_copy, &g_h_execute, &g_h_finish};
 
 int g_ps_sets = 0, g_repatches = 0;  // per frame: PSSetShader calls, draw hooks put back there
 bool g_repatch_failed = false;       // this frame: another hook holds the slots, stop trying
@@ -2687,6 +2889,8 @@ void repatch_draws(ID3D11DeviceContext* c, int where) {
 void STDMETHODCALLTYPE hk_PsSetShader(ID3D11DeviceContext* c, ID3D11PixelShader* ps, ID3D11ClassInstance* const* ci,
                                       UINT n) {
     orig<decltype(&hk_PsSetShader)>(g_h_ps, c)(c, ps, ci, n);
+    if (g_active && c != g_imm && g_def_buffers() && g_def_track.load(std::memory_order_relaxed))
+        def_pixel_shader(c, reinterpret_cast<uintptr_t>(ps));
     if (!g_active || c != g_imm) return;
     g_bound_ps = reinterpret_cast<uintptr_t>(ps);
     ++g_ps_sets;
@@ -2780,6 +2984,7 @@ void STDMETHODCALLTYPE hk_Dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT 
     if (g_jit.state == 1 && g_active && c == g_imm && !g_in_layer) jit_dispatch(c);
     if (g_mv.state == 1 && g_active && c == g_imm && !g_in_layer) mv_dispatch(c);
     if (g_any_mode && g_active && c == g_imm && !g_in_layer && any_dispatch(c)) return;
+    if (g_active && c != g_imm && !g_in_layer && def_recording(c)) def_dispatch(c);
     orig<decltype(&hk_Dispatch)>(g_h_dispatch, c)(c, x, y, z);
 }
 void STDMETHODCALLTYPE hk_DispatchIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) {
@@ -2787,16 +2992,28 @@ void STDMETHODCALLTYPE hk_DispatchIndirect(ID3D11DeviceContext* c, ID3D11Buffer*
     if (g_jit.state == 1 && g_active && c == g_imm && !g_in_layer) jit_dispatch(c);
     if (g_mv.state == 1 && g_active && c == g_imm && !g_in_layer) mv_dispatch(c);
     if (g_any_mode && g_active && c == g_imm && !g_in_layer && any_dispatch(c)) return;
+    if (g_active && c != g_imm && !g_in_layer && def_recording(c)) def_dispatch(c);
     orig<decltype(&hk_DispatchIndirect)>(g_h_dispatch_ind, c)(c, b, o);
 }
 void STDMETHODCALLTYPE hk_CopyRegion(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT ds, UINT x, UINT y, UINT z,
                                      ID3D11Resource* src, UINT ss, const D3D11_BOX* box) {
     if (g_find_frame && g_active && c == g_imm && !g_in_layer) find_copy(dst, src);
+    if (g_active && c != g_imm && !g_in_layer && def_recording(c)) def_copy(c, dst, src);
     orig<decltype(&hk_CopyRegion)>(g_h_copy_region, c)(c, dst, ds, x, y, z, src, ss, box);
 }
 void STDMETHODCALLTYPE hk_Copy(ID3D11DeviceContext* c, ID3D11Resource* dst, ID3D11Resource* src) {
     if (g_find_frame && g_active && c == g_imm && !g_in_layer) find_copy(dst, src);
+    if (g_active && c != g_imm && !g_in_layer && def_recording(c)) def_copy(c, dst, src);
     orig<decltype(&hk_Copy)>(g_h_copy, c)(c, dst, src);
+}
+void STDMETHODCALLTYPE hk_Execute(ID3D11DeviceContext* c, ID3D11CommandList* list, BOOL restore) {
+    if (g_active && c == g_imm && list) def_execute(list);
+    orig<decltype(&hk_Execute)>(g_h_execute, c)(c, list, restore);
+}
+HRESULT STDMETHODCALLTYPE hk_Finish(ID3D11DeviceContext* c, BOOL restore, ID3D11CommandList** list) {
+    const HRESULT hr = orig<decltype(&hk_Finish)>(g_h_finish, c)(c, restore, list);
+    if (g_active && c != g_imm) def_finish(c, SUCCEEDED(hr) && list ? *list : nullptr, restore != FALSE);
+    return hr;
 }
 void STDMETHODCALLTYPE hk_Update(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, const D3D11_BOX* box,
                                  const void* data, UINT row, UINT depth) {
@@ -2955,6 +3172,18 @@ void taa_on_shader(const void* ps, uint64_t hash) {
     g_ps_full.fetch_add(1, std::memory_order_relaxed);
 }
 
+void taa_on_deferred(ID3D11DeviceContext* ctx) {
+    // Before the game gets it, maybe before the layer's first Present: the hooks check g_active themselves.
+    if (!find_on() || !ctx) return;
+    g_def_made.store(true, std::memory_order_relaxed);
+    bool ok = vt_hook(g_h_ps, ctx, true);
+    for (VtHook* h : {&g_h_draw_indexed, &g_h_draw, &g_h_draw_indexed_inst, &g_h_draw_inst, &g_h_draw_indexed_ind, &g_h_draw_ind})
+        ok = vt_hook(*h, ctx, true) && ok;
+    for (VtHook* h : kFindHooks) ok = vt_hook(*h, ctx, true) && ok;
+    static int s_logged = 0;
+    if (!ok && s_logged++ < 3) logf("taa find: a deferred context's hooks not all in; some of its passes are not followed");
+}
+
 bool taa_wanted() { return config().taa_probe || find_on() || config().upscaler || g_on || g_up.tried; }
 
 bool taa_can_upscale() {
@@ -3038,7 +3267,7 @@ void taa_present(IDXGISwapChain* chain) {
             GetModuleFileNameA(m, name, MAX_PATH);
         const char* base = strrchr(name, '\\');
         logf("taa probe: frame %llu, %d draws, %d TAA draws, %d from other contexts, %d PS sets, %d re-patches (after slot:count %s), %d shaders not remembered; vtable %08x %s, Draw %s %s",
-             static_cast<unsigned long long>(g_frame), g_draw_index, g_taa_draws, g_calls_other, g_ps_sets, g_repatches,
+             static_cast<unsigned long long>(g_frame), g_draw_index, g_taa_draws, g_calls_other.load(std::memory_order_relaxed), g_ps_sets, g_repatches,
              repatch_text(),
              g_ps_full.load(std::memory_order_relaxed), short_ptr(vt),
              vt == g_h_draw.vt[0] ? "hooked one" : "another", vt[kDraw] == g_h_draw.fn ? "ours" : "not ours",
@@ -3079,7 +3308,8 @@ void taa_present(IDXGISwapChain* chain) {
         for (int i = 0; i < 3; ++i) g_gt.ms[i] = 0, g_gt.n[i] = 0;
         g_gt.dropped = 0;
     }
-    g_calls_other = g_ps_sets = g_repatches = 0;
+    g_calls_other.store(0, std::memory_order_relaxed);
+    g_ps_sets = g_repatches = 0;
     for (int& n : g_repatch_by) n = 0;
     g_repatch_failed = g_remap_failed = false;
     for (PendingMap& p : g_pending) p = {};  // a Map left open past Present is not trusted
@@ -3102,6 +3332,12 @@ void taa_present(IDXGISwapChain* chain) {
             jit_arm();
             mv_arm();
         }
+        // Deferred contexts record from the frame before a window to its end (a list may be recorded a frame
+        // before it is executed).
+        const uint64_t n = d + 1;
+        def_present(g_find_frame || (n / kFindEvery < kFindWindows && n % kFindEvery < kFindFrames), n / kFindEvery >= kFindWindows);
+    } else if (find_on() && g_frame + 1 == kFindStart) {
+        def_present(true, false);
     }
     if (g_first_taa)
         if (g_frame >= g_first_taa + 300) {
