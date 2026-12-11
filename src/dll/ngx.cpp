@@ -94,6 +94,7 @@ bool g_tried = false, g_ok = false;
 Parameter* g_params = nullptr;
 Handle* g_feature = nullptr;
 unsigned g_rw = 0, g_rh = 0, g_ow = 0, g_oh = 0;
+bool g_inverted = true;  // the depth direction the feature was made for
 unsigned g_fail_w = 0, g_fail_h = 0;  // the last size whose feature was not created
 int g_preset = 0;  // upscaler_preset the feature was made with (a change while the game runs makes it again)
 int g_failures = 0;
@@ -204,9 +205,10 @@ bool init(ID3D11Device* dev) {
     return true;
 }
 
-bool prepare(ID3D11DeviceContext* ctx, unsigned render_w, unsigned render_h, unsigned out_w, unsigned out_h) {
+bool prepare(ID3D11DeviceContext* ctx, unsigned render_w, unsigned render_h, unsigned out_w, unsigned out_h,
+             bool depth_inverted) {
     if (!g_ok) return false;
-    if (g_feature && render_w == g_rw && render_h == g_rh && out_w == g_ow && out_h == g_oh &&
+    if (g_feature && render_w == g_rw && render_h == g_rh && out_w == g_ow && out_h == g_oh && depth_inverted == g_inverted &&
         config().upscaler_preset == g_preset)
         return true;
     // A size that failed is not retried every frame; after a few failures DLSS stays off.
@@ -224,7 +226,7 @@ bool prepare(ID3D11DeviceContext* ctx, unsigned render_w, unsigned render_h, uns
     g_params->Set("PerfQualityValue", dlaa ? kQualityDlaa : kQualityMaxQuality);
     // Motion vectors at render size (also with dynamic resolution, as a sub-rectangle), not jittered;
     // reversed Z; HDR colour before tone mapping.
-    const int flags = kFlagHdr | kFlagDepthInverted | kFlagAutoExposure | kFlagMvLowRes;
+    const int flags = kFlagHdr | (depth_inverted ? kFlagDepthInverted : 0) | kFlagAutoExposure | kFlagMvLowRes;
     g_params->Set("DLSS.Feature.Create.Flags", flags);
     g_params->Set("DLSS.Enable.Output.Subrects", 0);
     // upscaler_preset: the model for every quality mode (1 = A ... 13 = M); 0 = the runtime's choice.
@@ -250,6 +252,7 @@ bool prepare(ID3D11DeviceContext* ctx, unsigned render_w, unsigned render_h, uns
         return false;
     }
     g_rw = render_w, g_rh = render_h, g_ow = out_w, g_oh = out_h;
+    g_inverted = depth_inverted;
     g_preset = config().upscaler_preset;
     logf("ngx: DLSS %ux%u -> %ux%u%s", render_w, render_h, out_w, out_h, dlaa ? " (DLAA)" : "");
     return true;

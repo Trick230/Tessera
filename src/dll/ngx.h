@@ -12,7 +12,7 @@ struct ID3D11ShaderResourceView;
 namespace tessera::ngx {
 struct Inputs {
     ID3D11Resource* color;   // render size, linear HDR
-    ID3D11Resource* depth;   // render size, reversed Z
+    ID3D11Resource* depth;   // render size, reversed Z (or standard: prepare's depth_inverted false)
     ID3D11Resource* motion;  // render size, R16G16_FLOAT pixels from this pixel to its previous position
     ID3D11Resource* output;  // output size, needs UNORDERED_ACCESS
     unsigned render_w, render_h;
@@ -23,8 +23,10 @@ struct Inputs {
 
 // Loads the runtime and initialises it for dev (once; false when DLSS is unavailable, logged).
 bool init(ID3D11Device* dev);
-// Super resolution for these sizes; a feature for other sizes is released and remade.
-bool prepare(ID3D11DeviceContext* ctx, unsigned render_w, unsigned render_h, unsigned out_w, unsigned out_h);
+// Super resolution for these sizes; a feature for other sizes (or the other depth direction) is released
+// and remade. depth_inverted: reversed Z (Unreal 4 and most engines); false: a standard depth buffer.
+bool prepare(ID3D11DeviceContext* ctx, unsigned render_w, unsigned render_h, unsigned out_w, unsigned out_h,
+             bool depth_inverted = true);
 // Records the upscale on ctx. The caller keeps the game's pipeline state safe around it.
 bool evaluate(ID3D11DeviceContext* ctx, const Inputs& in);
 // The device is going away: features and parameters are released.

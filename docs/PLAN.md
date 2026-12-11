@@ -283,13 +283,13 @@ design, the one exception to "invisible". Never in anti-cheat games (the app onl
   space); P-06 unknown. Step 4 built as `taa_any=1` (`any_find.h`, in a game without TAA hashes): after
   steps 2-3, a probe of its own settles from the images the jitter's sign and scale (J such that the colour
   at p shows the history at p + motion - J, the convention the Unreal 4 path passes), the depth's direction
-  (reversed Z only for now) and whether the velocity covers the camera (Unreal 4's does not: it stays on
+  (reversed Z, or standard: the upscalers are then made without their inverted-depth flag) and whether the velocity covers the camera (Unreal 4's does not: it stays on
   its own path); the pass is replaced only when all hold and it runs once a frame. The jitter is read on
   the CPU as the game writes its buffer (Map or UpdateSubresource), the velocity converted to pixels, the
   upscaler run at native size and copied into every target of the pass. Built and checked on synthetic
   frames (`upscale12_test any`: the vote, a Unity-like and an Unreal-like probe, the velocity
-  conversion); not yet run in a game. Next: step 3 in FF7 Remake and P-06, then `taa_any` in P-06; camera cuts (an error jump) and
-  standard depth later.
+  conversion); not yet run in a game. Next: step 3 in FF7 Remake and P-06, then `taa_any` in P-06; camera cuts (an error jump) once a
+  game shows the ghosting they leave.
 
 ### Infrastructure and coexistence (C)
 

@@ -21,7 +21,7 @@
 #include <cstdint>
 
 namespace tessera::vkup {
-constexpr uint32_t kApiVersion = 3;
+constexpr uint32_t kApiVersion = 4;
 constexpr int kDlss = 1, kFsr = 2, kXess = 3;
 
 struct Image {
@@ -39,6 +39,7 @@ struct Request {
     uint32_t reset;
     uint32_t gen;  // set by push: the configuration it was taken for
 };
+constexpr uint32_t kStandardDepth = 1u << 0;  // configure flags: depth not reversed Z
 // State bits.
 constexpr uint32_t kDevice = 1u << 0;  // DXVK's device is known to the Vulkan layer
 constexpr uint32_t kReady = 1u << 1;   // the backend is loaded (for the configured sizes once it ran)
@@ -49,9 +50,10 @@ struct Api {
     // The backend and the sizes; marker is the VkImage of the D3D11 layer's marker texture, instance and
     // phys DXVK's own handles (IDXGIVkInteropDevice: the loader wraps physical devices, so the layer's are
     // not the ones the upscalers may call the loader with); preset DLSS's model (upscaler_preset, 0 the
-    // runtime's). Any change remakes the upscaler. False: no device.
+    // runtime's); flags kStandardDepth for a depth buffer that is not reversed Z. Any change remakes the
+    // upscaler. False: no device.
     bool (*configure)(int backend, int preset, uint32_t max_render_w, uint32_t max_render_h, uint32_t out_w,
-                      uint32_t out_h, uint64_t marker, void* instance, void* phys);
+                      uint32_t out_h, uint32_t flags, uint64_t marker, void* instance, void* phys);
     // A request for the next marker copy DXVK records. False: none taken (not ready, too many in flight,
     // sizes the upscaler can't take).
     bool (*push)(const Request* r);

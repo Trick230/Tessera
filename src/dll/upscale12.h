@@ -23,7 +23,9 @@ constexpr int kFsr = 2, kXess = 3, kFsr4 = 4;  // the `upscaler` values this bac
 // Loads the backend's DLL and makes the D3D12 device for dev's adapter (once; false when unavailable, logged).
 bool init(ID3D11Device* dev, int backend);
 // The upscaler for these sizes (render size up to max_render, output size out); remade when they change.
-bool prepare(ID3D11DeviceContext* ctx, unsigned max_render_w, unsigned max_render_h, unsigned out_w, unsigned out_h);
+// depth_inverted: as ngx::prepare's (a change remakes the upscaler).
+bool prepare(ID3D11DeviceContext* ctx, unsigned max_render_w, unsigned max_render_h, unsigned out_w, unsigned out_h,
+             bool depth_inverted = true);
 // Records the upscale: D3D11 copies, the D3D12 work, the D3D11 queue's wait, the output copy.
 // Changes the compute stage's shader, t0 and u0 (the caller keeps the game's state safe).
 bool evaluate(ID3D11DeviceContext* ctx, const ngx::Inputs& in);
