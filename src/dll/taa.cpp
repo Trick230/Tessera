@@ -25,6 +25,7 @@
 #include "view_layout.h"
 #include "taa_find.h"
 #include "jitter_find.h"
+#include "motion_find.h"
 #include "upscale_vk.h"
 #include "vtable.h"
 
@@ -1067,6 +1068,273 @@ void jit_present(ID3D11DeviceContext* ctx) {
     g_jit.state = 2;
 }
 
+// ---- Q5 step 3 (taa_find=1): the velocity texture's encoding, from the images (motion_find.h) ----
+// Once a window has found a TAA-like pass (the same rule as the jitter's; only the one seen most), at its
+// first draw or dispatch of each frame, before it runs, a compute pass compares its colour input with its
+// history warped by each candidate encoding of its velocity input; the sums go to a staging ring, read
+// back at Present without waiting, until kMvMoving frames with motion or kMvTimeout frames, then logged.
+constexpr int kMvRing = 4, kMvMoving = 120;
+constexpr uint64_t kMvTimeout = 3600;
+struct MvState {
+    int state;  // 0 waiting for a pass, 1 probing, 2 done
+    uint64_t shader;
+    bool compute;
+    int history_slot;
+    uint64_t start, last;  // the frame armed; g_frame + 1 of the last pass seen
+    ID3D11ComputeShader* cs;
+    ID3D11SamplerState* linear;
+    ID3D11Buffer* params;
+    ID3D11Buffer* sums;
+    ID3D11UnorderedAccessView* sums_uav;
+    ID3D11Buffer* staging[kMvRing];
+    uint64_t ring_frame[kMvRing];  // g_frame + 1 of the copy, 0 = free
+    // The inputs as last seen, for the report.
+    bool probed, moved_logged;
+    int colour_slot, velocity_slot;
+    uint32_t colour_fmt, velocity_fmt, w, h, vel_w, vel_h;
+    float bias;
+    MotionVote vote;
+} g_mv = {};
+
+void mv_release() {
+    release(g_mv.cs);
+    release(g_mv.linear);
+    release(g_mv.params);
+    release(g_mv.sums_uav);
+    release(g_mv.sums);
+    for (int r = 0; r < kMvRing; ++r) release(g_mv.staging[r]), g_mv.ring_frame[r] = 0;
+}
+
+// After a window: the pass to probe and the probe's pipeline, once.
+void mv_arm() {
+    if (g_mv.state != 0 || !g_imm) return;
+    int best = -1;
+    for (int i = 0; i < g_find.count(); ++i) {
+        const FindCandidate& f = g_find.candidate(i);
+        const FindTex* hist = nullptr;
+        for (int j = 0; j < f.pass.nin; ++j)
+            if (f.pass.in_slot[j] == f.history_slot) hist = &f.pass.in[j];
+        const FindTex& o = f.pass.out[0];
+        if (f.hits < 2 || !hist || hist->fmt != o.fmt || hist->w != o.w || hist->h != o.h) continue;
+        if (best < 0 || f.hits > g_find.candidate(best).hits) best = i;
+    }
+    if (best < 0) return;
+    const FindCandidate& f = g_find.candidate(best);
+    const int state = g_mv.state;
+    g_mv = {};
+    g_mv.state = state;
+    g_mv.shader = f.shader, g_mv.compute = f.compute, g_mv.history_slot = f.history_slot;
+    ID3D11Device* dev = nullptr;
+    g_imm->GetDevice(&dev);
+    const pD3DCompile compile = system_compiler();
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    D3D11_BUFFER_DESC pd = {};
+    pd.ByteWidth = 32;
+    pd.Usage = D3D11_USAGE_DEFAULT;
+    pd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = (kMotionCandidates + 1) * 4;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_TYPELESS;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = kMotionCandidates + 1;
+    ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    D3D11_BUFFER_DESC rd = {};
+    rd.ByteWidth = bd.ByteWidth;
+    rd.Usage = D3D11_USAGE_STAGING;
+    rd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    bool ok = dev && compile &&
+              (g_mv.cs = compile_cs(dev, compile, kMotionFindCs, sizeof kMotionFindCs - 1, "tessera_motion_find")) &&
+              SUCCEEDED(dev->CreateSamplerState(&sd, &g_mv.linear)) &&
+              SUCCEEDED(dev->CreateBuffer(&pd, nullptr, &g_mv.params)) &&
+              SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &g_mv.sums)) &&
+              SUCCEEDED(dev->CreateUnorderedAccessView(g_mv.sums, &ud, &g_mv.sums_uav));
+    for (int r = 0; r < kMvRing && ok; ++r) ok = SUCCEEDED(dev->CreateBuffer(&rd, nullptr, &g_mv.staging[r]));
+    release(dev);
+    if (!ok) {
+        mv_release();
+        g_mv.state = 2;
+        logf("taa motion: probe not set up (no compiler, shader or buffers); velocity not probed");
+        return;
+    }
+    g_mv.state = 1;
+    g_mv.start = g_frame;
+    logf("taa motion: probing %s %016llx's velocity for up to %llu frames", g_mv.compute ? "cs" : "ps",
+         static_cast<unsigned long long>(g_mv.shader), static_cast<unsigned long long>(kMvTimeout));
+}
+
+// A view's 2D texture: its view format and size; false for anything else.
+bool mv_view(ID3D11ShaderResourceView* v, uint32_t* fmt, uint32_t* w, uint32_t* h) {
+    if (!v) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC vd;
+    v->GetDesc(&vd);
+    D3D11_TEXTURE2D_DESC d;
+    ID3D11Resource* r = nullptr;
+    const bool ok = vd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D && tex_desc(v, &d, &r);
+    if (r) r->Release();
+    if (ok) *fmt = static_cast<uint32_t>(vd.Format), *w = d.Width, *h = d.Height;
+    return ok;
+}
+
+bool mv_two_channel(uint32_t f) {
+    switch (f) {
+        case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_SNORM:
+        case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_SNORM:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool mv_colour(uint32_t f) {
+    switch (f) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// At the probed pass's first draw or dispatch of a frame, before it runs: its inputs found, the probe
+// run on them and its sums copied for the readback. The compute stage is put back as the game had it.
+void mv_on_pass(ID3D11DeviceContext* ctx, uint64_t shader, bool compute) {
+    if (shader != g_mv.shader || compute != g_mv.compute || g_mv.last == g_frame + 1) return;
+    g_mv.last = g_frame + 1;
+    int r = 0;
+    while (r < kMvRing && g_mv.ring_frame[r]) ++r;
+    if (r == kMvRing) return;  // readbacks behind: this frame is skipped
+    ID3D11ShaderResourceView* srv[16] = {};
+    if (compute) ctx->CSGetShaderResources(0, 16, srv);
+    else ctx->PSGetShaderResources(0, 16, srv);
+    uint32_t fmt[16] = {}, w[16] = {}, h[16] = {};
+    bool tex[16] = {};
+    for (int i = 0; i < 16; ++i) tex[i] = mv_view(srv[i], &fmt[i], &w[i], &h[i]);
+    const int hs = g_mv.history_slot;
+    int vs = -1, cs = -1;
+    if (hs >= 0 && hs < 16 && tex[hs]) {
+        for (int i = 0; i < 16 && vs < 0; ++i)
+            if (i != hs && tex[i] && mv_two_channel(fmt[i])) vs = i;
+        for (int i = 0; i < 16 && cs < 0; ++i)
+            if (i != hs && i != vs && tex[i] && w[i] == w[hs] && h[i] == h[hs] && mv_colour(fmt[i])) cs = i;
+        if (vs < 0 || cs < 0) {
+            char seen[320] = {};
+            int k = 0;
+            for (int i = 0; i < 16 && k < 300; ++i)
+                if (tex[i]) k += snprintf(seen + k, sizeof seen - k, " t%d f%u %ux%u", i, fmt[i], w[i], h[i]);
+            logf("taa motion: %s %016llx: no %s among its inputs: the game would keep its TAA (inputs%s)",
+                 compute ? "cs" : "ps", static_cast<unsigned long long>(shader),
+                 vs < 0 ? "velocity texture" : "colour texture of the history's size", seen[0] ? seen : " none");
+            find_release(srv, 16);
+            mv_release();
+            g_mv.state = 2;
+            return;
+        }
+        if (g_mv.probed && (cs != g_mv.colour_slot || vs != g_mv.velocity_slot) && !g_mv.moved_logged) {
+            g_mv.moved_logged = true;
+            logf("taa motion: inputs moved: colour t%d, velocity t%d (were t%d, t%d)", cs, vs, g_mv.colour_slot,
+                 g_mv.velocity_slot);
+        }
+        g_mv.probed = true;
+        g_mv.colour_slot = cs, g_mv.velocity_slot = vs;
+        g_mv.colour_fmt = fmt[cs], g_mv.velocity_fmt = fmt[vs];
+        g_mv.w = w[hs], g_mv.h = h[hs], g_mv.vel_w = w[vs], g_mv.vel_h = h[vs];
+        // 8-bit UNORM: engines centre on 127/255 or 128/255, about 0.002 off 0.5 (pixels at 2x UV); a probe only.
+        g_mv.bias = fmt[vs] == DXGI_FORMAT_R16G16_UNORM || fmt[vs] == DXGI_FORMAT_R8G8_UNORM ? 0.5f : 0.0f;
+        // Tessera's own dispatch and copy below are not the game's (the hooks skip them).
+        const bool was = g_in_layer;
+        g_in_layer = true;
+        CsState s;
+        cs_save(ctx, s);
+        const float fw = static_cast<float>(g_mv.w), fh = static_cast<float>(g_mv.h);
+        const float p[8] = {fw, fh, 1 / fw, 1 / fh, static_cast<float>(g_mv.vel_w), static_cast<float>(g_mv.vel_h),
+                            g_mv.bias, 4};
+        ctx->UpdateSubresource(g_mv.params, 0, nullptr, p, 0, 0);
+        ID3D11ShaderResourceView* in[3] = {srv[cs], srv[hs], srv[vs]};
+        ID3D11UnorderedAccessView* uav[2] = {g_mv.sums_uav, nullptr};
+        ctx->CSSetShader(g_mv.cs, nullptr, 0);
+        ctx->CSSetShaderResources(0, 3, in);
+        ctx->CSSetUnorderedAccessViews(0, 2, uav, nullptr);
+        ctx->CSSetSamplers(0, 1, &g_mv.linear);
+        ctx->CSSetConstantBuffers(0, 1, &g_mv.params);
+        const UINT zero[4] = {};
+        ctx->ClearUnorderedAccessViewUint(g_mv.sums_uav, zero);
+        ctx->Dispatch((g_mv.w + 31) / 32, (g_mv.h + 31) / 32, 1);
+        ctx->CopyResource(g_mv.staging[r], g_mv.sums);
+        cs_restore(ctx, s);
+        g_in_layer = was;
+        g_mv.ring_frame[r] = g_frame + 1;
+    }
+    find_release(srv, 16);
+}
+
+// A dispatch while probing: its compute shader.
+void mv_dispatch(ID3D11DeviceContext* ctx) {
+    ID3D11ComputeShader* cs = nullptr;
+    ctx->CSGetShader(&cs, nullptr, nullptr);
+    const uint64_t h = ps_hash(reinterpret_cast<uintptr_t>(cs));
+    mv_on_pass(ctx, h ? h : reinterpret_cast<uintptr_t>(cs), true);
+    if (cs) cs->Release();
+}
+
+void mv_report() {
+    const MotionVote& v = g_mv.vote;
+    const char* kind = g_mv.compute ? "cs" : "ps";
+    if (!g_mv.probed) {
+        logf("taa motion: %s %016llx: not run again in %llu frames; nothing measured", kind,
+             static_cast<unsigned long long>(g_mv.shader), static_cast<unsigned long long>(g_frame - g_mv.start));
+        return;
+    }
+    logf("taa motion: %s %016llx (%ux%u): colour t%d f%u, history t%d, velocity t%d f%u %ux%u (bias %s): %d of %d frames with motion",
+         kind, static_cast<unsigned long long>(g_mv.shader), g_mv.w, g_mv.h, g_mv.colour_slot, g_mv.colour_fmt,
+         g_mv.history_slot, g_mv.velocity_slot, g_mv.velocity_fmt, g_mv.vel_w, g_mv.vel_h, g_mv.bias ? "0.5" : "0",
+         v.moving, v.seen);
+    if (!v.moving) {
+        logf("taa motion:   no frame with motion seen (move a character or object; Unreal 4 writes no velocity for the camera alone)");
+        return;
+    }
+    int order[kMotionCandidates - 1];
+    v.ranked(order);
+    char name[32], other[32];
+    for (int i = 0; i < 4; ++i)
+        logf("taa motion:   %s: error %.2f of no motion's, best in %d frames", motion_name(order[i], name, sizeof name),
+             v.mean(order[i]), v.wins[order[i]]);
+    if (v.clear())
+        logf("taa motion:   encoding: %s", motion_name(order[0], name, sizeof name));
+    else
+        logf("taa motion:   no clear encoding (moving frames %d; best %s vs %s)", v.moving,
+             motion_name(order[0], name, sizeof name), motion_name(order[1], other, sizeof other));
+}
+
+// At Present while probing: the sums ready, in frame order; at the end the report.
+void mv_present(ID3D11DeviceContext* ctx) {
+    if (g_mv.state != 1) return;
+    for (;;) {
+        int r = -1;
+        for (int i = 0; i < kMvRing; ++i)
+            if (g_mv.ring_frame[i] && (r < 0 || g_mv.ring_frame[i] < g_mv.ring_frame[r])) r = i;
+        if (r < 0) break;
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        if (ctx->Map(g_mv.staging[r], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK) break;
+        uint32_t sums[kMotionCandidates + 1];
+        memcpy(sums, m.pData, sizeof sums);
+        ctx->Unmap(g_mv.staging[r], 0);
+        g_mv.ring_frame[r] = 0;
+        g_mv.vote.add(sums);
+    }
+    if (g_mv.vote.moving < kMvMoving && g_frame - g_mv.start < kMvTimeout) return;
+    mv_report();
+    mv_release();
+    g_mv.state = 2;
+}
+
 // GPU time of the upscaling path's own work: timestamps around it, read back
 // a few frames later without waiting (a result not ready by then is dropped),
 // averaged in the 600-frame log line. Measures what the replacement costs.
@@ -1781,6 +2049,7 @@ bool on_draw(ID3D11DeviceContext* ctx) {
     if (g_find_frame) find_draw(ctx);
     const uint64_t h = ps_hash(g_bound_ps);
     if (g_jit.state == 1) jit_on_pass(ctx, h ? h : g_bound_ps, false);
+    if (g_mv.state == 1) mv_on_pass(ctx, h ? h : g_bound_ps, false);
     if (h && is_taa(h)) {
         ++g_taa_draws;
         if (!g_first_taa) {
@@ -1968,11 +2237,13 @@ void STDMETHODCALLTYPE hk_Unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT 
 void STDMETHODCALLTYPE hk_Dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z) {
     if (g_find_frame && g_active && c == g_imm && !g_in_layer) find_dispatch(c);
     if (g_jit.state == 1 && g_active && c == g_imm && !g_in_layer) jit_dispatch(c);
+    if (g_mv.state == 1 && g_active && c == g_imm && !g_in_layer) mv_dispatch(c);
     orig<decltype(&hk_Dispatch)>(g_h_dispatch, c)(c, x, y, z);
 }
 void STDMETHODCALLTYPE hk_DispatchIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o) {
     if (g_find_frame && g_active && c == g_imm && !g_in_layer) find_dispatch(c);
     if (g_jit.state == 1 && g_active && c == g_imm && !g_in_layer) jit_dispatch(c);
+    if (g_mv.state == 1 && g_active && c == g_imm && !g_in_layer) mv_dispatch(c);
     orig<decltype(&hk_DispatchIndirect)>(g_h_dispatch_ind, c)(c, b, o);
 }
 void STDMETHODCALLTYPE hk_CopyRegion(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT ds, UINT x, UINT y, UINT z,
@@ -2057,6 +2328,8 @@ bool setup(ID3D11DeviceContext* ctx) {
     layout_search_release();  // its staging buffers belong to the earlier device
     jit_release();  // the same
     if (g_jit.state == 1) g_jit.state = 0;
+    mv_release();  // the same
+    if (g_mv.state == 1) g_mv.state = 0;
     g_find.reset_all();  // its passes belong to the earlier device too
     g_find_logged = -1;
     upscale_release();
@@ -2252,6 +2525,7 @@ void taa_present(IDXGISwapChain* chain) {
     g_repatch_failed = g_remap_failed = false;
     for (PendingMap& p : g_pending) p = {};  // a Map left open past Present is not trusted
     if (config().taa_find) jit_present(g_imm);
+    if (config().taa_find) mv_present(g_imm);
     ++g_frame;
     g_capture = false;
     if (config().taa_find && g_frame >= kFindStart) {
@@ -2265,6 +2539,7 @@ void taa_present(IDXGISwapChain* chain) {
         if (was && !g_find_frame) {
             find_log((d - 1) / kFindEvery);
             jit_arm();
+            mv_arm();
         }
     }
     if (g_first_taa)

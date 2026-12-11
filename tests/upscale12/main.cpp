@@ -9,6 +9,7 @@
 //   upscale12_test.exe layout: the Unreal 4 view buffer rows (view_layout.h) found in synthetic frames
 //   upscale12_test.exe find: any engine's TAA pass by its history loop (taa_find.h) in synthetic frames
 //   upscale12_test.exe jitter: the jitter in a pass's constants (jitter_find.h) in synthetic series
+//   upscale12_test.exe motion: the velocity encoding probe (motion_find.h) on synthetic sums and images
 // Exit 0: the output is the input's size x1.5 and its mean colour matches the
 // input's; 2: the backend is not available here (skipped); 1: failure.
 #include <windows.h>
@@ -28,6 +29,7 @@
 #include "view_layout.h"
 #include "taa_find.h"
 #include "jitter_find.h"
+#include "motion_find.h"
 
 #include <d3dcompiler.h>
 
@@ -350,6 +352,180 @@ int jitter_test() {
     printf("%s jitter: %d hits (4 expected), %d wrong\n", bad ? "FAIL" : "PASS", n, bad);
     return bad ? 1 : 0;
 }
+
+// `motion`: the velocity encoding probe (motion_find.h). First the vote on synthetic sums: the candidate
+// lowest in most frames ranked first and clear, frames with too few samples or no candidate under no
+// motion not counted, two candidates tied not clear. Then the shader on a 256x192 FP16 history with a
+// smooth detailed pattern and this frame's colour moved by a known motion (last frame's position = pixel
+// + motion), its velocity written in a known encoding: R16G16_UNORM "2x UV x- y+" (as Unreal 4's, with a
+// 32x32 block of raw 0, not written, which must be skipped), R16G16_FLOAT "UV x+ y+" and "NDC x+ y-";
+// 8 frames each, with different motions: the encoding must come out first and clear.
+float motion_pattern(float x, float y) {
+    return 1 + 0.5f * sinf(x * 0.37f) * cosf(y * 0.29f) + 0.3f * sinf((x + 2 * y) * 0.11f);
+}
+int motion_test() {
+    using tessera::MotionVote;
+    using tessera::kMotionCandidates;
+    char name[32], other[32], third[32];
+    int bad = 0;
+    // The vote.
+    {
+        const auto frame = [](MotionVote& v, uint32_t samples, int low, double low_err, int next, double next_err,
+                              double rest) {
+            uint32_t s[kMotionCandidates + 1];
+            s[0] = 100000;
+            for (int c = 1; c < kMotionCandidates; ++c) s[c] = static_cast<uint32_t>(rest * s[0]);
+            s[low] = static_cast<uint32_t>(low_err * s[0]);
+            s[next] = static_cast<uint32_t>(next_err * s[0]);
+            s[kMotionCandidates] = samples;
+            v.add(s);
+        };
+        MotionVote a = {};
+        for (int i = 0; i < 8; ++i) frame(a, 3000, 7, 0.3, 3, 0.5, 0.9);
+        for (int i = 0; i < 2; ++i) frame(a, 3000, 3, 0.25, 7, 0.3, 0.9);  // the other one wins a few
+        for (int i = 0; i < 3; ++i) frame(a, 100, 7, 0.1, 3, 0.5, 0.9);    // too few samples
+        for (int i = 0; i < 2; ++i) frame(a, 3000, 7, 0.9, 3, 0.95, 1.0);  // nothing under no motion
+        int order[kMotionCandidates - 1];
+        a.ranked(order);
+        const bool ok_a = a.seen == 15 && a.moving == 10 && order[0] == 7 && order[1] == 3 && a.wins[7] == 8 &&
+                          a.wins[3] == 2 && a.clear();
+        printf("motion vote: %d of %d frames counted, first %s %.2f, second %s %.2f, %s: %s\n", a.moving, a.seen,
+               tessera::motion_name(order[0], name, sizeof name), a.mean(order[0]),
+               tessera::motion_name(order[1], other, sizeof other), a.mean(order[1]), a.clear() ? "clear" : "not clear",
+               ok_a ? "ok" : "WRONG");
+        MotionVote b = {};
+        for (int i = 0; i < 10; ++i) frame(b, 3000, 5, 0.4, 9, 0.4, 0.9);
+        b.ranked(order);
+        const bool ok_b = b.moving == 10 && !b.clear();
+        printf("motion vote, two tied: %s and %s, %s: %s\n", tessera::motion_name(order[0], name, sizeof name),
+               tessera::motion_name(order[1], other, sizeof other), b.clear() ? "clear" : "not clear",
+               ok_b ? "ok" : "WRONG");
+        bad += !ok_a + !ok_b;
+    }
+    if (bad) {
+        printf("FAIL motion: the vote\n");
+        return 1;
+    }
+    // The shader.
+    constexpr UINT kW = 256, kH = 192, kFrames = 8;
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    const D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+        printf("SKIP no hardware D3D11 device\n");
+        return 2;
+    }
+    HMODULE dc = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto compile = dc ? reinterpret_cast<pD3DCompile>(GetProcAddress(dc, "D3DCompile")) : nullptr;
+    ID3DBlob *code = nullptr, *errors = nullptr;
+    ID3D11ComputeShader* cs = nullptr;
+    if (!compile || FAILED(compile(tessera::kMotionFindCs, sizeof tessera::kMotionFindCs - 1, "motion_find", nullptr, nullptr,
+                                   "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors)) ||
+        FAILED(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &cs))) {
+        printf("FAIL motion shader: %s\n", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "no compiler");
+        return 1;
+    }
+    static uint16_t hist[kW * kH * 4], colour[kW * kH * 4], vel[kW * kH * 2];
+    for (UINT y = 0; y < kH; ++y)
+        for (UINT x = 0; x < kW; ++x)
+            for (int ch = 0; ch < 4; ++ch)
+                hist[(y * kW + x) * 4 + ch] = half(ch < 3 ? motion_pattern(static_cast<float>(x), static_cast<float>(y)) : 1.0f);
+    ID3D11Texture2D* hist_tex = tex(dev, kW, kH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE, hist, kW * 8);
+    ID3D11Texture2D* colour_tex = tex(dev, kW, kH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE, nullptr, 0);
+    ID3D11Texture2D* vel_unorm = tex(dev, kW, kH, DXGI_FORMAT_R16G16_UNORM, D3D11_BIND_SHADER_RESOURCE, nullptr, 0);
+    ID3D11Texture2D* vel_float = tex(dev, kW, kH, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE, nullptr, 0);
+    ID3D11ShaderResourceView *hist_srv = nullptr, *colour_srv = nullptr, *unorm_srv = nullptr, *float_srv = nullptr;
+    D3D11_SAMPLER_DESC smp = {};
+    smp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    smp.AddressU = smp.AddressV = smp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    smp.MaxLOD = D3D11_FLOAT32_MAX;
+    ID3D11SamplerState* linear = nullptr;
+    D3D11_BUFFER_DESC pd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    D3D11_BUFFER_DESC bd = {(kMotionCandidates + 1) * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                            D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+    D3D11_BUFFER_DESC rd = {(kMotionCandidates + 1) * 4, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_TYPELESS;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = kMotionCandidates + 1;
+    ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    ID3D11Buffer *params = nullptr, *sums = nullptr, *st = nullptr;
+    ID3D11UnorderedAccessView* uav = nullptr;
+    if (!hist_tex || !colour_tex || !vel_unorm || !vel_float ||
+        FAILED(dev->CreateShaderResourceView(hist_tex, nullptr, &hist_srv)) ||
+        FAILED(dev->CreateShaderResourceView(colour_tex, nullptr, &colour_srv)) ||
+        FAILED(dev->CreateShaderResourceView(vel_unorm, nullptr, &unorm_srv)) ||
+        FAILED(dev->CreateShaderResourceView(vel_float, nullptr, &float_srv)) ||
+        FAILED(dev->CreateSamplerState(&smp, &linear)) || FAILED(dev->CreateBuffer(&pd, nullptr, &params)) ||
+        FAILED(dev->CreateBuffer(&bd, nullptr, &sums)) || FAILED(dev->CreateUnorderedAccessView(sums, &ud, &uav)) ||
+        FAILED(dev->CreateBuffer(&rd, nullptr, &st))) {
+        printf("FAIL motion textures\n");
+        return 1;
+    }
+    const float motions[kFrames][2] = {{3.2f, -1.7f}, {-2.5f, 2.1f}, {4.0f, 1.3f}, {-1.8f, -3.1f},
+                                       {2.7f, 2.9f},  {-3.6f, 1.2f}, {1.4f, -2.6f}, {-1.3f, 3.4f}};
+    struct Case {
+        const char* what;
+        bool unorm;
+        int encoding;  // the candidate it is written in
+        bool zero_block;
+    } cases[] = {{"R16G16_UNORM", true, 14, true}, {"R16G16_FLOAT", false, 9, false}, {"R16G16_FLOAT", false, 7, false}};
+    for (const Case& k : cases) {
+        // The candidate's scale and signs, as the shader decodes them: motion = sign * scale * (v - bias).
+        const int e = k.encoding - 1, scale = e / 4;
+        const float mul[2] = {scale == 0 ? 1.0f : scale == 1 ? kW * 0.5f : scale == 2 ? kW * 1.0f : kW * 2.0f,
+                              scale == 0 ? 1.0f : scale == 1 ? kH * 0.5f : scale == 2 ? kH * 1.0f : kH * 2.0f};
+        const float sgn[2] = {(e & 1) ? -1.0f : 1.0f, (e & 2) ? -1.0f : 1.0f};
+        const float bias = k.unorm ? 0.5f : 0.0f;
+        MotionVote v = {};
+        const uint32_t want_samples = (kW / 4) * (kH / 4) - (k.zero_block ? 8 * 8 : 0);
+        int wrong_samples = 0;
+        for (UINT f = 0; f < kFrames; ++f) {
+            const float mx = motions[f][0], my = motions[f][1];
+            for (UINT y = 0; y < kH; ++y)
+                for (UINT x = 0; x < kW; ++x) {
+                    const float c = motion_pattern(static_cast<float>(x) + mx, static_cast<float>(y) + my);
+                    for (int ch = 0; ch < 4; ++ch) colour[(y * kW + x) * 4 + ch] = half(ch < 3 ? c : 1.0f);
+                    const bool zero = k.zero_block && x >= 64 && x < 96 && y >= 64 && y < 96;
+                    const float enc[2] = {bias + mx / mul[0] * sgn[0], bias + my / mul[1] * sgn[1]};
+                    for (int ch = 0; ch < 2; ++ch)
+                        vel[(y * kW + x) * 2 + ch] = zero ? 0 : k.unorm ? static_cast<uint16_t>(enc[ch] * 65535.0f + 0.5f) : half(enc[ch]);
+                }
+            ctx->UpdateSubresource(colour_tex, 0, nullptr, colour, kW * 8, 0);
+            ctx->UpdateSubresource(k.unorm ? vel_unorm : vel_float, 0, nullptr, vel, kW * 4, 0);
+            const float p[8] = {kW, kH, 1.0f / kW, 1.0f / kH, kW, kH, bias, 4};
+            ctx->UpdateSubresource(params, 0, nullptr, p, 0, 0);
+            ID3D11ShaderResourceView* in[3] = {colour_srv, hist_srv, k.unorm ? unorm_srv : float_srv};
+            ctx->CSSetShader(cs, nullptr, 0);
+            ctx->CSSetShaderResources(0, 3, in);
+            ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+            ctx->CSSetSamplers(0, 1, &linear);
+            ctx->CSSetConstantBuffers(0, 1, &params);
+            const UINT zero[4] = {};
+            ctx->ClearUnorderedAccessViewUint(uav, zero);
+            ctx->Dispatch((kW + 31) / 32, (kH + 31) / 32, 1);
+            ctx->CopyResource(st, sums);
+            D3D11_MAPPED_SUBRESOURCE map = {};
+            if (FAILED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &map))) return printf("FAIL motion readback\n"), 1;
+            uint32_t s[kMotionCandidates + 1];
+            memcpy(s, map.pData, sizeof s);
+            ctx->Unmap(st, 0);
+            wrong_samples += s[kMotionCandidates] != want_samples;
+            v.add(s);
+        }
+        int order[kMotionCandidates - 1];
+        v.ranked(order);
+        const bool ok = order[0] == k.encoding && v.clear() && v.moving == static_cast<int>(kFrames) && !wrong_samples;
+        printf("motion %s %s: %d of %d frames with motion, first %s %.3f (best in %d), second %s %.3f, %s, %d frames with other than %u samples: %s\n",
+               k.what, tessera::motion_name(k.encoding, name, sizeof name), v.moving, v.seen,
+               tessera::motion_name(order[0], other, sizeof other), v.mean(order[0]), v.wins[order[0]],
+               tessera::motion_name(order[1], third, sizeof third), v.mean(order[1]), v.clear() ? "clear" : "not clear",
+               wrong_samples, want_samples, ok ? "ok" : "WRONG");
+        bad += !ok;
+    }
+    printf("%s motion: %d wrong\n", bad ? "FAIL" : "PASS", bad);
+    return bad ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -357,6 +533,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "layout") == 0) return layout_test();
     if (argc > 1 && strcmp(argv[1], "find") == 0) return find_test();
     if (argc > 1 && strcmp(argv[1], "jitter") == 0) return jitter_test();
+    if (argc > 1 && strcmp(argv[1], "motion") == 0) return motion_test();
     const int backend = argc > 1 ? atoi(argv[1]) : 2;
     const bool inplace = argc > 2 && strcmp(argv[2], "inplace") == 0;
     const bool dxvk = argc > 2 && strcmp(argv[2], "dxvk") == 0;
