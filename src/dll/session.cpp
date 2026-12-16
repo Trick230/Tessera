@@ -326,6 +326,11 @@ BOOL CALLBACK init_once(PINIT_ONCE, void*, void**) {
         return TRUE;
     }
 #endif
+#ifdef TESSERA_VULKAN_LAYER
+    // A child process of a host game inherits the layer's variables: no host here, and no session of
+    // its own either (the layer stays off).
+    if (session_vk_foreign_child()) return TRUE;
+#endif
     if (!resolve_data_dir()) return TRUE;
 
     wchar_t p[MAX_PATH];
@@ -448,6 +453,12 @@ void session_enable_vk_layer() {
     if (GetFileAttributesW(json) == INVALID_FILE_ATTRIBUTES) return;
     g_vk_layer_env = env_append(L"VK_ADD_LAYER_PATH", dir, true) &&
                      env_append(L"VK_INSTANCE_LAYERS", L"VK_LAYER_TESSERA_limiter", false);
+    // Inherited by child processes: their layer sees another process id and stays off.
+    if (g_vk_layer_env) {
+        wchar_t pid[16];
+        swprintf_s(pid, L"%lu", GetCurrentProcessId());
+        SetEnvironmentVariableW(L"TESSERA_VK_HOST_PID", pid);
+    }
     // ReShade moved off dxgi.dll by the app is loaded now, when the game's imports would have
     // loaded it as dxgi.dll: it hooks D3D11/DXGI above Tessera as before (its D3D11 add-ons keep
     // working) and DXVK translates its output with the game's. Not as a Vulkan layer: ReShade then
@@ -473,6 +484,22 @@ bool session_data_path(const wchar_t* sub, const wchar_t* ext, wchar_t* out) {
                         path_key(g_exe_path), ext) >= 0;
 }
 
+bool session_vk_foreign_child() {
+#ifdef TESSERA_VULKAN_LAYER
+    static std::atomic<int> s_state{0};  // 0 unknown, 1 foreign child, 2 not
+    int s = s_state.load(std::memory_order_acquire);
+    if (!s) {
+        wchar_t pid[16];
+        const DWORD n = GetEnvironmentVariableW(L"TESSERA_VK_HOST_PID", pid, ARRAYSIZE(pid));
+        s = n && n < ARRAYSIZE(pid) && wcstoul(pid, nullptr, 10) != GetCurrentProcessId() ? 1 : 2;
+        s_state.store(s, std::memory_order_release);
+    }
+    return s == 1;
+#else
+    return false;
+#endif
+}
+
 bool session_init() {
     InitOnceExecuteOnce(&g_once, init_once, nullptr, nullptr);
     return g_enabled;
@@ -487,8 +514,10 @@ void session_push(TesseraRecord& r) {
     Slot& s = g_ring[i & (kRing - 1)];
     // Claim the slot from its previous lap; if another producer still owns
     // it (we lapped a preempted writer), drop rather than tear its record.
-    uint64_t expected = i >= kRing ? i + 1 - kRing : 0;
-    if (!s.seq.compare_exchange_strong(expected, 0, std::memory_order_relaxed)) {
+    // Any older completed lap will do: a slot whose claim failed once stays usable.
+    uint64_t expected = s.seq.load(std::memory_order_relaxed);
+    const bool older = i < kRing ? expected == 0 : expected != 0 && expected < i + 1;
+    if (!older || !s.seq.compare_exchange_strong(expected, 0, std::memory_order_relaxed)) {
         g_claim_failed.fetch_add(1, std::memory_order_relaxed);
         return;
     }

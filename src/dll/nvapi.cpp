@@ -264,11 +264,13 @@ bool clock_module(uint8_t* base) {
     file = file ? file + 1 : path;
     return _wcsicmp(file, L"UnityPlayer.dll") == 0 || _wcsicmp(file, L"GameAssembly.dll") == 0;
 }
-bool patch_module(uint8_t* base, int only = 0) {
+// game_clock: clock_module(base) when known; -1: asked here (a loader call, so never from the writer tick).
+bool patch_module(uint8_t* base, int only = 0, int game_clock = -1) {
     const bool stream_only = only != 0;
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
     if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE) return true;
-    const bool clock_here = only != kOnlyStream && clock_import_wanted("QueryPerformanceCounter") && clock_module(base);
+    const bool clock_here = only != kOnlyStream && clock_import_wanted("QueryPerformanceCounter") &&
+                            (game_clock < 0 ? clock_module(base) : game_clock != 0);
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) return true;
     const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
@@ -331,6 +333,7 @@ constexpr int kPending = 64;
 uint8_t* g_pending[kPending];
 int g_npending = 0;
 uint8_t g_pending_seen[kPending];  // writer ticks that saw the entry
+bool g_pending_clock[kPending];    // clock_module, asked when it was added (the tick must not call the loader)
 // Notifications are serialised among themselves, not with the writer tick.
 SRWLOCK g_pending_lock = SRWLOCK_INIT;
 std::atomic<bool> g_any_pending{false};  // a hint for the writer tick
@@ -339,16 +342,18 @@ void remove_pending(int i) {
     --g_npending;
     g_pending[i] = g_pending[g_npending];
     g_pending_seen[i] = g_pending_seen[g_npending];
+    g_pending_clock[i] = g_pending_clock[g_npending];
 }
-void add_pending(uint8_t* base) {
+void add_pending(uint8_t* base, bool game_clock) {
     if (g_npending == kPending) return;
     g_pending_seen[g_npending] = 0;
+    g_pending_clock[g_npending] = game_clock;
     g_pending[g_npending++] = base;
 }
 void retry_pending(bool tick) {
     for (int i = 0; i < g_npending; ++i) {
         if (tick && !g_pending_seen[i]++) continue;
-        if (patch_module(g_pending[i])) remove_pending(i--);
+        if (patch_module(g_pending[i], 0, g_pending_clock[i])) remove_pending(i--);
     }
 }
 void note_pending() { g_any_pending.store(g_npending != 0, std::memory_order_relaxed); }
@@ -386,9 +391,12 @@ void CALLBACK on_dll(ULONG reason, const DllNotification* d, void*) {
     // by a game DLL, comes through here before that DLL resolves NVAPI).
     retry_pending(false);
     const Unicode* n = d->full_name;
-    if (n && n->s && in_game_dir(n->s, n->len / sizeof(wchar_t)) && d->base != g_self &&
-        !patch_module(static_cast<uint8_t*>(d->base)))
-        add_pending(static_cast<uint8_t*>(d->base));
+    if (n && n->s && in_game_dir(n->s, n->len / sizeof(wchar_t)) && d->base != g_self) {
+        // Asked here, under the loader lock the loader already holds.
+        const bool game_clock = clock_module(static_cast<uint8_t*>(d->base));
+        if (!patch_module(static_cast<uint8_t*>(d->base), 0, game_clock))
+            add_pending(static_cast<uint8_t*>(d->base), game_clock);
+    }
     note_pending();
     ReleaseSRWLockExclusive(&g_pending_lock);
 }
@@ -422,7 +430,8 @@ void nvapi_patch_imports() {
             const DWORD len = GetModuleFileNameW(mods[i], path, MAX_PATH);
             auto* base = reinterpret_cast<uint8_t*>(mods[i]);
             if (base == exe || mods[i] == g_self || !len || len >= MAX_PATH || !in_game_dir(path, len)) continue;
-            if (!patch_module(base)) add_pending(base);
+            const bool game_clock = clock_module(base);
+            if (!patch_module(base, 0, game_clock)) add_pending(base, game_clock);
         }
     }
     note_pending();

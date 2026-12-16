@@ -12,6 +12,10 @@ bool session_init();
 // opening the log or creating anything: for DllMain, before any patch.
 bool session_safe_mode();
 
+// Vulkan layer in a child process of a host game (it inherited the layer's
+// variables): the layer stays off and changes nothing it creates.
+bool session_vk_foreign_child();
+
 // Lock-free; callable from any thread. Never blocks, never allocates.
 void session_push(TesseraRecord& r);
 // wait_us: time the frame limiter waited before this Present; start_wait_us:

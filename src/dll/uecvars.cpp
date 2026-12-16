@@ -17,6 +17,7 @@ namespace {
 constexpr int kMax = 32;
 constexpr ULONGLONG kCheckMs = 1000;
 constexpr int kLogRestores = 40;  // per variable (each with its time: the game's own writes line up with hitches)
+constexpr ULONGLONG kOwnMs = 10000;  // a third restore within this: the game sets it itself, left to the game
 
 struct Cvar {
     char name[96];
@@ -28,7 +29,9 @@ struct Cvar {
     LONG bits;              // value (float bits for 'f', 0/1 for 'b')
     LONG orig;              // the game's value before the first write (put back when the line goes)
     int restores;
+    ULONGLONG restore_at[2];  // times of the last two restores
     bool gone;              // p form whose static Ref changed: left alone from then on
+    bool owned;             // the game writes it itself: not restored until tessera.ini sets a new value
     bool removed;           // its line left tessera.ini while the game ran: the game's value is back
 };
 
@@ -39,7 +42,6 @@ std::atomic<ULONGLONG> g_next_check{0};
 std::atomic<bool> g_applied{false};  // the first pass ran (on the device): reloads may follow
 // The variables, the reload and the restore check: one thread at a time (presents may come from several).
 SRWLOCK g_lock = SRWLOCK_INIT;
-std::atomic<unsigned> g_gen{0};  // config_generation() the cvar lines were last read for
 INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 
 const IMAGE_NT_HEADERS64* image_headers(const uint8_t* base) {
@@ -251,6 +253,7 @@ void apply(bool reload) {
             c.words = t.words, c.bytes = t.bytes, c.slot = t.slot, c.copies = t.copies;
             c.bits = t.bits;
             c.removed = false;
+            c.owned = false, c.restores = 0;  // a new value from the app: restored again
             write_all(c);
             log_value("set (tessera.ini changed)", c, c.bits);
             continue;
@@ -266,7 +269,7 @@ void apply(bool reload) {
     }
     for (int k = 0; reload && k < g_count; ++k) {
         Cvar& c = g_cvars[k];
-        if (listed[k] || c.gone || c.removed) continue;
+        if (listed[k] || c.gone || c.removed || c.owned) continue;
         if (c.slot && *c.slot != const_cast<const LONG*>(c.words)) {  // moved or freed: left alone
             c.gone = true;
             continue;
@@ -282,12 +285,20 @@ void apply(bool reload) {
     }
 }
 
-BOOL CALLBACK apply_once(PINIT_ONCE, void*, void**) {
+// tessera.ini changed while the game runs: its cvar lines again, on the config watcher thread (never at a
+// Present). A change before the first pass is read by that pass.
+void on_reload() {
     AcquireSRWLockExclusive(&g_lock);
-    g_gen.store(config_generation(), std::memory_order_relaxed);
-    if (config().ue_cvars && *config_ini_path()) apply(false);
+    if (g_applied.load(std::memory_order_relaxed) && config().ue_cvars && *config_ini_path()) apply(true);
     ReleaseSRWLockExclusive(&g_lock);
+}
+
+BOOL CALLBACK apply_once(PINIT_ONCE, void*, void**) {
+    config_on_reload(on_reload);
+    AcquireSRWLockExclusive(&g_lock);
+    if (config().ue_cvars && *config_ini_path()) apply(false);
     g_applied.store(true, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_lock);
     return TRUE;
 }
 }  // namespace
@@ -295,16 +306,6 @@ BOOL CALLBACK apply_once(PINIT_ONCE, void*, void**) {
 void uecvars_on_device() { InitOnceExecuteOnce(&g_once, apply_once, nullptr, nullptr); }
 
 void uecvars_frame() {
-    // tessera.ini changed while the game runs (config_generation): its cvar lines again, at this Present.
-    const unsigned gen = config_generation();
-    if (gen != g_gen.load(std::memory_order_relaxed) && g_applied.load(std::memory_order_acquire) &&
-        TryAcquireSRWLockExclusive(&g_lock)) {
-        if (gen != g_gen.load(std::memory_order_relaxed)) {
-            g_gen.store(gen, std::memory_order_relaxed);
-            if (config().ue_cvars && *config_ini_path()) apply(true);
-        }
-        ReleaseSRWLockExclusive(&g_lock);
-    }
     if (!g_active.load(std::memory_order_acquire)) return;
     const ULONGLONG now = GetTickCount64();
     ULONGLONG due = g_next_check.load(std::memory_order_relaxed);
@@ -312,7 +313,7 @@ void uecvars_frame() {
     if (!TryAcquireSRWLockExclusive(&g_lock)) return;  // a reload runs: the next check restores
     for (int k = 0; k < g_count; ++k) {
         Cvar& c = g_cvars[k];
-        if (c.gone || c.removed) continue;
+        if (c.gone || c.removed || c.owned) continue;
         // The engine replaced or freed the variable (shutdown): never touch it again.
         if (c.slot && *c.slot != const_cast<const LONG*>(c.words)) {
             c.gone = true;
@@ -323,6 +324,13 @@ void uecvars_frame() {
         for (int i = 0; i < c.copies; ++i)
             if (read_copy(c, i) != c.bits) seen = read_copy(c, i);
         if (seen == c.bits) continue;
+        // The game writes it itself (each restore would cost it a hitch): its value stays.
+        if (c.restores >= 2 && now - c.restore_at[c.restores % 2] < kOwnMs) {
+            c.owned = true;
+            logf("ue: %s is set by the game, no longer restored", c.name);
+            continue;
+        }
+        c.restore_at[c.restores % 2] = now;
         if (c.restores++ < kLogRestores) log_value("game changed, restoring", c, seen);
         write_all(c);
     }

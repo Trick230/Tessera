@@ -518,7 +518,9 @@ bool vb_sample(void*, int64_t* vblank, int64_t* period) {
     int64_t vb, per;
     int from;
     uint32_t s1, s2;
+    int tries = 0;
     do {
+        if (++tries > 64) return false;  // the writer is stuck mid-update: no clock this frame
         s1 = g_vbs_seq.load(std::memory_order_acquire);
         vb = g_vbs_blank.load(std::memory_order_relaxed);
         per = g_vbs_period.load(std::memory_order_relaxed);

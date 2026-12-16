@@ -35,7 +35,7 @@ struct FlipFrame {
     bool skip = false;  // DO_NOT_SEQUENCE on a converted swapchain: return S_OK, present nothing
 };
 UINT flip_before_present(IDXGISwapChain* sc, UINT sync, UINT flags, FlipFrame& f);
-void flip_after_present(FlipFrame& f);
+void flip_after_present(FlipFrame& f, HRESULT hr);  // hr: the real Present's (failed: no latency wait)
 
 // ResizeBuffers of a converted swapchain keeps the creation flags and >= 2 buffers.
 void flip_resize(IDXGISwapChain* sc, UINT* buffers, UINT* flags);

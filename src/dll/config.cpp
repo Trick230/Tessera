@@ -157,6 +157,7 @@ BOOL CALLBACK load_once(PINIT_ONCE, void*, void**) {
 
 // ---- Live settings: the app rewrites tessera.ini (write and rename) while the game runs ----
 std::atomic<uint32_t> g_generation{0};
+std::atomic<void (*)()> g_on_reload{nullptr};
 FILETIME g_ini_time = {};
 
 bool ini_time(FILETIME& t) {
@@ -233,10 +234,11 @@ void reload() {
     TESSERA_START(texture_dedup);
     TESSERA_START(stream_io);
 #undef TESSERA_START
-    // Unreal variables (cvar.* lines) are re-read by uecvars on the new generation.
     g_generation.fetch_add(1, std::memory_order_release);
     logf("config: tessera.ini changed; now:%s%s%s", any ? changed : " (no live setting)", lat ? "; at the next start:" : "",
          lat ? later : "");
+    // Unreal variables (cvar.* lines): re-read by uecvars here, on this thread.
+    if (void (*fn)() = g_on_reload.load(std::memory_order_acquire)) fn();
 }
 
 DWORD WINAPI watch_main(void*) {
@@ -275,6 +277,7 @@ BOOL CALLBACK start_watch(PINIT_ONCE, void*, void**) {
 void config_load() { InitOnceExecuteOnce(&g_once, load_once, nullptr, nullptr); }
 void config_watch() { InitOnceExecuteOnce(&g_watch_once, start_watch, nullptr, nullptr); }
 unsigned config_generation() { return g_generation.load(std::memory_order_acquire); }
+void config_on_reload(void (*fn)()) { g_on_reload.store(fn, std::memory_order_release); }
 
 void config_log() {
     const Config& c = g_config;

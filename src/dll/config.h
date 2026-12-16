@@ -9,10 +9,10 @@ struct Config {
     bool priority = true;       // P5: above-normal priority when the game runs at normal
     bool present_cpu_sets = true;   // P4: select performance cores for the presenting thread (hybrid CPUs only)
     bool core_partition = false;    // P8: critical threads each get a physical performance core to themselves (replaces P4)
-    bool residency = true;      // M2: eviction priority of render targets and buffers
+    bool residency = false;    // M2: eviction priority of render targets and buffers
     int fps_limit_mhz = 0;      // P1: frame limiter in millihertz (59.94 fps = 59940), 0 = off
     bool fps_auto = false;      // P1: fps_limit=auto, a VRR cap below the monitor's refresh rate
-    int limiter_mode = 1;       // P1: 0 wait before Present, 1 low latency, 2 wait at frame start
+    int limiter_mode = 0;     // P1: 0 wait before Present, 1 low latency, 2 wait at frame start
     bool limiter_vblank = true;   // P1 modes 0/1, cap = refresh rate: lock presents to the display's vertical blanks
     int limiter_vblank_lead_us = 2000;  // starting lead of a present before its blank (adapted at run time)
     int layer_margin_us = 8000;  // under DXVK: how long before its refresh the game's present reaches the Vulkan layer (4000 without vk_present_thread)
@@ -71,8 +71,11 @@ void config_load();
 // limiter, the OSD and the upscaler (config.cpp, reload). Never from DllMain.
 void config_watch();
 // Bumped after each reload: consumers that build something from a setting
-// (the upscaler, Unreal variables, the display clock) rebuild at a Present.
+// (the upscaler, the display clock) rebuild at a Present.
 unsigned config_generation();
+// One function the watcher thread calls after each reload (the Unreal
+// variables re-read their lines there, not at a Present). Last one wins.
+void config_on_reload(void (*fn)());
 // Writes the settings to the log (after log_open).
 void config_log();
 // Valid after config_load; defaults before.

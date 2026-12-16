@@ -224,9 +224,9 @@ UINT flip_before_present(IDXGISwapChain* sc, UINT sync, UINT flags, FlipFrame& f
     return flags;
 }
 
-void flip_after_present(FlipFrame& f) {
-    // Bounded: a frame held up past this is a stall the wait must not add to.
-    if (f.latency) WaitForSingleObjectEx(f.latency, 100, FALSE);
+void flip_after_present(FlipFrame& f, HRESULT hr) {
+    // Bounded: a frame held up past this is a stall the wait must not add to. A failed Present queued nothing.
+    if (f.latency && SUCCEEDED(hr)) WaitForSingleObjectEx(f.latency, 100, FALSE);
     if (!f.ctx) return;
     UINT n = 0;
     for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)

@@ -265,6 +265,8 @@ const tessera::limiter::GpuFence* ring_for(VkHandle queue) {
 
 std::atomic<uint32_t> g_start_wait{0};
 std::atomic<bool> g_logged{false};
+std::atomic<bool> g_game_sleep{false};  // the game (or DXVK for it) calls vkLatencySleepNV: its own Reflex
+[[maybe_unused]] std::atomic<uint32_t> g_paced_vendor{0};  // PCI vendor of the paced device (layer), 0 unknown
 std::atomic<int> g_pace{0};  // 0 not asked, 1 we pace, 2 pass through (host.h)
 thread_local int t_depth = 0;
 
@@ -925,9 +927,25 @@ extern "C" VkResult VKAPI Tessera_vkQueuePresentKHR(VkHandle queue, const VkPres
     // Under DXVK the D3D11 layer paces the game thread; here only the snap to the display.
     const bool snap = tessera::session_has_host();
 #ifdef TESSERA_VULKAN_LAYER
-    // Not with injected Reflex: its sleep follows a present already made.
-    if (snap && vc && !vc->reflex && tessera::config().vk_present_thread && tessera::pacing_main_chain(chain) &&
-        own_queue_for(queue)) {
+    // Not with injected Reflex: its sleep follows a present already made. Not with the game's own
+    // Reflex either (it owns that timing), nor off NVIDIA (the thread relies on its driver
+    // serializing calls on a swap chain).
+    bool async = snap && vc && !vc->reflex && tessera::config().vk_present_thread && tessera::pacing_main_chain(chain) &&
+                 own_queue_for(queue);
+    if (async && g_game_sleep.load(std::memory_order_relaxed)) {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.load(std::memory_order_relaxed) && !s_logged.exchange(true))
+            tessera::logf("vulkan layer: the game has its own Reflex; presents stay on its thread");
+        async = false;
+    }
+    if (async && g_paced_vendor.load(std::memory_order_relaxed) != 0x10DE) {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.load(std::memory_order_relaxed) && !s_logged.exchange(true))
+            tessera::logf("vulkan layer: GPU vendor 0x%x is not NVIDIA; presents stay on the game's thread",
+                          g_paced_vendor.load(std::memory_order_relaxed));
+        async = false;
+    }
+    if (async) {
         InitOnceExecuteOnce(&g_async_once, async_start, nullptr, nullptr);
         AsyncPresent a{};
         if (g_async_ok && async_copy(info, osd_sem, a)) {
@@ -1838,7 +1856,8 @@ extern "C" VkResult VKAPI Tessera_vkCreateSwapchainKHR(VkHandle device, const Vk
     uint32_t extra = 0;  // set below, once the chain is one the layer records
     auto add_extra = [&] {
 #ifdef TESSERA_VULKAN_LAYER
-    if (tessera::config().vk_present_thread && tessera::session_has_host() && g_own_queue.load(std::memory_order_acquire)) {
+    if (tessera::config().vk_present_thread && g_paced_vendor.load(std::memory_order_relaxed) == 0x10DE &&
+        tessera::session_has_host() && g_own_queue.load(std::memory_order_acquire)) {
         VkHandle phys = nullptr;
         AcquireSRWLockShared(&g_osd_lock);
         for (const DevPhys& dp : g_dev_phys)
@@ -1891,7 +1910,10 @@ extern "C" VkResult VKAPI Tessera_vkCreateSwapchainKHR(VkHandle device, const Vk
     if (r != kSuccess && reflex) {
         tessera::logf("vulkan: swap chain refused with latency mode on (%d); made without reflex", r);
         reflex = false;
-        r = fn(device, ci, alloc, out);
+        // The failed creation retired the old swap chain: not passed again.
+        VkSwapchainCreateInfoKHR again = *ci;
+        again.oldSwapchain = 0;
+        r = fn(device, &again, alloc, out);
     }
     if (r != kSuccess) return r;
     record_osd(r);
@@ -2011,6 +2033,7 @@ static DeviceFunctions<PFN_LatencyMarker> g_marker;
 static VkResult VKAPI Tessera_vkLatencySleepNV(VkHandle device, VkSwapchainKHR swapchain, const void* info) {
     const PFN_LatencySleep fn = g_sleep.find(device);
     if (!fn) return kDeviceLost;  // never handed out for this device
+    if (!g_game_sleep.load(std::memory_order_relaxed)) g_game_sleep.store(true, std::memory_order_relaxed);
     tessera::VendorSleep call;
     if (call.outermost()) tessera::pace_game_frame_start();
     return fn(device, swapchain, info);
@@ -2202,6 +2225,7 @@ extern "C" VkResult VKAPI Layer_vkEnumerateDeviceExtensionProperties(VkHandle ph
     using PFN_EnumExt = VkResult(VKAPI*)(VkHandle, const char*, uint32_t*, VkExtensionProperties*);
     const auto next = gipa ? reinterpret_cast<PFN_EnumExt>(gipa(instance, "vkEnumerateDeviceExtensionProperties")) : nullptr;
     if (!next) return -3;  // VK_ERROR_INITIALIZATION_FAILED
+    if (tessera::session_vk_foreign_child()) return next(phys, layer, count, props);  // child of a host: untouched
     tessera::config_load();
     if (layer || !count || tessera::config_at_start().upscaler != 1) return next(phys, layer, count, props);
     // Only on NVIDIA's GPUs, where DLSS can run.
@@ -2248,7 +2272,8 @@ extern "C" VkResult VKAPI Layer_vkCreateDevice(VkHandle phys, const VkDeviceCrea
     // Ours: the first device that can present while none is; its instance known.
     AcquireSRWLockExclusive(&g_layer_lock);
     const InstanceSlot* inst = slot_for(g_instances, dispatch_key(phys), false);
-    const bool mine = !g_owned && inst && has_swapchain(ci);
+    // Never in a child process of a host game: there the layer passes the device through untouched.
+    const bool mine = !g_owned && inst && has_swapchain(ci) && !tessera::session_vk_foreign_child();
     if (mine) g_owned = reinterpret_cast<void*>(1);  // reserved until the device exists
     const InstanceSlot owner = inst ? *inst : InstanceSlot{};
     ReleaseSRWLockExclusive(&g_layer_lock);
@@ -2286,7 +2311,16 @@ extern "C" VkResult VKAPI Layer_vkCreateDevice(VkHandle phys, const VkDeviceCrea
         const auto fam_fn = reinterpret_cast<PFN_FamilyProps>(gipa(owner.instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
         const auto* given = static_cast<const QueueInfo*>(ci->pQueueCreateInfos);
         tessera::config_load();
-        if (tessera::config().vk_present_thread && fam_fn && given && ci->queueCreateInfoCount <= kMaxInfos) {
+        // The present thread runs only on NVIDIA (vendorID at byte 8 of VkPhysicalDeviceProperties).
+        if (const auto props_fn = reinterpret_cast<PFN_GetPhysProps>(gipa(owner.instance, "vkGetPhysicalDeviceProperties"))) {
+            alignas(8) uint8_t dev_props[1024] = {};
+            props_fn(phys, dev_props);
+            uint32_t vendor = 0;
+            memcpy(&vendor, dev_props + 8, sizeof vendor);
+            g_paced_vendor.store(vendor, std::memory_order_relaxed);
+        }
+        if (tessera::config().vk_present_thread && g_paced_vendor.load(std::memory_order_relaxed) == 0x10DE && fam_fn &&
+            given && ci->queueCreateInfoCount <= kMaxInfos) {
             fam_fn(phys, &n_fam, fams);
             for (uint32_t i = 0; i < ci->queueCreateInfoCount && add < 0; ++i) {
                 const QueueInfo& q = given[i];

@@ -64,19 +64,33 @@ void frame_start(int64_t want, int64_t now, int64_t bound) {
     g_rebases.fetch_add(1, std::memory_order_relaxed);
 }
 
+// ntdll, kernel32 and kernelbase images, found once at activation: the import
+// patcher asks while holding its own lock, where no loader call may run.
+uintptr_t g_sys_lo[3], g_sys_hi[3];
+void find_system_images() {
+    const wchar_t* const names[3] = {L"ntdll.dll", L"kernel32.dll", L"kernelbase.dll"};
+    for (int i = 0; i < 3; ++i) {
+        const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(names[i]));
+        if (!base) continue;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+            base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+        g_sys_lo[i] = reinterpret_cast<uintptr_t>(base);
+        g_sys_hi[i] = g_sys_lo[i] + nt->OptionalHeader.SizeOfImage;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
 // ntdll, kernel32 or kernelbase: the same real clock whichever a module bound.
 bool is_system(void* p) {
-    HMODULE m = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            static_cast<LPCWSTR>(p), &m))
-        return false;
-    return m == GetModuleHandleW(L"ntdll.dll") || m == GetModuleHandleW(L"kernel32.dll") ||
-           m == GetModuleHandleW(L"kernelbase.dll");
+    const auto a = reinterpret_cast<uintptr_t>(p);
+    for (int i = 0; i < 3; ++i)
+        if (a >= g_sys_lo[i] && a < g_sys_hi[i]) return true;
+    return false;
 }
 }  // namespace
 
 bool clock_import_wanted(const char* name) {
-    return g_active.load(std::memory_order_relaxed) && name[0] == 'Q' &&
+    return g_active.load(std::memory_order_acquire) && name[0] == 'Q' &&
            std::strcmp(name, "QueryPerformanceCounter") == 0;
 }
 
@@ -98,6 +112,8 @@ void* clock_import_hook(const char* name, void* p) {
 }
 
 void clock_activate() {
+    if (g_active.load(std::memory_order_relaxed)) return;
+    find_system_images();  // before any import is hooked
     if (g_active.exchange(true, std::memory_order_relaxed)) return;
     // Before the imports: a game module hooked later (loaded after this) gets
     // its offsets too.

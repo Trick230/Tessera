@@ -4,6 +4,7 @@
 
 #include <windows.h>
 #include <d3d11_3.h>
+#include <dxgi1_4.h>
 #include <intrin.h>
 #include <math.h>
 
@@ -55,6 +56,7 @@ constexpr int kFactory2CreateSwapChainForComposition = 24;
 constexpr int kSwapPresent = 8;
 constexpr int kSwapResizeBuffers = 13;
 constexpr int kSwap1Present1 = 22;
+constexpr int kSwap3ResizeBuffers1 = 39;
 
 // Depth of hooked calls on this thread: the runtime may call back through
 // the vtable (Present -> Present1); only the outermost call is recorded.
@@ -151,6 +153,8 @@ HRESULT STDMETHODCALLTYPE hk_CreateSwapChainForComposition(IDXGIFactory2*, IUnkn
 HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain*, UINT, UINT);
 HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 HRESULT STDMETHODCALLTYPE hk_ResizeBuffers(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+HRESULT STDMETHODCALLTYPE hk_ResizeBuffers1(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*,
+                                            IUnknown* const*);
 
 VtHook g_create_buffer = {kDevCreateBuffer, reinterpret_cast<void*>(&hk_CreateBuffer)};
 VtHook g_create_tex2d = {kDevCreateTexture2D, reinterpret_cast<void*>(&hk_CreateTexture2D)};
@@ -181,6 +185,7 @@ VtHook g_create_sc_comp = {kFactory2CreateSwapChainForComposition,
 VtHook g_present = {kSwapPresent, reinterpret_cast<void*>(&hk_Present)};
 VtHook g_present1 = {kSwap1Present1, reinterpret_cast<void*>(&hk_Present1)};
 VtHook g_resize = {kSwapResizeBuffers, reinterpret_cast<void*>(&hk_ResizeBuffers)};
+VtHook g_resize1 = {kSwap3ResizeBuffers1, reinterpret_cast<void*>(&hk_ResizeBuffers1)};
 
 template <class F>
 F orig(const VtHook& h, void* self) {
@@ -649,7 +654,7 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* self, UINT sync, UINT flags
     if (frame && config().gpu_pass_profile) passprof_after_present();
     if (frame && taa_wanted()) taa_after_present();
     if (osd && SUCCEEDED(hr)) overlay_display_stats(self);
-    flip_after_present(ff);
+    flip_after_present(ff, hr);
     if (managed) residency_after_present();
     else if (frame) workset_after_present(self);
     if (config().mip_feedback) feedback_after_present(self);
@@ -703,7 +708,7 @@ HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* self, UINT sync, UINT fla
     if (frame && config().gpu_pass_profile) passprof_after_present();
     if (frame && taa_wanted()) taa_after_present();
     if (osd && SUCCEEDED(hr)) overlay_display_stats(self);
-    flip_after_present(ff);
+    flip_after_present(ff, hr);
     if (managed) residency_after_present();
     else if (frame) workset_after_present(self);
     if (config().mip_feedback) feedback_after_present(self);
@@ -721,6 +726,19 @@ HRESULT STDMETHODCALLTYPE hk_ResizeBuffers(IDXGISwapChain* self, UINT buffers, U
     flip_resize(self, &buffers, &flags);  // also nested: DXGI resizes inside Present on fullscreen exit
     using F = decltype(&hk_ResizeBuffers);
     const HRESULT hr = orig<F>(g_resize, self)(self, buffers, w, h, fmt, flags);
+    if (SUCCEEDED(hr) && depth.outer()) rtpool_resize();
+    return hr;
+}
+
+// IDXGISwapChain3::ResizeBuffers1: the same flag fix for a converted swapchain.
+HRESULT STDMETHODCALLTYPE hk_ResizeBuffers1(IDXGISwapChain* self, UINT buffers, UINT w, UINT h, DXGI_FORMAT fmt,
+                                            UINT flags, const UINT* masks, IUnknown* const* queues) {
+    Depth depth;
+    const UINT asked = buffers;
+    flip_resize(self, &buffers, &flags);
+    if (masks || queues) buffers = asked;  // the arrays hold the caller's count
+    using F = decltype(&hk_ResizeBuffers1);
+    const HRESULT hr = orig<F>(g_resize1, self)(self, buffers, w, h, fmt, flags, masks, queues);
     if (SUCCEEDED(hr) && depth.outer()) rtpool_resize();
     return hr;
 }
@@ -790,7 +808,7 @@ uint64_t texture2d_bytes(const D3D11_TEXTURE2D_DESC& d) {
 
 bool flip_hooks_ready() {
     constexpr long kMax = sizeof(g_present.vt) / sizeof(g_present.vt[0]);
-    return g_present.n < kMax && g_present1.n < kMax && g_resize.n < kMax;
+    return g_present.n < kMax && g_present1.n < kMax && g_resize.n < kMax && g_resize1.n < kMax;
 }
 
 InternalCall::InternalCall() { ++t_depth; }
@@ -831,6 +849,11 @@ void on_swapchain(IDXGISwapChain* sc) {
     if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1)))) {
         ok = vt_hook(g_present1, sc1) && ok;
         sc1->Release();
+    }
+    IDXGISwapChain3* sc3 = nullptr;
+    if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3)))) {
+        ok = vt_hook(g_resize1, sc3) && ok;
+        sc3->Release();
     }
     if (!ok) logf("present hook failed");
     pacing_on_swapchain(sc);

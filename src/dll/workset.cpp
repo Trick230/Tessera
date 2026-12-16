@@ -76,12 +76,14 @@ HRESULT STDMETHODCALLTYPE slot_query(Slot* s, REFIID id, void** out) {
     return S_OK;
 }
 ULONG STDMETHODCALLTYPE slot_add_ref(Slot* s) { return static_cast<ULONG>(s->refs.fetch_add(1) + 1); }
+std::atomic<uint32_t> g_tombs{0};  // tombstones made since the last compaction
 ULONG STDMETHODCALLTYPE slot_release(Slot* s) {
     const long n = s->refs.fetch_sub(1) - 1;
     if (n == 0) {
         // A view dies before its texture (it holds a reference to it).
         if (Slot* t = s->tex.load(std::memory_order_relaxed)) t->views.fetch_sub(1, std::memory_order_relaxed);
         s->hot->key.store(kTomb, std::memory_order_release);
+        g_tombs.fetch_add(1, std::memory_order_relaxed);
     }
     return static_cast<ULONG>(n);
 }
@@ -410,6 +412,23 @@ void workset_background_tick() {
     ++ticks;
     // Tick ids start at 1 so a fresh slot's 0 never matches.
     const uint32_t id = ticks;
+
+    // A tombstone followed by an empty entry ends no live key's probe run: empty again, so lookups of
+    // untracked views stop early. Empties change only under g_lock (a release, lock-free, only turns a live
+    // key into a tombstone), so lock-free readers still find every live key. Only after releases, and in
+    // chunks: a view or texture created meanwhile waits for one chunk at most.
+    if (g_tombs.exchange(0, std::memory_order_relaxed)) {
+        constexpr uint32_t mask = (1u << kSrvBits) - 1, kChunk = 4096;
+        for (uint32_t end = mask + 1; end > 0; end -= kChunk) {
+            AcquireSRWLockExclusive(&g_lock);
+            for (uint32_t i = end; i-- > end - kChunk;) {
+                if (g_srv.hot[i].key.load(std::memory_order_relaxed) == kTomb &&
+                    !g_srv.hot[(i + 1) & mask].key.load(std::memory_order_relaxed))
+                    g_srv.hot[i].key.store(nullptr, std::memory_order_release);
+            }
+            ReleaseSRWLockExclusive(&g_lock);
+        }
+    }
 
     // Views bound in the window mark their texture (once however many views
     // it has). A view and its texture can die between the two loads; the
