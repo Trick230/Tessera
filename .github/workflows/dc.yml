@@ -27,6 +27,6 @@ permissions:
   contents: read
 jobs:
   run:
-    uses: Trick230/devcloud/.github/workflows/run.yml@e0c2c5fa45635eda8a5eb1bf1eb8d0a8eabcf7c7
-    with: {commands: "${{ inputs.commands }}", os: "${{ inputs.os }}", drive_in: "${{ inputs.drive_in }}", drive_out: "${{ inputs.drive_out }}", artifacts: "${{ inputs.artifacts }}", artifacts_in: "${{ inputs.artifacts_in }}", ref: e0c2c5fa45635eda8a5eb1bf1eb8d0a8eabcf7c7}
+    uses: Trick230/devcloud/.github/workflows/run.yml@d1f2b1ed948ba61f507e7dcbc5186a3858a2b320
+    with: {commands: "${{ inputs.commands }}", os: "${{ inputs.os }}", drive_in: "${{ inputs.drive_in }}", drive_out: "${{ inputs.drive_out }}", artifacts: "${{ inputs.artifacts }}", artifacts_in: "${{ inputs.artifacts_in }}", ref: d1f2b1ed948ba61f507e7dcbc5186a3858a2b320}
     secrets: {DC_ENV: "${{ secrets.DC_ENV }}"}
